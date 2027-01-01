@@ -101,8 +101,9 @@ async fn receive(
 pub(crate) async fn ingest(
     pool: &PgPool,
     source: &Source,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Ingested, IngestError> {
+    normalize_numbers(&mut payload, true)?;
     let (external_id, n, kind) = event_header(&payload).ok_or(IngestError::InvalidEvent)?;
     if kind == "CONNECTION_CHECK" {
         return Ok(Ingested::ConnectionCheck);
@@ -168,6 +169,33 @@ pub(crate) async fn ingest(
     Ok(Ingested::Event { run_id, inserted })
 }
 
+// The wire format may encode an integer as a decimal, including in nested transfers.
+fn normalize_numbers(value: &mut Value, root: bool) -> Result<(), IngestError> {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if !(root && key == "seconds_per_minute") {
+                    normalize_numbers(field, false)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_numbers(item, false)?;
+            }
+        }
+        Value::Number(n) if !n.is_i64() => {
+            let f = n.as_f64().ok_or(IngestError::InvalidEvent)?;
+            if f.fract() != 0.0 || f.abs() >= 9_007_199_254_740_992.0 {
+                return Err(IngestError::InvalidEvent);
+            }
+            *n = (f as i64).into();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn event_header(payload: &Value) -> Option<(&str, i64, &str)> {
     let run_id = payload.get("run_id")?.as_str()?;
     let n = payload.get("n")?.as_i64()?;
@@ -187,8 +215,8 @@ fn event_header(payload: &Value) -> Option<(&str, i64, &str)> {
             timestamp(&payload["starts_at"])
                 && timestamp(&payload["ends_at"])
                 && payload["seconds_per_minute"]
-                    .as_i64()
-                    .is_some_and(|n| n > 0)
+                    .as_f64()
+                    .is_some_and(|n| n > 0.0 && n <= 600.0)
         }
         "MESSAGE" => {
             strings(&["id", "bank", "text"])
@@ -220,4 +248,29 @@ fn timestamp(value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|text| DateTime::parse_from_rfc3339(text).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+fn decimal_event_numbers_are_lossless() {
+    use serde_json::json;
+    for kind in [
+        "BANK_JOINED", "RUN_STARTED", "MESSAGE", "ACTION_RESULT", "CALLER_UPDATE",
+        "TRANSFER_SEEN", "FREEZE_LAPSED", "RULE_CHANGE", "RUN_ENDED", "CONNECTION_CHECK",
+    ] {
+        let mut event = json!({"kind":kind,"n":3.0,"transfer":[{"amount":12.0}]});
+        normalize_numbers(&mut event, true).unwrap();
+        assert_eq!(event["n"].as_i64(), Some(3));
+        assert_eq!(event["transfer"][0]["amount"].as_i64(), Some(12));
+    }
+    for bad in [json!({"n":1.5}), json!({"transfer":{"amount":12.5}})] {
+        assert!(normalize_numbers(&mut bad.clone(), true).is_err());
+    }
+    let at = "2031-02-01T10:00:00Z";
+    for speed in [9.0, 1.5, 0.0, -1.0] {
+        let mut event = json!({"kind":"RUN_STARTED","n":5.0,"run_id":"fixture",
+            "at":at,"starts_at":at,"ends_at":at,"seconds_per_minute":speed});
+        normalize_numbers(&mut event, true).unwrap();
+        assert_eq!(event_header(&event).is_some(), speed > 0.0);
+    }
 }

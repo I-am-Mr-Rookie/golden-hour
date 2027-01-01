@@ -94,10 +94,10 @@ async fn poll(run: &CityRun, engine: &Engine) -> Result<(), Error> {
 }
 
 async fn clock(run: &CityRun) -> Result<Option<Clock>, Error> {
-    let row: Option<(String, String, i64, i64, String, bool)> = sqlx::query_as(
+    let row: Option<(String, String, f64, f64, String, bool)> = sqlx::query_as(
         "SELECT start.payload->>'starts_at', start.payload->>'ends_at',
-                (start.payload->>'seconds_per_minute')::bigint,
-                greatest(0, extract(epoch FROM (clock_timestamp()-start.received_at))::bigint),
+                (start.payload->>'seconds_per_minute')::float8,
+                greatest(0, extract(epoch FROM (clock_timestamp()-start.received_at))::float8),
                 last.payload->>'at', r.ended_at IS NOT NULL
          FROM city_runs r
          JOIN city_events start ON start.run_id=r.id AND start.kind='RUN_STARTED' AND start.n<=r.replay_cursor
@@ -108,7 +108,8 @@ async fn clock(run: &CityRun) -> Result<Option<Clock>, Error> {
         let start = parse_time(&start)?;
         let end = parse_time(&end)?;
         let last = parse_time(&last)?;
-        let elapsed = TimeDelta::try_minutes(elapsed / speed).ok_or(Error::InvalidResponse)?;
+        let elapsed = TimeDelta::try_seconds((elapsed * 60.0 / speed) as i64)
+            .ok_or(Error::InvalidResponse)?;
         let estimate = start
             .checked_add_signed(elapsed)
             .ok_or(Error::InvalidResponse)?;

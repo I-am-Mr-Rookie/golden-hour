@@ -92,7 +92,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     };
     let started = json!({"run_id":"fixture-run","n":1,"kind":"RUN_STARTED",
         "at":"2040-05-01T10:00:00Z","starts_at":"2040-05-01T10:00:00Z",
-        "ends_at":"2040-05-01T11:00:00Z","seconds_per_minute":9});
+        "ends_at":"2040-05-01T11:00:00Z","seconds_per_minute":9.0});
     let message = json!({"run_id":"fixture-run","n":2,"kind":"MESSAGE",
         "at":"2040-05-01T10:00:00Z","id":"fixture-message","bank":"DOEL",
         "customer":{"id":"fixture-caller","name":"Synthetic caller","accounts":[]},

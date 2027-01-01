@@ -83,12 +83,7 @@ pub(crate) async fn catch_up(run: &CityRun) -> Result<(), Error> {
         .await?;
     let mut invalid = false;
     for event in run.inbox(after).await? {
-        if event.get("run_id").and_then(serde_json::Value::as_str) != Some(run.external.as_str())
-            || event
-                .get("n")
-                .and_then(serde_json::Value::as_i64)
-                .is_none_or(|n| n <= 0)
-        {
+        if event.get("run_id").and_then(serde_json::Value::as_str) != Some(run.external.as_str()) {
             invalid = true;
             continue;
         }
