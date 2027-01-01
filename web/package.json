@@ -5,7 +5,8 @@
     "check": "tsc-rs -p tsconfig.json --noEmit",
     "bundle": "esbuild desk.ts --bundle --target=es2022 --loader:.woff2=dataurl --outdir=dist",
     "build": "npm run check && npm run bundle && node -e \"require('fs').copyFileSync('index.html','dist/index.html')\"",
-    "watch": "npm run bundle -- --watch"
+    "watch": "npm run bundle -- --watch",
+    "demo": "node demo/server.mjs"
   },
   "devDependencies": {
     "@fontsource-variable/anek-bangla": "6.0.0",
