@@ -6,7 +6,7 @@ export type CaseStep = {
   title?: string;
   result?: string;
   reason?: string;
-  unsure?: boolean;
+  unsure?: boolean | string | null;
   model?: string;
   input_tokens?: number | null;
   output_tokens?: number | null;
@@ -74,7 +74,7 @@ export type CaseRecord = {
   status?: string;
   outcome?: string;
   urgent?: boolean;
-  unsure?: boolean;
+  unsure?: boolean | string | null;
   stolen?: number | null;
   frozen?: number | null;
   cash_out?: number | null;
@@ -199,5 +199,5 @@ export function formatMoney(amount?: number | null) {
 
 export function formatUsd(cost?: number | null) {
   const n = typeof cost === "number" && Number.isFinite(cost) ? cost : 0;
-  return "$" + (n < 0.01 && n > 0 ? n.toFixed(4) : n.toFixed(2));
+  return "$" + (n < 1 && n > 0 ? n.toFixed(4) : n.toFixed(2));
 }

@@ -50,6 +50,9 @@ export function CaseDetail({
   const steps = record.steps ?? [];
   const callers = record.callers ?? [];
   const corrections = record.corrections ?? [];
+  const recordUnsureText =
+    typeof record.unsure === "string" ? record.unsure.trim() : "";
+  const recordUnsure = Boolean(recordUnsureText || record.unsure === true);
   const accounts = record.accounts ?? [];
   const talk = record.talk ?? [];
 
@@ -94,9 +97,10 @@ export function CaseDetail({
                 <AlertTriangle size={12} /> Urgent
               </span>
             )}
-            {record.unsure && (
-              <span className="pill amber">
-                <ShieldAlert size={12} /> Uncertain
+            {recordUnsure && (
+              <span className="pill amber" title={recordUnsureText || undefined}>
+                <ShieldAlert size={12} />{" "}
+                {recordUnsureText ? `Uncertain: ${recordUnsureText}` : "Uncertain"}
               </span>
             )}
           </div>
@@ -263,10 +267,13 @@ export function CaseDetail({
           ) : (
             <ol className="step-list">
               {steps.map((s, i) => {
-                const failed = ["FAILED", "ERROR", "REJECTED"].includes(
-                  s.result ?? "",
-                );
-                const tone = failed ? "red" : s.unsure ? "amber" : "green";
+                const failed =
+                  s.kind !== "CLOSE" &&
+                  ["FAILED", "ERROR", "REJECTED"].includes(s.result ?? "");
+                const unsureText =
+                  typeof s.unsure === "string" ? s.unsure.trim() : "";
+                const isUnsure = Boolean(unsureText || s.unsure === true);
+                const tone = failed ? "red" : isUnsure ? "amber" : "green";
                 const docs = s.documents ?? [];
                 const ev = s.evidence ?? [];
                 const inputTokens =
@@ -299,13 +306,16 @@ export function CaseDetail({
                           {s.result && (
                             <span className={`pill ${tone}`}>{formatCaseStatus(s.result)}</span>
                           )}
-                          {s.unsure && (
+                          {isUnsure && (
                             <span className="pill amber">Unsure</span>
                           )}
                           {s.at && <span className="step-time">{s.at}</span>}
                         </div>
                       </div>
                       {s.reason && <p className="step-reason">{s.reason}</p>}
+                      {unsureText && (
+                        <p className="step-reason">Unsure: {unsureText}</p>
+                      )}
                       {(docs.length > 0 || ev.length > 0) && (
                         <div className="step-tags">
                           {docs.map((d, j) => (

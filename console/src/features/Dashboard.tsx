@@ -294,7 +294,8 @@ export function Dashboard({
     const statusOk =
       statusFilter === "ALL" ||
       (c.status ?? "OPEN") === statusFilter ||
-      (statusFilter === "URGENT" && Boolean(c.urgent));
+      (statusFilter === "URGENT" && Boolean(c.urgent)) ||
+      (statusFilter === "UNSURE" && Boolean(c.unsure));
     if (!statusOk) return false;
     if (!caseNeedle) return true;
     const hay = [
@@ -738,7 +739,7 @@ export function Dashboard({
                         onChange={(e) => setCaseQuery(e.target.value)}
                       />
                     </div>
-                    {["ALL", "OPEN", "CLOSED", "URGENT"].map((f) => (
+                    {["ALL", "OPEN", "CLOSED", "URGENT", "UNSURE"].map((f) => (
                       <button
                         key={f}
                         type="button"
@@ -883,9 +884,9 @@ export function Dashboard({
             <>
               <div className="page-head">
                 <div>
-                  <h1 className="page-title">Failures & Quarantined Events</h1>
+                  <h1 className="page-title">Failures & Engine failures</h1>
                   <p className="page-sub">
-                    Failed or rejected case steps and unreadable City events across all banks.
+                    Failed case steps and engine or event failures across all banks.
                   </p>
                 </div>
               </div>
@@ -916,10 +917,10 @@ export function Dashboard({
                 </div>
                 <div className="card">
                   <h2 className="card-title">
-                    Quarantined Events ({eventFailures.length})
+                    Engine failures ({eventFailures.length})
                   </h2>
                   {eventFailures.length === 0 ? (
-                    <p className="muted">No quarantined events.</p>
+                    <p className="muted">No engine failures.</p>
                   ) : (
                     <div className="list-stack">
                       {eventFailures.map((e) => (

@@ -160,16 +160,16 @@ export function MoneyMap({
   if (!money.length && !freezes.length)
     return <p className="muted">No transfer legs recorded for this case yet.</p>;
 
-  // Map active/confirmed/temporary frozen amounts by bank+account and by bank fallback.
+  // Map active/confirmed/under-review frozen amounts by bank+account and by bank fallback.
   const frozenByKey = new Map<string, number>();
   const frozenByBank = new Map<string, number>();
   for (const f of freezes) {
-    if (!f.bank) continue;
+    if (!f || !f.bank) continue;
     const status = (f.status ?? "").toUpperCase();
     if (
       status === "ACTIVE" ||
       status === "CONFIRMED" ||
-      status === "TEMPORARY" ||
+      status === "UNDER_REVIEW" ||
       status === "RELEASED_TO_VICTIM" ||
       status === "FROZEN"
     ) {
