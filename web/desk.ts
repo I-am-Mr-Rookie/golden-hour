@@ -27,22 +27,19 @@ type RecordView = {
 type Queue = {cases:RecordView[], total_cost_usd:number, failures?:{case_id?:string,at?:string,bank?:string,kind:string,result:string}[]}
 
 const main = document.querySelector('main')!
-const brand = '<strong class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#30AFFF"/><path d="M5 17h16M7 14a6 6 0 0 1 12 0M13 5v2" stroke="#062438" stroke-width="2" stroke-linecap="round" fill="none"/></svg>Golden Hour</strong>'
+const brandMark = '<svg width="24" height="24" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="6" fill="#22AD01"/><path d="M5.5 17h15M7.5 14a5.5 5.5 0 0 1 11 0M13 5.5v2" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" fill="none"/></svg>'
+const brand = `<strong class="brand">${brandMark}<span>Golden Hour</span></strong>`
 
 const NAV_ICONS: Record<string,string> = {
-  Cases:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>',
-  Failures:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
-  Banks:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10h18M5 10v8M9 10v8M15 10v8M19 10v8M2 18h20M12 3 2 8v2h20V8l-10-5Z"/></svg>',
-  Notices:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
-  Documents:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
+  Cases:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>',
+  Failures:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
+  Banks:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>',
+  Notices:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
+  Documents:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
 }
-const SEC_ICONS = {
-  chat:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
-  flow:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg>',
-  shield:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
-  edit:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
-  alert:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
-}
+const ICON_SEARCH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>'
+const ICON_DOC = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>'
+const ICON_ARROW_DOWN = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>'
 
 const esc = (v:unknown) => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const cost = (n?:number) => Number.isFinite(n) ? '$'+Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:8}) : 'Not reported'
@@ -63,6 +60,15 @@ function label(v?:string|null){
   return clean.charAt(0).toUpperCase()+clean.slice(1)
 }
 const words = (v:unknown) => esc(label(v==null?'':String(v)))
+
+function statusTone(v?:string|null){
+  const k=String(v||'').toUpperCase()
+  if(['RECOVERED','FROZEN','CONFIRMED','ACTIVE','RELEASED_TO_VICTIM','APPROVED'].includes(k))return 'green'
+  if(['OPEN','WAITING','PARTIAL','IN_PROGRESS'].includes(k))return 'purple'
+  if(['FAILED','LOST','ERROR','SUSPENDED'].includes(k))return 'red'
+  if(['UNSURE','PENDING'].includes(k))return 'amber'
+  return 'neutral'
+}
 
 function shortTime(raw?:string){
   if(!raw)return ''
@@ -118,7 +124,7 @@ const hint = (s:string) => `<p class="hint">${s}</p>`
 const button = (action:string,labelText:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(labelText)}</button>`
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
 
-let user:Session|null=null, page='Cases', filter='All', selected='', queue:Queue={cases:[],total_cost_usd:0}
+let user:Session|null=null, page='Cases', filter='All', searchQuery='', selected='', queue:Queue={cases:[],total_cost_usd:0}
 let busy=false, livePoll=false, pollTimer:number|undefined
 
 function stopPoll(){
@@ -150,55 +156,87 @@ function alertText(message:string){
   box.textContent=message
   box.scrollIntoView({block:'nearest'})
 }
+
+/* Screen 1: Bonsai-exact centered auth page (ref: Bonsai 003.png) */
 function signIn(join=false){
   stopPoll()
   livePoll=false
   user=null
   selected=''
   filter='All'
+  searchQuery=''
   page='Cases'
   queue={cases:[],total_cost_usd:0}
-  main.innerHTML=`<div class="entry"><section class="card entry-card">${brand}
-    <h1>${join?'Request bank access':'Sign in'}</h1>
-    ${hint(join?'An administrator must approve your request.':'Use your bank or administrator account.')}
-    <form id="${join?'signup':'login'}">
-    ${join?'<label>Bank<select name="bank" required><option value="">Select a bank</option><option value="BCB">Byte City Bank</option><option value="DOEL">Doel Wallet</option><option value="NEON">Neon Bank</option><option value="OHB">Old Harbour Bank</option><option value="SKY">Skyline Bank</option></select></label>':''}
-    <label>Email<input type="email" name="email" autocomplete="username" required></label>
-    <label>Password<input type="password" name="password" autocomplete="${join?'new':'current'}-password" required></label>
-    ${join?hint('Password length: 12 to 128 bytes.'):''}
-    <div role="alert"></div><button class="primary">${join?'Request approval':'Sign in'}</button>
-    </form>${button(join?'login':'signup',join?'Back to sign in':'Request bank access','','link')}
-    </section></div>`
+  main.innerHTML=`<div class="auth-shell">
+    <div class="auth-bar">
+      ${brand}
+      <div class="auth-switch">
+        <span>${join?'Already have access?':'Need bank access?'}</span>
+        ${button(join?'login':'signup',join?'Back to sign in':'Request bank access','','auth-link')}
+      </div>
+    </div>
+    <div class="auth-body">
+      <section class="auth-box">
+        <h1>${join?'Request bank access':'Sign in'}</h1>
+        ${hint(join?'An administrator must approve your request.':'Use your bank or administrator account.')}
+        <form id="${join?'signup':'login'}">
+          ${join?'<label>Bank<select name="bank" required><option value="">Select a bank</option><option value="BCB">Byte City Bank</option><option value="DOEL">Doel Wallet</option><option value="NEON">Neon Bank</option><option value="OHB">Old Harbour Bank</option><option value="SKY">Skyline Bank</option></select></label>':''}
+          <label>Email<input type="email" name="email" autocomplete="username" placeholder="name@bank.local" required></label>
+          <label>Password<input type="password" name="password" autocomplete="${join?'new':'current'}-password" placeholder="Enter your password" required></label>
+          ${join?hint('Password length: 12 to 128 bytes.'):''}
+          <div role="alert"></div>
+          <button class="auth-submit">${join?'Request approval':'Sign in'}</button>
+        </form>
+      </section>
+    </div>
+  </div>`
 }
+
+/* App Shell: Bonsai sidebar (#FAFAFA) + pure white top bar & workspace (ref: Bonsai 026.png, 055.png, 085.png) */
 function shell(){
   const u=user!
-  const tabs=u.role==='admin'?['Cases','Failures','Banks','Documents']:['Cases','Notices','Documents']
   const active=u.status==='approved'
   const openCount=queue.cases.filter(c=>c.status==='OPEN').length
-  const navBtn=(t:string)=>`<button type="button" class="${t===page?'current':''}" data-do="nav" value="${esc(t)}" aria-label="${esc(t)}">${NAV_ICONS[t]||''}<span class="nav-text">${esc(t)}</span>${t==='Cases'&&openCount?`<span class="nav-badge" aria-hidden="true">${openCount}</span>`:''}</button>`
-  const crumb=active?(selected?`Desk › ${page} › ${selected}`:`Desk › ${page}`):'Desk › Bank access'
-  main.innerHTML=`<div class="desk"><aside>
-    <div class="aside-top">${brand}<span class="role-tag">${esc(u.bank||'Admin')}</span></div>
-    <div class="nav-label">Navigation</div>
-    <nav>${active?tabs.map(navBtn).join(''):''}</nav>
-    <footer>
-      <div class="user-card">
-        <span class="avatar">${esc(initials(u.bank||u.email))}</span>
-        <div class="user-meta"><b>${esc(u.bank||'Administrator')}</b><small>${esc(u.email)}</small></div>
+  const primaryTabs=u.role==='admin'?['Cases','Failures']:['Cases']
+  const workspaceTabs=u.role==='admin'?['Banks','Documents']:['Notices','Documents']
+  const navBtn=(t:string)=>{
+    const badge=t==='Cases'&&openCount?`<span class="nav-pill red" aria-hidden="true">${openCount}</span>`:(t==='Documents'?'<span class="nav-pill new" aria-hidden="true">RULES</span>':'')
+    return `<button type="button" class="${t===page?'current':''}" data-do="nav" value="${esc(t)}" aria-label="${esc(t)}">${NAV_ICONS[t]||''}<span class="nav-text">${esc(t)}</span>${badge}</button>`
+  }
+  const crumbHtml=active
+    ? (selected?`<span class="crumb-muted">${esc(page)}</span><span class="crumb-sep">/</span><b>${esc(selected)}</b>`:`<b>${esc(page)}</b>`)
+    : '<b>Bank access</b>'
+
+  main.innerHTML=`<div class="desk">
+    <aside>
+      <div class="aside-brand">
+        <span class="ws-monogram">${esc(initials(u.bank||'GH'))}</span>
+        <span class="ws-name">${esc(u.bank||'Golden Hour')}</span>
       </div>
-      ${button('logout','Sign out','','ghost-btn')}
-    </footer></aside>
-   <div class="surface">
-     <header>
-       <div class="head-title"><span class="crumb">${esc(crumb)}</span><b>${active?page:'Bank access'}</b></div>
-       <div class="head-actions">
-         ${active&&(page==='Cases'||page==='Failures')?`<button type="button" class="live-btn ${livePoll?'on':''}" data-do="live" aria-pressed="${livePoll}"><i aria-hidden="true"></i>${livePoll?'Live · 10s':'Live off'}</button>`:''}
-         ${button('refresh',active?'Refresh':'Check status','','soft-btn')}
-       </div>
-     </header>
-     <div role="alert"></div>
-     <div id="view">${active?hint('Loading records…'):`<article><div class="card"><h1>${u.status==='pending'?'Waiting for approval':'Access suspended'}</h1>${hint('Only an administrator can approve bank access.')}</div></article>`}</div>
-   </div></div>`
+      ${active?`<label class="side-search" aria-label="Search cases">${ICON_SEARCH}<input type="search" id="quick-search" placeholder="Search" value="${esc(searchQuery)}"><kbd>⌘K</kbd></label>`:''}
+      <nav aria-label="Primary">${active?primaryTabs.map(navBtn).join(''):''}</nav>
+      ${active?`<div class="nav-group-label">Workspace</div><nav aria-label="Workspace">${workspaceTabs.map(navBtn).join('')}</nav>`:''}
+      <footer>
+        <div class="foot-user">
+          <span class="foot-av">${esc(initials(u.bank||u.email))}</span>
+          <div class="foot-meta"><b>${esc(u.bank||'Administrator')}</b><small>${esc(u.email)}</small></div>
+        </div>
+        ${button('logout','Sign out','','foot-out')}
+      </footer>
+    </aside>
+    <div class="surface">
+      <header>
+        <div class="head-crumb">${crumbHtml}</div>
+        <div class="head-actions">
+          ${active&&(page==='Cases'||page==='Failures')?`<button type="button" class="live-btn ${livePoll?'on':''}" data-do="live" aria-pressed="${livePoll}"><i aria-hidden="true"></i>${livePoll?'Live · 10s':'Live off'}</button>`:''}
+          ${button('refresh',active?'Refresh':'Check status','','top-btn')}
+          <span class="top-av" aria-hidden="true">${esc(initials(u.bank||u.email))}</span>
+        </div>
+      </header>
+      <div role="alert"></div>
+      <div id="view">${active?hint('Loading records…'):`<article class="single-col"><div class="panel"><h1>${u.status==='pending'?'Waiting for approval':'Access suspended'}</h1>${hint('Only an administrator can approve bank access.')}</div></article>`}</div>
+    </div>
+  </div>`
 }
 const view=()=>document.getElementById('view')!
 
@@ -206,10 +244,10 @@ function updateNavBadge(){
   const openCount=queue.cases.filter(c=>c.status==='OPEN').length
   const btn=document.querySelector('nav button[value="Cases"]')
   if(!btn)return
-  const existing=btn.querySelector('.nav-badge')
+  const existing=btn.querySelector('.nav-pill')
   if(openCount){
     if(existing)existing.textContent=String(openCount)
-    else btn.insertAdjacentHTML('beforeend',`<span class="nav-badge">${openCount}</span>`)
+    else btn.insertAdjacentHTML('beforeend',`<span class="nav-pill red" aria-hidden="true">${openCount}</span>`)
   }else if(existing)existing.remove()
 }
 
@@ -219,38 +257,54 @@ async function load(){
   if(page==='Banks'){
     const {banks}=await api<{banks:Bank[]}>('/banks')
     banks.sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending'))
-    view().innerHTML=`<article><div class="card"><h1>Bank access</h1>${hint('Suspending access signs officers out. Case handling continues.')}
-    ${banks.map(b=>`<section class="row"><div><b>${esc(b.bank)}</b> · <span class="pill subtle">${esc(label(b.status))}</span><br><small>${esc(b.email)}</small></div>
-      ${b.status==='approved'?button('suspend','Suspend',b.id):button('approve','Approve',b.id,'primary')}</section>`).join('')||hint('No banks have requested access.')}</div></article>`
+    view().innerHTML=`<article class="single-col">
+      <div class="page-head"><h1>Bank access</h1>${hint('Suspending access signs officers out. Case handling continues.')}</div>
+      <div class="panel table-panel">
+        ${banks.map(b=>`<section class="list-row">
+          <div class="row-left"><span class="mono-sq">${esc(b.bank?.slice(0,2)||'BK')}</span><div><b>${esc(b.bank)}</b><small>${esc(b.email)}</small></div></div>
+          <div class="row-right"><span class="dot-pill ${statusTone(b.status)}">${esc(label(b.status))}</span>${b.status==='approved'?button('suspend','Suspend',b.id,'soft-btn'):button('approve','Approve',b.id,'primary')}</div>
+        </section>`).join('')||hint('No banks have requested access.')}
+      </div>
+    </article>`
   }else if(page==='Documents'){
     const {documents}=await api<Documents>('/documents')
-    view().innerHTML=`<article><div class="card"><h1>Bank documents</h1>${hint('Read only. Issued by the banks and the city.')}
+    view().innerHTML=`<article class="single-col">
+      <div class="page-head"><h1>Bank documents</h1>${hint('Read only. Issued by the banks and the city.')}</div>
       ${documents.length>3?'<input type="search" id="doc-search" class="doc-search" aria-label="Filter documents" placeholder="Filter by bank, ID, or title…">':''}
-      <div id="doc-list">${documents.map(d=>`<details data-doc="${esc((d.issuer+' '+d.id+' '+d.title).toLowerCase())}"><summary><span class="pill subtle">${esc(d.issuer)}</span> <b>${esc(d.id)}</b> · ${esc(d.title)}</summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</div></div></article>`
+      <div class="panel" id="doc-list">${documents.map(d=>`<details data-doc="${esc((d.issuer+' '+d.id+' '+d.title).toLowerCase())}"><summary><span class="mono-tag">${esc(d.issuer)}</span><b>${esc(d.id)}</b><span>${esc(d.title)}</span></summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</div>
+    </article>`
   }else if(page==='Notices'){
     const {notices}=await api<{notices:Notice[]}>('/notices')
-    view().innerHTML=`<article><div class="card"><h1>Bank notices</h1>${hint('These answers help customers. They cannot authorize a freeze.')}
-      <details><summary>Add notice</summary>${noticeForm()}</details>
-      ${notices.map(n=>`<details><summary>${esc(n.title)}</summary>${noticeForm(n)}</details>`).join('')||hint('No notices published.')}</div></article>`
+    view().innerHTML=`<article class="single-col">
+      <div class="page-head"><h1>Bank notices</h1>${hint('These answers help customers. They cannot authorize a freeze.')}</div>
+      <div class="panel">
+        <details><summary><b>Add notice</b></summary>${noticeForm()}</details>
+        ${notices.map(n=>`<details><summary><b>${esc(n.title)}</b></summary>${noticeForm(n)}</details>`).join('')||hint('No notices published.')}
+      </div>
+    </article>`
   }else{
     queue=await api<Queue>('/cases')
     updateNavBadge()
     if(page==='Failures'){
-      const stepRows=queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · <span class="pill urgent">${esc(label(f.result))}</span><br><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</section>`).join('')||hint('No failures recorded.')
-      view().innerHTML=`<article class="case-article">
-        <div class="card section-card"><h1>Failed actions</h1>${hint('Failed or rejected case actions.')}${stepRows}</div>
-        <div class="card section-card"><div class="top-meta"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div id="ev-fail-list">${hint('Incoming city events that failed.')}</div></div>
+      const stepRows=queue.failures?.map(f=>`<section class="list-row">
+        <div class="row-left"><span class="mono-sq red">${esc((f.bank||'ER').slice(0,2))}</span><div><b>${esc(f.kind)}</b><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div></div>
+        <div class="row-right"><span class="dot-pill red">${esc(label(f.result))}</span>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</div>
+      </section>`).join('')||hint('No failures recorded.')
+      view().innerHTML=`<article class="single-col stack-lg">
+        <div><div class="page-head"><h1>Failed actions</h1>${hint('Failed or rejected case actions.')}</div><div class="panel table-panel">${stepRows}</div></div>
+        <div><div class="panel-head-row"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div class="panel table-panel" id="ev-fail-list">${hint('Incoming city events that failed.')}</div></div>
       </article>`
     }else await inbox(selected)
   }
 }
+
 function noticeForm(n?:Notice){
   return `<form data-id="${esc(n?.id)}" class="notice"><label>Title<input required name="title" value="${esc(n?.title)}"></label>
    <label>Answer<textarea required name="body">${esc(n?.body)}</textarea></label>
-   <div><button class="primary">${n?'Save changes':'Publish notice'}</button> ${n?button('delete','Remove',n.id):''}</div></form>`
+   <div class="form-actions"><button class="primary">${n?'Save changes':'Publish notice'}</button> ${n?button('delete','Remove',n.id,'soft-btn'):''}</div></form>`
 }
 function flags(c:RecordView){
-  return (c.urgent?'<span class="pill urgent">Urgent</span>':'')+(c.unsure?'<span class="pill unsure">Unsure</span>':'')
+  return (c.urgent?'<span class="dot-pill red">Urgent</span>':'')+(c.unsure?'<span class="dot-pill amber">Unsure</span>':'')
 }
 function casePriority(c:RecordView){
   const isOpen=c.status==='OPEN'
@@ -260,6 +314,7 @@ function casePriority(c:RecordView){
   return 3
 }
 
+/* Bonsai Home Overview (ref: Bonsai 026.png — unified KPI bar + Needs Attention + Bank Exposure) */
 function renderOverview(all:RecordView[]){
   if(!all.length)return ''
   const openCount=all.filter(c=>c.status==='OPEN').length
@@ -268,51 +323,84 @@ function renderOverview(all:RecordView[]){
   const totalFrozen=all.reduce((s,c)=>s+(c.frozen||0),0)
   const freezePct=totalStolen>0?Math.min(100,Math.round((totalFrozen/totalStolen)*100)):0
   const recoveredCount=all.filter(c=>c.outcome==='RECOVERED').length
-  const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,5)
-  return `<article class="case-article">
-    <div class="overview-head">
+  const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,6)
+
+  // Bank activity bar rows (ref: Top Paying Clients in Bonsai 026.png)
+  const bankTotals=new Map<string,{stolen:number,frozen:number,count:number}>()
+  for(const c of all){
+    for(const b of c.banks||[]){
+      const cur=bankTotals.get(b)||{stolen:0,frozen:0,count:0}
+      cur.stolen+=c.stolen||0
+      cur.frozen+=c.frozen||0
+      cur.count+=1
+      bankTotals.set(b,cur)
+    }
+  }
+  const bankList=[...bankTotals.entries()].sort((a,b)=>b[1].stolen-a[1].stolen).slice(0,5)
+  const maxBank=Math.max(1,...bankList.map(([,v])=>v.stolen))
+
+  const who=user?.bank ? `${user.bank} Desk` : 'Golden Hour Desk'
+  return `<article class="overview-wrap">
+    <div class="ov-greeting stagger-1">
       <small>Live monitoring queue</small>
-      <h1>Case desk overview</h1>
+      <h1>${esc(who)}</h1>
       <p class="hint">Pick a case on the left to review the full record.</p>
     </div>
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-top"><span>Open cases</span><span class="kpi-badge amber">${urgentCount} urgent</span></div>
-        <div class="kpi-val">${openCount}</div>
-        <small>${all.length} total in queue</small>
-        <div class="bar"><i style="width:${all.length?Math.round((openCount/all.length)*100):0}%"></i></div>
+
+    <section class="bonsai-kpi-strip stagger-2" aria-label="Queue metrics">
+      <div class="kpi-cell">
+        <span class="kpi-label">Open Cases</span>
+        <strong class="kpi-num">${openCount}</strong>
+        <small>${urgentCount} urgent across ${all.length} total</small>
       </div>
-      <div class="kpi-card hero">
-        <div class="kpi-top"><span>Total frozen</span><span class="kpi-badge hero-pill">${freezePct}% held</span></div>
-        <div class="kpi-val">${amount(totalFrozen)}</div>
-        <small>Of ${amount(totalStolen)} stolen</small>
-        <div class="bar"><i style="width:${freezePct}%"></i></div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Total Frozen</span>
+        <strong class="kpi-num green">${amount(totalFrozen)}</strong>
+        <small>${freezePct}% of ${amount(totalStolen)} stolen</small>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-top"><span>Recovered</span><span class="kpi-badge teal">${recoveredCount} closed</span></div>
-        <div class="kpi-val">${recoveredCount}</div>
-        <small>Returned to callers</small>
-        <div class="bar"><i style="width:${all.length?Math.round((recoveredCount/all.length)*100):0}%"></i></div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Recovered</span>
+        <strong class="kpi-num">${recoveredCount}</strong>
+        <small>Returned to originating accounts</small>
       </div>
+    </section>
+
+    <div class="ov-grid stagger-3">
+      <section class="panel">
+        <div class="panel-head"><h2>Needs Attention</h2><span class="count-tag">${attention.length}</span></div>
+        ${attention.length?`<div class="task-list">${attention.map(c=>`<button type="button" class="task-row" data-do="case" value="${esc(c.id)}">
+          <div class="task-main"><b>${title(c)}</b><small>${esc(c.id)} · Frozen ${amount(c.frozen)}</small></div>
+          <div class="task-pills">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></div>
+        </button>`).join('')}</div>`:hint('No urgent or open cases right now.')}
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Bank Exposure</h2><span class="count-tag">${bankList.length} banks</span></div>
+        <div class="meter-list">${bankList.map(([b,v])=>`<div class="meter-row">
+          <span class="mono-sq">${esc(b.slice(0,2))}</span>
+          <div class="meter-mid">
+            <div class="meter-top"><b>${esc(b)}</b><span class="meter-val">${amount(v.stolen)}</span></div>
+            <div class="meter-track"><i style="width:${Math.round((v.stolen/maxBank)*100)}%"></i></div>
+          </div>
+        </div>`).join('')||hint('No bank activity yet.')}</div>
+      </section>
     </div>
-    ${attention.length?`<section class="card section-card">
-      <div class="sec-head"><span class="sec-icon amber">${SEC_ICONS.alert}</span><h2>Needs attention</h2><span class="pill subtle">${attention.length}</span></div>
-      <div class="attn-list">${attention.map(c=>`<div class="attn-row">
-        <div class="attn-info">
-          <b>${title(c)}</b>
-          <div class="status">${flags(c)}<span class="pill state">${words(c.outcome||c.status)}</span><small>${esc(c.id)}</small></div>
-        </div>
-        ${button('case','Inspect',c.id,'soft-btn')}
-      </div>`).join('')}</div>
-    </section>`:''}
   </article>`
+}
+
+function matchesSearch(c:RecordView, q:string){
+  if(!q)return true
+  const hay=[c.id,c.run,c.status,c.outcome,...(c.banks||[]),...(c.callers||[]).map(x=>x.name||'')].join(' ').toLowerCase()
+  return hay.includes(q)
 }
 
 async function inbox(id=''){
   const all=[...queue.cases].sort((a,b)=>casePriority(a)-casePriority(b)||Number(b.unsure)-Number(a.unsure))
   const choices=['All','Urgent','Unsure','Theft','Rejected or released','With freezes',...new Set(all.map(c=>c.outcome||c.status))]
   if(!choices.includes(filter))filter='All'
+  const q=searchQuery.trim().toLowerCase()
   const rows=all.filter(c=>{
+    if(!matchesSearch(c,q))return false
     switch(filter){
       case 'All':return true
       case 'Urgent':return c.urgent
@@ -330,13 +418,13 @@ async function inbox(id=''){
     <small>${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}</small></div>
     <div class="case-items">${rows.map(c=>`<button data-do="case" value="${esc(c.id)}" class="case ${c.id===id?'current':''}">
       <div class="case-row-top"><b>${title(c)}</b><span class="case-id">${esc(c.id)}</span></div>
-      <span class="status">${flags(c)}<span class="pill state">${words(c.outcome||c.status)}</span></span>
+      <span class="status">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></span>
       <span class="case-meta">Frozen: ${amount(c.frozen)} · AI ${cost(c.llm_cost_usd)}</span></button>`).join('')||hint(all.length?'No matching cases.':'No cases recorded yet.')}</div></section>
     <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):renderOverview(rows)}</div></div>`
   if(id){
     const c=await api<RecordView>(url(id))
-    const crumb=document.querySelector('.crumb')
-    if(crumb)crumb.textContent=`Desk › ${page} › ${c.id}`
+    const crumb=document.querySelector('.head-crumb')
+    if(crumb)crumb.innerHTML=`<span class="crumb-muted">${esc(page)}</span><span class="crumb-sep">/</span><b>${esc(c.id)}</b>`
     document.getElementById('detail')!.innerHTML=button('back','Back to cases','','back')+detail(c)
   }
 }
@@ -388,10 +476,11 @@ function renderEvidenceLinks(ids:string[]|undefined, evidenceIndex:Map<string,nu
   if(!ids?.length)return ''
   return ids.map(id=>{
     const idx=evidenceIndex.get(id)
-    return idx!=null ? button('source',id,idx,'ev-link') : `<span class="ev-tag">${esc(id)}</span>`
-  }).join(' ')
+    return idx!=null ? `<button type="button" class="ref-chip" data-do="source" value="${idx}">${ICON_DOC}<span>${esc(id)}</span></button>` : `<span class="ref-chip static">${esc(id)}</span>`
+  }).join('')
 }
 
+/* Section 2: Bonsai Activity-Feed style Conversation (ref: Bonsai 055.png) */
 function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
   const callers=c.callers||[]
   const talk=c.talk||[]
@@ -403,42 +492,50 @@ function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
     const lastUsIdx=[...talk].map((t,i)=>t.from==='US'?i:-1).filter(i=>i>=0).at(-1)
     const extraCallers=callers.filter(a=>a.message?.trim() && !talk.some(t=>t.from==='CALLER'&&t.text===a.message))
     count=talk.length+extraCallers.length
-    const extraHtml=extraCallers.map(a=>`<div class="turn from-caller">
-      <div class="turn-avatar caller-av">${esc(initials(a.name||a.bank||'C'))}</div>
-      <div class="turn-body">
-        <div class="turn-head"><span><b>${esc([a.name||'Customer',a.bank].filter(Boolean).join(' · '))}</b> <span class="badge claim">Customer claim</span></span><time>${esc(shortTime(a.at))}</time></div>
-        <p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p>
+    const extraHtml=extraCallers.map(a=>`<div class="feed-row">
+      <span class="feed-av caller">${esc(initials(a.name||a.bank||'C'))}</span>
+      <div class="feed-content">
+        <div class="feed-head">
+          <span><b>${esc(a.name||'Customer')}</b>${a.bank?` <span class="feed-bank">${esc(a.bank)}</span>`:''} <span class="inline-tag claim">Customer claim</span></span>
+          <time>${esc(shortTime(a.at))}</time>
+        </div>
+        <div class="feed-msg caller"><p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p></div>
       </div>
     </div>`).join('')
 
     const turnsHtml=talk.map((t,i)=>{
       const isCaller=t.from==='CALLER'
       const caller=isCaller?callerByBank(t.bank):undefined
-      const speaker=isCaller
-        ? [caller?.name||'Customer', t.bank].filter(Boolean).join(' · ')
-        : [t.bank||'Desk', i===lastUsIdx?'Final reply':(t.text.includes('?')?'Question':'Reply')].filter(Boolean).join(' · ')
-      const badge=isCaller?'<span class="badge claim">Customer claim</span>':'<span class="badge reply">Our reply</span>'
+      const whoName=isCaller?(caller?.name||'Customer'):(t.bank||'Desk')
+      const subRole=isCaller?(t.bank||''):(i===lastUsIdx?'Final reply':(t.text.includes('?')?'Question':'Reply'))
+      const tag=isCaller?'<span class="inline-tag claim">Customer claim</span>':'<span class="inline-tag reply">Our reply</span>'
       const ev=renderEvidenceLinks(t.evidence, evidenceIndex)
       const avText=isCaller?initials(caller?.name||t.bank||'C'):initials(t.bank||'GH')
-      return `<div class="turn ${isCaller?'from-caller':'from-us'}">
-        <div class="turn-avatar ${isCaller?'caller-av':'reply-av'}">${esc(avText)}</div>
-        <div class="turn-body">
-          <div class="turn-head"><span><b>${esc(speaker)}</b> ${badge}</span><time>${esc(shortTime(t.at))}</time></div>
-          <p class="copy"${caller?.language?` lang="${esc(caller.language)}"`:''}>${esc(t.text)}</p>
-          ${ev?`<div class="turn-ev">${ev}</div>`:''}
+      return `<div class="feed-row">
+        <span class="feed-av ${isCaller?'caller':'reply'}">${esc(avText)}</span>
+        <div class="feed-content">
+          <div class="feed-head">
+            <span><b>${esc(whoName)}</b>${subRole?` <span class="feed-bank">${esc(subRole)}</span>`:''} ${tag}</span>
+            <time>${esc(shortTime(t.at))}</time>
+          </div>
+          <div class="feed-msg ${isCaller?'caller':'reply'}"><p class="copy"${caller?.language?` lang="${esc(caller.language)}"`:''}>${esc(t.text)}</p></div>
+          ${ev?`<div class="chip-row">${ev}</div>`:''}
         </div>
       </div>`
     }).join('')
-    bodyHtml=`<div class="thread">${extraHtml}${turnsHtml}</div>`
+    bodyHtml=`<div class="feed">${extraHtml}${turnsHtml}</div>`
   }else{
     const messages=callers.filter(a=>a.message?.trim())
     count=messages.length
     if(messages.length){
-      bodyHtml=`<div class="thread">${messages.map(a=>`<div class="turn from-caller">
-        <div class="turn-avatar caller-av">${esc(initials(a.name||a.bank||'C'))}</div>
-        <div class="turn-body">
-          <div class="turn-head"><span><b>${esc([a.name||'Customer',a.bank].filter(Boolean).join(' · '))}</b> <span class="badge claim">Customer claim</span></span><time>${esc(shortTime(a.at))}</time></div>
-          <p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p>
+      bodyHtml=`<div class="feed">${messages.map(a=>`<div class="feed-row">
+        <span class="feed-av caller">${esc(initials(a.name||a.bank||'C'))}</span>
+        <div class="feed-content">
+          <div class="feed-head">
+            <span><b>${esc(a.name||'Customer')}</b>${a.bank?` <span class="feed-bank">${esc(a.bank)}</span>`:''} <span class="inline-tag claim">Customer claim</span></span>
+            <time>${esc(shortTime(a.at))}</time>
+          </div>
+          <div class="feed-msg caller"><p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p></div>
         </div>
       </div>`).join('')}</div>`
     }else{
@@ -447,8 +544,8 @@ function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
     }
   }
 
-  return `<section class="card section-card">
-    <div class="sec-head"><span class="sec-icon amber">${SEC_ICONS.chat}</span><h2>Conversation</h2>${count?`<span class="pill subtle">${count}</span>`:''}</div>
+  return `<section class="case-sec" id="sec-conversation" tabindex="-1">
+    <div class="sec-bar"><h2>Conversation</h2>${count?`<span class="count-tag">${count}</span>`:''}</div>
     ${bodyHtml}
   </section>`
 }
@@ -513,37 +610,39 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
   }
 }
 
-function renderNodeCard(node:VisualNode, evidenceIndex:Map<string,number>){
+/* Section 3: Bonsai Ledger-Style Rectangular Money Map (ref: Bonsai 070.png + 450.png + 055.png) */
+function renderAccountRow(node:VisualNode, evidenceIndex:Map<string,number>){
   const rm=roleInfo(node.role)
   const ev=renderEvidenceLinks(node.evidence, evidenceIndex)
   const whyHtml=node.why.length
-    ? `<p class="acct-why">${esc(node.why.join(' · '))}</p>`
+    ? `<p class="ledger-why">${esc(node.why.join(' · '))}</p>`
     : node.redacted
-      ? `<p class="acct-why muted">Other bank details hidden.</p>`
+      ? `<p class="ledger-why muted">Other bank details hidden.</p>`
       : ''
-  return `<div class="acct-card ${rm.cls}">
-    <div class="acct-head">
-      <span class="acct-role ${rm.cls}">${esc(rm.label)}</span>
-      ${node.freezeLabel?`<span class="acct-freeze">${esc(node.freezeLabel)}</span>`:''}
-    </div>
-    <div class="acct-id-row">
-      <b class="acct-bank">${esc(node.bank)}</b>
-      ${node.account?`<span class="acct-num">${esc(node.account)}</span>`:(node.role!=='CASH'?'<span class="acct-num muted">Private</span>':'')}
+  const pillTone=node.role==='SUSPECTED'?'red':node.role==='ORDINARY'?'green':node.role==='UNSURE'?'amber':node.role==='CALLER'?'blue':node.role==='PASSED'?'purple':'neutral'
+  return `<div class="ledger-acct">
+    <div class="ledger-acct-top">
+      <div class="ledger-id">
+        <span class="mono-sq ${node.role==='CASH'?'muted-sq':''}">${esc(node.bank.slice(0,2).toUpperCase())}</span>
+        <div>
+          <div class="ledger-title-line"><b>${esc(node.bank)}</b>${node.account?`<span class="ledger-num">${esc(node.account)}</span>`:(node.role!=='CASH'?'<span class="ledger-num muted">Private</span>':'')}</div>
+          <span class="dot-pill ${pillTone}">${esc(rm.label)}</span>
+        </div>
+      </div>
+      ${node.freezeLabel?`<span class="freeze-pill">${esc(node.freezeLabel)}</span>`:''}
     </div>
     ${whyHtml}
-    ${ev?`<div class="acct-ev">${ev}</div>`:''}
+    ${ev?`<div class="chip-row">${ev}</div>`:''}
   </div>`
 }
 
-function renderArrow(leg:MoneyLeg, index:number){
-  return `<div class="map-arrow" id="source-${index}" tabindex="-1">
-    <span class="arrow-stem" aria-hidden="true"></span>
-    <span class="arrow-pill">
-      <b class="arrow-amt">${amount(leg.amount)}</b>
-      <span class="arrow-meta">${esc(shortTime(leg.at))}</span>
-      ${leg.ref?`<span class="arrow-ref">${esc(leg.ref)}</span>`:''}
-    </span>
-    <span class="arrow-head" aria-hidden="true"></span>
+function renderTransferStrip(leg:MoneyLeg, index:number){
+  return `<div class="ledger-hop" id="source-${index}" tabindex="-1">
+    <span class="hop-icon" aria-hidden="true">${ICON_ARROW_DOWN}</span>
+    <span class="hop-label">${leg.to==='CASH'?'Cashed out':'Transferred'}</span>
+    <b class="hop-amt">${amount(leg.amount)}</b>
+    <span class="hop-time">${esc(shortTime(leg.at))}</span>
+    ${leg.ref?`<span class="hop-ref">${esc(leg.ref)}</span>`:''}
   </div>`
 }
 
@@ -551,7 +650,7 @@ function renderMoneyMap(c:RecordView, evidenceIndex:Map<string,number>){
   const remote=user?.bank?c.banks?.filter(b=>b!==user?.bank):[]
   const money=c.money||[]
 
-  let mapHtml=''
+  let flowHtml=''
   if(money.length){
     const endpoints=money.map((m,i)=>({
       from:buildVisualNode(c, m.from_bank, m.from, i===0),
@@ -561,41 +660,44 @@ function renderMoneyMap(c:RecordView, evidenceIndex:Map<string,number>){
     }))
     const isChain=endpoints.every((e,i)=>i===0 || e.from.key===endpoints[i-1].to.key)
     if(isChain){
-      const parts:string[]=[renderNodeCard(endpoints[0].from, evidenceIndex)]
+      const parts:string[]=[renderAccountRow(endpoints[0].from, evidenceIndex)]
       for(const e of endpoints){
-        parts.push(renderArrow(e.leg, e.index))
-        parts.push(renderNodeCard(e.to, evidenceIndex))
+        parts.push(renderTransferStrip(e.leg, e.index))
+        parts.push(renderAccountRow(e.to, evidenceIndex))
       }
-      mapHtml=`<div class="map-flow">${parts.join('')}</div>`
+      flowHtml=`<div class="ledger-box">${parts.join('')}</div>`
     }else{
-      mapHtml=endpoints.map(e=>`<div class="map-flow">${renderNodeCard(e.from, evidenceIndex)}${renderArrow(e.leg, e.index)}${renderNodeCard(e.to, evidenceIndex)}</div>`).join('')
+      flowHtml=endpoints.map(e=>`<div class="ledger-box">${renderAccountRow(e.from, evidenceIndex)}${renderTransferStrip(e.leg, e.index)}${renderAccountRow(e.to, evidenceIndex)}</div>`).join('')
     }
   }else if(c.accounts?.length){
     const nodes=c.accounts.map(a=>buildVisualNode(c, a.bank, a.account, a.role==='CALLER'))
-    mapHtml=`<div class="map-flow">${nodes.map(n=>renderNodeCard(n, evidenceIndex)).join('')}</div>`
+    flowHtml=`<div class="ledger-box">${nodes.map(n=>renderAccountRow(n, evidenceIndex)).join('')}</div>`
   }else{
-    mapHtml=hint('No transfers recorded.')
+    flowHtml=hint('No transfers recorded.')
   }
 
   const freezesHtml=c.freezes?.length
-    ? `<div class="freeze-list">${c.freezes.map((f,i)=>`<div class="freeze-row" id="source-${money.length+i}" tabindex="-1">
-        <span class="tx-badge">${esc(f.bank)}</span>
-        <div class="freeze-info">
-          <div class="freeze-top"><b>${esc(f.bank)}${f.account?' '+esc(f.account):''}</b><span class="freeze-amt">${amount(f.amount)}</span></div>
-          <div class="freeze-sub">
-            <span class="pill state">${words(f.status)}</span>
-            ${f.kind?`<span class="pill subtle">${words(f.kind)}</span>`:''}
-            ${f.at||f.id||f.basis?`<small>${esc([shortTime(f.at),f.id,f.basis].filter(Boolean).join(' · '))}</small>`:''}
+    ? `<div class="panel table-panel">${c.freezes.map((f,i)=>`<div class="freeze-line" id="source-${money.length+i}" tabindex="-1">
+        <div class="row-left">
+          <span class="mono-sq green-sq">${esc(f.bank.slice(0,2))}</span>
+          <div>
+            <b>${esc(f.bank)}${f.account?' · '+esc(f.account):''}</b>
+            <small>${esc([shortTime(f.at),f.id,f.basis].filter(Boolean).join(' · '))}</small>
           </div>
+        </div>
+        <div class="row-right">
+          <span class="dot-pill ${statusTone(f.status)}">${words(f.status)}</span>
+          ${f.kind?`<span class="mono-tag">${words(f.kind)}</span>`:''}
+          <b class="freeze-num">${amount(f.amount)}</b>
         </div>
       </div>`).join('')}</div>`
     : hint('No freezes recorded.')
 
-  return `<section class="card section-card">
-    <div class="sec-head"><span class="sec-icon sky">${SEC_ICONS.flow}</span><h2>Money map</h2>${remote?.length?`<span class="pill subtle">Other banks limited</span>`:''}</div>
+  return `<section class="case-sec" id="sec-money" tabindex="-1">
+    <div class="sec-bar"><h2>Money map</h2>${remote?.length?`<span class="count-tag">Other banks limited</span>`:''}</div>
     ${remote?.length?hint('Other banks ('+esc(remote.join(', '))+'): details hidden.'):''}
-    ${mapHtml}
-    <h3 id="freezes" tabindex="-1" class="sub-head">Freezes</h3>
+    ${flowHtml}
+    <h3 id="freezes" tabindex="-1" class="sub-label">Freezes</h3>
     ${freezesHtml}
   </section>`
 }
@@ -613,29 +715,36 @@ function isKeyDecision(s:Step){
 function renderStepItem(s:Step, evidenceIndex:Map<string,number>){
   const ev=renderEvidenceLinks(s.evidence, evidenceIndex)
   return `<li class="step-item">
-    <div class="step-meta"><span>${esc(shortTime(s.at))}${s.bank?' · '+esc(s.bank):''} · ${words(s.kind)}</span><span>Step ${esc(s.n)}</span></div>
-    <h3>${esc(s.title)} <span class="result">${words(s.result)}</span></h3>
+    <div class="step-top">
+      <span class="step-meta">${esc(shortTime(s.at))}${s.bank?' · '+esc(s.bank):''} · ${words(s.kind)}</span>
+      <span class="step-num">Step ${esc(s.n)}</span>
+    </div>
+    <h3>${esc(s.title)} <span class="dot-pill ${statusTone(s.result)}">${words(s.result)}</span></h3>
     <p class="copy">${esc(s.reason)}</p>
-    ${s.unsure?`<p class="unsure-box">Unsure${typeof s.unsure==='string'?': '+esc(s.unsure):''}</p>`:''}
-    ${s.documents?.length?`<div class="step-refs"><span>Rule</span> ${s.documents.map(d=>button('document',d,d,'ev-link')).join(' ')}</div>`:''}
-    ${ev?`<div class="step-refs"><span>Evidence</span> ${ev}</div>`:''}
+    ${s.unsure?`<p class="unsure-note">Unsure${typeof s.unsure==='string'?': '+esc(s.unsure):''}</p>`:''}
+    ${s.documents?.length||ev?`<div class="step-links">
+      ${s.documents?.length?`<div class="chip-group"><span class="chip-lbl">Rule</span>${s.documents.map(d=>`<button type="button" class="ref-chip rule" data-do="document" value="${esc(d)}">${ICON_DOC}<span>${esc(d)}</span></button>`).join('')}</div>`:''}
+      ${ev?`<div class="chip-group"><span class="chip-lbl">Evidence</span>${ev}</div>`:''}
+    </div>`:''}
     ${s.model||s.cost_usd!=null?`<small class="step-cost">${esc(s.model||'')}${s.cost_usd!=null?' · '+cost(s.cost_usd):''}</small>`:''}
   </li>`
 }
 
+/* Section 4: Decisions */
 function renderDecisions(c:RecordView, evidenceIndex:Map<string,number>){
   const steps=c.steps||[]
-  if(!steps.length)return `<section class="card section-card"><div class="sec-head"><span class="sec-icon teal">${SEC_ICONS.shield}</span><h2 id="timeline" tabindex="-1">Decisions</h2></div>${hint('No steps visible yet.')}</section>`
+  if(!steps.length)return `<section class="case-sec"><div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2></div>${hint('No steps visible yet.')}</section>`
   const keySteps=steps.filter(isKeyDecision)
   const shown=keySteps.length?keySteps:steps
   const routine=keySteps.length?steps.filter(s=>!isKeyDecision(s)):[]
-  return `<section class="card section-card">
-    <div class="sec-head"><span class="sec-icon teal">${SEC_ICONS.shield}</span><h2 id="timeline" tabindex="-1">Decisions</h2><span class="pill subtle">${shown.length} key</span></div>
+  return `<section class="case-sec">
+    <div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2><span class="count-tag">${shown.length} key</span></div>
     <ol class="timeline">${shown.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol>
     ${routine.length?`<details class="all-steps"><summary>Show all steps (${routine.length} routine)</summary><ol class="timeline">${steps.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol></details>`:''}
   </section>`
 }
 
+/* Case Detail: Bonsai 085.png / 070.png 2-column Project/Deal architecture */
 function detail(c:RecordView){
   const steps=c.steps||[]
   const evidenceIndex=new Map<string,number>()
@@ -644,55 +753,83 @@ function detail(c:RecordView){
   const dateStr=extractDate(c)
   const statusText=c.outcome?label(c.outcome):label(c.status)
   const freezePct=c.stolen>0?Math.min(100,Math.round((c.frozen/c.stolen)*100)):0
-  const cashPct=c.stolen>0?Math.min(100,Math.round((c.cash_out/c.stolen)*100)):0
+  const monoCode=(c.money?.[0]?.from_bank||c.banks?.[0]||c.id).slice(0,2).toUpperCase()
 
-  return `<article class="case-article">
-    <section class="card case-top">
-      <div class="top-meta">
-        <small>Run ${esc(c.run)} · ${esc(c.id)}${dateStr?' · '+esc(dateStr):''}</small>
-        <span class="cost-chip">${user?.role==='bank'?'Bank':'Total'} AI <b>${cost(c.llm_cost_usd)}</b></span>
+  return `<article class="case-shell">
+    <div class="case-header">
+      <div class="case-header-main">
+        <span class="mono-sq lg">${esc(monoCode)}</span>
+        <div class="case-title-block">
+          <h1>${title(c)}</h1>
+          <div class="status">
+            ${flags(c)}
+            <span class="dot-pill ${statusTone(c.outcome||c.status)}">${esc(statusText)}</span>
+            ${c.outcome&&c.status?`<span class="mono-tag">${words(c.status)}</span>`:''}
+          </div>
+        </div>
       </div>
-      <h1>${title(c)}</h1>
-      <div class="status">
-        ${flags(c)}
-        <span class="pill state">${esc(statusText)}</span>
-        ${c.outcome&&c.status?`<span class="pill subtle">${words(c.status)}</span>`:''}
+      <div class="header-meter">
+        <span class="meter-lbl">Frozen</span>
+        <div class="mini-bar"><i style="width:${freezePct}%"></i></div>
+        <span class="meter-pct">${freezePct}%</span>
       </div>
-      <p class="summary-lead">${esc(summarySentence(c))}</p>
-      <div class="top-actions">
-        <div class="jump">${button('timeline','Review decisions')}${button('freezes','Check freezes')}</div>
-        ${c.linked?.length?`<div class="linked"><span>Linked</span>${c.linked.map(id=>button('case',id,id,'ev-link')).join(' ')}</div>`:''}
-      </div>
-    </section>
+    </div>
 
-    <section class="kpi-grid" aria-label="Case totals">
-      <div class="kpi-card">
-        <div class="kpi-top"><span>Stolen</span><span class="kpi-badge slate">Reported</span></div>
-        <div class="kpi-val">${amount(c.stolen)}</div>
-        <div class="bar"><i style="width:${c.stolen>0?100:0}%"></i></div>
-      </div>
-      <div class="kpi-card ${c.frozen>0?'hero':''}">
-        <div class="kpi-top"><span>Frozen</span><span class="kpi-badge ${c.frozen>0?'hero-pill':'teal'}">${freezePct}%</span></div>
-        <div class="kpi-val">${amount(c.frozen)}</div>
-        <div class="bar"><i style="width:${freezePct}%"></i></div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-top"><span>Cashed out</span><span class="kpi-badge ${c.cash_out>0?'rose':'slate'}">${cashPct}%</span></div>
-        <div class="kpi-val">${amount(c.cash_out)}</div>
-        <div class="bar ${c.cash_out>0?'rose-bar':''}"><i style="width:${cashPct}%"></i></div>
-      </div>
-    </section>
+    <div class="case-tabs" role="navigation" aria-label="Case sections">
+      <button type="button" class="tab-link active" data-do="sec-conversation">Conversation</button>
+      <button type="button" class="tab-link" data-do="sec-money">Money map</button>
+      <button type="button" class="tab-link" data-do="freezes">Check freezes</button>
+      <button type="button" class="tab-link" data-do="timeline">Review decisions</button>
+      <button type="button" class="tab-link" data-do="sec-correct">Correct</button>
+    </div>
 
-    ${renderConversation(c, evidenceIndex)}
-    ${renderMoneyMap(c, evidenceIndex)}
-    ${renderDecisions(c, evidenceIndex)}
+    <div class="case-grid">
+      <div class="case-main">
+        <p class="summary-strip">${esc(summarySentence(c))}</p>
+        ${renderConversation(c, evidenceIndex)}
+        ${renderMoneyMap(c, evidenceIndex)}
+        ${renderDecisions(c, evidenceIndex)}
 
-    <section class="card section-card">
-      <div class="sec-head"><span class="sec-icon slate">${SEC_ICONS.edit}</span><h2>Correct a decision</h2></div>
-      ${c.corrections?.map(x=>`<p class="copy correction-note">${esc(x.bank)} · ${esc(x.reason)}</p>`).join('')||hint('No corrections recorded.')}
-      ${user?.role==='bank'&&steps.length?`<form id="correction"><label>Wrong decision<select name="step" required>${steps.map(s=>`<option value="${esc(s.n)}">${esc(s.n)} · ${esc(s.title||s.kind)}</option>`).join('')}</select></label>
-        <label>Why was it wrong?<textarea required name="reason"></textarea></label><button class="primary">Record correction</button></form>`:''}
-    </section>
+        <section class="case-sec" id="sec-correct" tabindex="-1">
+          <div class="sec-bar"><h2>Correct a decision</h2></div>
+          ${c.corrections?.map(x=>`<p class="copy correction-note"><b>${esc(x.bank)}</b> · ${esc(x.reason)}</p>`).join('')||hint('No corrections recorded.')}
+          ${user?.role==='bank'&&steps.length?`<form id="correction"><label>Wrong decision<select name="step" required>${steps.map(s=>`<option value="${esc(s.n)}">${esc(s.n)} · ${esc(s.title||s.kind)}</option>`).join('')}</select></label>
+            <label>Why was it wrong?<textarea required name="reason" placeholder="Explain what the system missed…"></textarea></label><div class="form-actions"><button class="primary">Record correction</button></div></form>`:''}
+        </section>
+      </div>
+
+      <aside class="case-props" aria-label="Case properties">
+        <div class="prop-group">
+          <div class="prop-heading">Properties</div>
+          <dl class="prop-dl">
+            <div><dt>Case ID</dt><dd class="mono">${esc(c.id)}</dd></div>
+            <div><dt>Run</dt><dd class="mono">${esc(c.run)}</dd></div>
+            ${dateStr?`<div><dt>Date</dt><dd>${esc(dateStr)}</dd></div>`:''}
+            <div><dt>Status</dt><dd>${words(c.status)}</dd></div>
+            <div><dt>${user?.role==='bank'?'Bank AI':'Total AI'}</dt><dd class="mono">${cost(c.llm_cost_usd)}</dd></div>
+          </dl>
+        </div>
+
+        <div class="prop-group">
+          <div class="prop-heading">Financials</div>
+          <dl class="prop-dl">
+            <div><dt>Stolen</dt><dd class="mono">${amount(c.stolen)}</dd></div>
+            <div><dt>Frozen</dt><dd class="mono green">${amount(c.frozen)}</dd></div>
+            <div><dt>Cashed out</dt><dd class="mono ${c.cash_out>0?'red':''}">${amount(c.cash_out)}</dd></div>
+          </dl>
+        </div>
+
+        ${c.banks?.length?`<div class="prop-group">
+          <div class="prop-heading">Banks</div>
+          <div class="bank-chips">${c.banks.map(b=>`<span class="bank-chip"><span class="mono-sq xs">${esc(b.slice(0,2))}</span>${esc(b)}</span>`).join('')}</div>
+        </div>`:''}
+
+        ${c.linked?.length?`<div class="prop-group">
+          <div class="prop-heading">Linked cases</div>
+          <div class="chip-row">${c.linked.map(id=>button('case',id,id,'ref-chip')).join('')}</div>
+        </div>`:''}
+      </aside>
+    </div>
   </article>`
 }
 
@@ -723,16 +860,31 @@ async function action(work:()=>Promise<void>,initial=false){
     busy=false
   }
 }
+
+function jumpTo(elId:string){
+  const h=document.getElementById(elId)
+  if(!h)return
+  h.focus()
+  h.scrollIntoView({block:'center',behavior:'smooth'})
+  h.classList.remove('flash-focus')
+  void h.offsetWidth
+  h.classList.add('flash-focus')
+}
+
 main.onclick=e=>{
   const b=(e.target as Element).closest<HTMLButtonElement>('button[data-do]')
   if(!b)return
   const id=b.value
-  if(b.dataset.do==='timeline'||b.dataset.do==='freezes'||b.dataset.do==='source'){
-    const h=document.getElementById(b.dataset.do==='source'?'source-'+id:b.dataset.do)
-    if(h){h.focus();h.scrollIntoView({block:'center',behavior:'smooth'})}
+  const act=b.dataset.do||''
+  if(act==='timeline'||act==='freezes'||act==='source'||act.startsWith('sec-')){
+    if(b.classList.contains('tab-link')){
+      document.querySelectorAll('.tab-link.active').forEach(t=>t.classList.remove('active'))
+      b.classList.add('active')
+    }
+    jumpTo(act==='source'?'source-'+id:act)
     return
   }
-  if(b.dataset.do==='live'){
+  if(act==='live'){
     livePoll=!livePoll
     b.classList.toggle('on',livePoll)
     b.setAttribute('aria-pressed',String(livePoll))
@@ -741,19 +893,19 @@ main.onclick=e=>{
     return
   }
   void action(async()=>{
-    switch(b.dataset.do){
+    switch(act){
       case 'evfail':{
         const evData=await api<{failures:EventFailure[]}>('/event-failures')
         const box=document.getElementById('ev-fail-list')
         if(box)box.innerHTML=evData.failures?.length
-          ? evData.failures.map(f=>`<section class="row"><div><b>${esc(f.kind||f.event_id||'Event')}</b> · <span class="pill urgent">${esc(label(f.status||'FAILED'))}</span><br><small>${esc([f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></section>`).join('')
+          ? evData.failures.map(f=>`<section class="list-row"><div class="row-left"><span class="mono-sq red">${esc((f.bank||'EV').slice(0,2))}</span><div><b>${esc(f.kind||f.event_id||'Event')}</b><small>${esc([f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></div><span class="dot-pill red">${esc(label(f.status||'FAILED'))}</span></section>`).join('')
           : hint('No event delivery failures.')
         return
       }
       case 'document':{
         const d=(await api<Documents>('/documents')).documents.find(d=>d.id===id)
         const dialog=document.createElement('dialog')
-        dialog.innerHTML=`<form method="dialog"><button>Close</button></form><h2>${esc(id)} ${esc(d?.title)}</h2><p class="copy">${esc(d?.body||'No text available for this reference.')}</p>`
+        dialog.innerHTML=`<div class="dlg-head"><div><span class="mono-tag">${esc(d?.issuer||'RULE')}</span><h2>${esc(id)} ${esc(d?.title)}</h2></div><form method="dialog"><button class="soft-btn">Close</button></form></div><p class="copy">${esc(d?.body||'No text available for this reference.')}</p>`
         dialog.onclose=()=>dialog.remove()
         main.append(dialog)
         dialog.showModal()
@@ -763,7 +915,7 @@ main.onclick=e=>{
       case 'login':return signIn()
       case 'logout':await api('/logout','POST');return signIn()
       case 'refresh':return session()
-      case 'nav':page=id;selected='';filter='All';return load()
+      case 'nav':page=id;selected='';filter='All';searchQuery='';return load()
       case 'back':return inbox()
       case 'case':
         if(page!=='Cases'){page='Cases';shell()}
@@ -771,7 +923,7 @@ main.onclick=e=>{
         return inbox(id)
       case 'suspend':
       case 'approve':{
-        const suspend=b.dataset.do==='suspend'
+        const suspend=act==='suspend'
         if(suspend&&!confirm('Suspend this bank and sign its officers out?'))return
         await api('/banks/'+encodeURIComponent(id),'PATCH',{status:suspend?'suspended':'approved'})
         return load()
@@ -790,6 +942,9 @@ main.oninput=e=>{
     document.querySelectorAll<HTMLElement>('#doc-list details').forEach(el=>{
       el.hidden=Boolean(q && !el.dataset.doc?.includes(q))
     })
+  }else if(input.id==='quick-search'){
+    searchQuery=input.value
+    if(page==='Cases')void inbox(selected)
   }
 }
 main.onchange=e=>{
@@ -816,5 +971,11 @@ main.onsubmit=e=>{
     await load()
   })
 }
+window.addEventListener('keydown',e=>{
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
+    const s=document.getElementById('quick-search') as HTMLInputElement|null
+    if(s){e.preventDefault();s.focus();s.select()}
+  }
+})
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
 void action(session,true)
