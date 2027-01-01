@@ -2,6 +2,7 @@ import '@fontsource/ibm-plex-sans/400.css'
 import '@fontsource/ibm-plex-sans/500.css'
 import '@fontsource/ibm-plex-sans/600.css'
 import '@fontsource/ibm-plex-sans/700.css'
+import '@fontsource-variable/anek-bangla'
 import '@fontsource/ibm-plex-mono/400.css'
 import '@fontsource/ibm-plex-mono/500.css'
 import '@fontsource/ibm-plex-mono/600.css'
@@ -11,8 +12,14 @@ type Session = {role: 'admin'|'bank', bank: string|null, status: string, email: 
 type Bank = Session & {id:number}
 type Notice = {id:number,title:string,body:string}
 type Documents = {documents:{id:string,title:string,issuer:string,body:string|null}[]}
-type EventFailure = {run_id?:string,n?:number,at?:string,bank?:string,event_id?:string,kind?:string,error?:string,reason?:string,status?:string}
-type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string}
+type EventFailure = {run_id?:string|number,n?:number,at?:string,bank?:string,event_id?:string,kind?:string,error?:string,reason?:string,status?:string}
+type AiStatusInfo = {
+  enabled:boolean,
+  reason?:string,
+  primary?:{provider?:string,mode?:string,small_model?:string,strong_model?:string|null},
+  backup?:{provider?:string,model?:string}|null
+}
+type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string,repeat_count?:number}
 type Caller = {name?:string,bank?:string,message?:string,language?:string,at?:string}
 type TalkTurn = {at?:string,bank?:string,from:string,text:string,evidence?:string[]}
 type AccountNode = {bank:string,account?:string,role:string,why?:string[],evidence?:string[],frozen?:number}
@@ -48,9 +55,18 @@ const amount = (n:unknown) => typeof n==='number' && Number.isFinite(n) ? 'BDT '
 const STATUS_LABELS: Record<string,string> = {
   OPEN:'Open', CLOSED:'Closed', RUN_ENDED:'Closed', LOST:'Lost', RECOVERED:'Frozen in full',
   PARTIAL:'Partially frozen', REJECTED:'Refused', RELEASED:'Released',
-  RELEASED_TO_VICTIM:'Frozen', ACTIVE:'Held', WAITING:'Waiting',
+  RELEASE_REFUSED:'Release refused', DUPLICATE:'Duplicate',
+  RELEASED_TO_VICTIM:'Frozen', ACTIVE:'Held', UNDER_REVIEW:'Under review', WAITING:'Waiting',
   CONFIRMED:'Confirmed', FROZEN:'Frozen', FAILED:'Failed', CLEAR:'Clear',
-  NO_FREEZE:'Refused', SENT:'Sent', UNSURE:'Unsure', FULL:'Full freeze', TEMPORARY:'Temporary hold'
+  NO_FREEZE:'Refused', SENT:'Sent', UNSURE:'Unsure',
+  FULL:'Full freeze', PERMANENT:'Permanent freeze', TEMPORARY:'Temporary hold',
+  ACCEPTED:'Accepted', APPROVED:'Approved', REFUSED:'Refused', VERIFIED:'Verified',
+  HELD:'Withheld', PENDING:'Pending', RETRYING:'Retrying', WATCHING:'Watching',
+  CAUTION:'Prior correction', UNVERIFIED:'Claim logged', QUEUED:'Queued',
+  AVAILABLE:'Received', LATER:'Waiting on caller', MISSING:'Unavailable',
+  REQUEST_FREEZE:'Freeze request', CONFIRM_FREEZE:'Confirm freeze', RELEASE_FREEZE:'Release freeze',
+  HOLD_REVIEW:'Hold review', RULE_CHANGE:'Rule change', ASK_CALLER:'Ask caller',
+  WATCH_ACCOUNT:'Watch account', ESCALATE:'Escalation', GUARD:'Guard check', JUDGE:'Judgment'
 }
 function label(v?:string|null){
   if(!v)return ''
@@ -63,10 +79,10 @@ const words = (v:unknown) => esc(label(v==null?'':String(v)))
 
 function statusTone(v?:string|null){
   const k=String(v||'').toUpperCase()
-  if(['RECOVERED','FROZEN','CONFIRMED','ACTIVE','RELEASED_TO_VICTIM','APPROVED'].includes(k))return 'green'
-  if(['OPEN','WAITING','PARTIAL','IN_PROGRESS'].includes(k))return 'purple'
-  if(['FAILED','LOST','ERROR','SUSPENDED'].includes(k))return 'red'
-  if(['UNSURE','PENDING'].includes(k))return 'amber'
+  if(['RECOVERED','FROZEN','CONFIRMED','ACTIVE','RELEASED_TO_VICTIM','APPROVED','ACCEPTED','VERIFIED','CLEAR'].includes(k))return 'green'
+  if(['OPEN','WAITING','PARTIAL','IN_PROGRESS','WATCHING','AVAILABLE'].includes(k))return 'purple'
+  if(['FAILED','LOST','ERROR','SUSPENDED','REJECTED','REFUSED','RELEASE_REFUSED','NO_FREEZE','DENIED','DECLINED'].includes(k))return 'red'
+  if(['UNSURE','PENDING','UNDER_REVIEW','CAUTION','HELD','RETRYING','LATER'].includes(k))return 'amber'
   return 'neutral'
 }
 
@@ -124,8 +140,17 @@ const hint = (s:string) => `<p class="hint">${s}</p>`
 const button = (action:string,labelText:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(labelText)}</button>`
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
 
+function isCorrectionStep(s:Step){
+  return String(s.result||'').toUpperCase()==='CAUTION' || /earlier correction/i.test(s.title||'')
+}
+function hasAppliedCorrection(c:RecordView){
+  return (c.steps||[]).some(isCorrectionStep)
+}
+
 let user:Session|null=null, page='Cases', filter='All', searchQuery='', selected='', queue:Queue={cases:[],total_cost_usd:0}
-let busy=false, livePoll=true, pollTimer:number|undefined
+let activeCase:RecordView|null=null, showAllSteps=false
+let busy=false, polling=false, livePoll=true, pollTimer:number|undefined
+let lastQueueKey='', lastCaseKey='', lastEvFailKey='', lastAiKey=''
 
 function stopPoll(){
   if(pollTimer!==undefined){clearInterval(pollTimer);pollTimer=undefined}
@@ -134,10 +159,12 @@ function syncPoll(){
   stopPoll()
   if(!livePoll||user?.status!=='approved')return
   pollTimer=window.setInterval(()=>{
-    if(busy||document.hidden||document.querySelector('dialog[open]'))return
+    if(busy||polling||document.hidden||document.querySelector('dialog[open]'))return
     const tag=document.activeElement?.tagName
     if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return
-    if(page==='Cases'||page==='Failures')void action(()=>load())
+    const draft=document.querySelector<HTMLTextAreaElement>('#correction textarea')
+    if(draft&&draft.value.trim())return
+    if(page==='Cases'||page==='Failures')void silentRefresh()
   },10000)
 }
 
@@ -161,10 +188,13 @@ function signIn(join=false){
   stopPoll()
   user=null
   selected=''
+  activeCase=null
+  showAllSteps=false
   filter='All'
   searchQuery=''
   page='Cases'
   queue={cases:[],total_cost_usd:0}
+  lastQueueKey=lastCaseKey=lastEvFailKey=lastAiKey=''
   main.innerHTML=`<div class="auth-shell">
     <div class="auth-bar">
       ${brand}
@@ -188,6 +218,18 @@ function signIn(join=false){
       </section>
     </div>
   </div>`
+}
+
+function updateBreadcrumb(caseId=''){
+  const crumb=document.querySelector('.head-crumb')
+  if(!crumb||!user)return
+  if(user.status!=='approved'){
+    crumb.innerHTML='<b>Bank access</b>'
+    return
+  }
+  crumb.innerHTML=caseId
+    ? `<span class="crumb-muted">${esc(page)}</span><span class="crumb-sep">/</span><b>${esc(caseId)}</b>`
+    : `<b>${esc(page)}</b>`
 }
 
 function shell(){
@@ -249,6 +291,113 @@ function updateNavBadge(){
   }else if(existing)existing.remove()
 }
 
+function renderAiStatusBody(info:AiStatusInfo|null){
+  if(!info)return hint('AI configuration status is unavailable.')
+  if(!info.enabled){
+    return `<div class="list-row"><div class="row-left"><span class="mono-sq red">AI</span><div><b>AI degraded</b><small>${esc(info.reason||'No active model provider configured.')}</small></div></div><span class="dot-pill amber">Degraded</span></div>`
+  }
+  const primary=info.primary
+  const backup=info.backup
+  const models=[primary?.small_model,primary?.strong_model].filter(Boolean).join(' · ')
+  return `<div class="ai-grid">
+    <div class="ai-kv"><span>Status</span><span class="dot-pill green">Online</span></div>
+    <div class="ai-kv"><span>Primary</span><b>${esc(primary?.provider||'Active')}${primary?.mode?` (${esc(primary.mode)})`:''}</b>${models?`<small class="mono">${esc(models)}</small>`:''}</div>
+    <div class="ai-kv"><span>Backup</span><b>${esc(backup?.model||backup?.provider||'None configured')}</b></div>
+  </div>`
+}
+
+function renderEventFailuresBody(failures:EventFailure[]|undefined){
+  if(!failures?.length)return hint('No event delivery failures.')
+  return failures.map(f=>`<section class="list-row">
+    <div class="row-left"><span class="mono-sq red">${esc((f.bank||'EV').slice(0,2))}</span><div><b>${esc(f.kind||f.event_id||'Event')}</b><small>${esc([f.run_id!=null?'Run '+f.run_id:'',f.n!=null?'#'+f.n:'',f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></div>
+    <span class="dot-pill red">${esc(label(f.status||'FAILED'))}</span>
+  </section>`).join('')
+}
+
+function renderFailedStepsBody(){
+  return queue.failures?.map(f=>`<section class="list-row">
+    <div class="row-left"><span class="mono-sq red">${esc((f.bank||'ER').slice(0,2))}</span><div><b>${esc(label(f.kind))}</b><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div></div>
+    <div class="row-right"><span class="dot-pill red">${esc(label(f.result))}</span>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</div>
+  </section>`).join('')||hint('No failures recorded.')
+}
+
+async function fetchFailuresExtras(silent=false){
+  const [evRes, aiRes] = await Promise.allSettled([
+    api<{failures:EventFailure[]}>('/event-failures'),
+    api<AiStatusInfo>('/ai/status')
+  ])
+  if(evRes.status==='fulfilled'){
+    const key=JSON.stringify(evRes.value.failures||[])
+    if(!silent||key!==lastEvFailKey){
+      lastEvFailKey=key
+      const box=document.getElementById('ev-fail-list')
+      if(box)box.innerHTML=renderEventFailuresBody(evRes.value.failures)
+    }
+  }else if(!silent){
+    const box=document.getElementById('ev-fail-list')
+    if(box)box.innerHTML=hint('Could not load event delivery failures.')
+  }
+  if(aiRes.status==='fulfilled'){
+    const key=JSON.stringify(aiRes.value)
+    if(!silent||key!==lastAiKey){
+      lastAiKey=key
+      const box=document.getElementById('ai-status-box')
+      if(box)box.innerHTML=renderAiStatusBody(aiRes.value)
+    }
+  }else if(!silent){
+    const box=document.getElementById('ai-status-box')
+    if(box)box.innerHTML=renderAiStatusBody(null)
+  }
+}
+
+async function silentRefresh(){
+  if(polling||busy||!user||user.status!=='approved')return
+  polling=true
+  try{
+    const nextQueue=await api<Queue>('/cases')
+    const qKey=JSON.stringify(nextQueue)
+    const queueChanged=qKey!==lastQueueKey
+    if(queueChanged){
+      queue=nextQueue
+      lastQueueKey=qKey
+      updateNavBadge()
+    }
+    if(page==='Failures'){
+      if(queueChanged){
+        const stepBox=document.getElementById('step-fail-list')
+        if(stepBox)stepBox.innerHTML=renderFailedStepsBody()
+      }
+      await fetchFailuresExtras(true)
+      return
+    }
+    if(page==='Cases'){
+      if(queueChanged)patchQueuePane(false)
+      if(selected){
+        const nextCase=await api<RecordView>(url(selected))
+        const cKey=JSON.stringify(nextCase)
+        if(cKey!==lastCaseKey){
+          lastCaseKey=cKey
+          activeCase=nextCase
+          const detailEl=document.getElementById('detail')
+          if(detailEl){
+            const prevScroll=detailEl.scrollTop
+            detailEl.innerHTML=button('back','Back to cases','','back')+detail(nextCase,true)
+            detailEl.scrollTop=prevScroll
+          }
+        }
+      }
+    }
+  }catch(e){
+    const status=e instanceof Failure?e.status:0
+    if(status===401||status===403){
+      signIn()
+      alertText(status===401?'Your session ended. Sign in again.':(e instanceof Failure?e.message:'Access denied.'))
+    }
+  }finally{
+    polling=false
+  }
+}
+
 async function load(){
   shell()
   if(user?.status!=='approved'){stopPoll();return}
@@ -283,16 +432,17 @@ async function load(){
     </article>`
   }else{
     queue=await api<Queue>('/cases')
+    lastQueueKey=JSON.stringify(queue)
     updateNavBadge()
     if(page==='Failures'){
-      const stepRows=queue.failures?.map(f=>`<section class="list-row">
-        <div class="row-left"><span class="mono-sq red">${esc((f.bank||'ER').slice(0,2))}</span><div><b>${esc(f.kind)}</b><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="row-right"><span class="dot-pill red">${esc(label(f.result))}</span>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</div>
-      </section>`).join('')||hint('No failures recorded.')
+      lastEvFailKey=''
+      lastAiKey=''
       view().innerHTML=`<article class="single-col stack-lg">
-        <div><div class="page-head"><h1>Failed actions</h1>${hint('Failed or rejected case actions.')}</div><div class="panel table-panel">${stepRows}</div></div>
-        <div><div class="panel-head-row"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div class="panel table-panel" id="ev-fail-list">${hint('Incoming city events that failed.')}</div></div>
+        <div><div class="panel-head-row"><h2>AI service status</h2></div><div class="panel table-panel" id="ai-status-box">${hint('Checking AI configuration…')}</div></div>
+        <div><div class="page-head"><h1>Failed actions</h1>${hint('Failed or rejected case actions across banks.')}</div><div class="panel table-panel" id="step-fail-list">${renderFailedStepsBody()}</div></div>
+        <div><div class="panel-head-row"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div class="panel table-panel" id="ev-fail-list">${hint('Loading event failures…')}</div></div>
       </article>`
+      await fetchFailuresExtras(false)
     }else await inbox(selected)
   }
 }
@@ -303,7 +453,9 @@ function noticeForm(n?:Notice){
    <div class="form-actions"><button class="primary">${n?'Save changes':'Publish notice'}</button> ${n?button('delete','Remove',n.id,'soft-btn'):''}</div></form>`
 }
 function flags(c:RecordView){
-  return (c.urgent?'<span class="dot-pill red">Urgent</span>':'')+(c.unsure?'<span class="dot-pill amber">Unsure</span>':'')
+  return (c.urgent?'<span class="dot-pill red">Urgent</span>':'')
+    +(c.unsure?'<span class="dot-pill amber">Unsure</span>':'')
+    +(hasAppliedCorrection(c)?'<span class="dot-pill amber">Prior correction</span>':'')
 }
 function casePriority(c:RecordView){
   const isOpen=c.status==='OPEN'
@@ -313,7 +465,7 @@ function casePriority(c:RecordView){
   return 3
 }
 
-function renderOverview(all:RecordView[]){
+function renderOverview(all:RecordView[], animate=true){
   if(!all.length)return ''
   const openCount=all.filter(c=>c.status==='OPEN').length
   const urgentCount=all.filter(c=>c.urgent).length
@@ -323,15 +475,18 @@ function renderOverview(all:RecordView[]){
   const fullFrozenCount=all.filter(c=>c.outcome==='RECOVERED').length
   const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,8)
   const who=user?.bank ? `${user.bank} Desk` : 'Golden Hour Desk'
+  const s1=animate?' stagger-1':''
+  const s2=animate?' stagger-2':''
+  const s3=animate?' stagger-3':''
 
   return `<article class="overview-wrap">
-    <div class="ov-greeting stagger-1">
+    <div class="ov-greeting${s1}">
       <small>Live monitoring queue</small>
       <h1>${esc(who)}</h1>
       <p class="hint">Pick a case on the left to review the full record.</p>
     </div>
 
-    <section class="kpi-strip stagger-2" aria-label="Queue metrics">
+    <section class="kpi-strip${s2}" aria-label="Queue metrics">
       <div class="kpi-cell">
         <span class="kpi-label">Open Cases</span>
         <strong class="kpi-num">${openCount}</strong>
@@ -349,7 +504,7 @@ function renderOverview(all:RecordView[]){
       </div>
     </section>
 
-    <section class="panel stagger-3">
+    <section class="panel${s3}">
       <div class="panel-head"><h2>Needs Attention</h2><span class="count-tag">${attention.length}</span></div>
       ${attention.length?`<div class="task-list">${attention.map(c=>`<button type="button" class="task-row" data-do="case" value="${esc(c.id)}">
         <div class="task-main"><b>${title(c)}</b><small>${esc(c.id)} · Frozen ${amount(c.frozen)}</small></div>
@@ -365,7 +520,7 @@ function matchesSearch(c:RecordView, q:string){
   return hay.includes(q)
 }
 
-async function inbox(id=''){
+function filteredQueue(){
   const all=[...queue.cases].sort((a,b)=>casePriority(a)-casePriority(b)||Number(b.unsure)-Number(a.unsure))
   const choices=['All','Urgent','Unsure','Theft','Rejected or released','With freezes',...new Set(all.map(c=>c.outcome||c.status))]
   if(!choices.includes(filter))filter='All'
@@ -377,26 +532,68 @@ async function inbox(id=''){
       case 'Urgent':return c.urgent
       case 'Unsure':return c.unsure
       case 'Theft':return c.stolen>0||['RECOVERED','LOST','PARTIAL'].includes(c.outcome||'')
-      case 'Rejected or released':return ['REJECTED','RELEASED'].includes(c.outcome||'')
+      case 'Rejected or released':return ['REJECTED','RELEASED','RELEASE_REFUSED','DUPLICATE'].includes(c.outcome||'')
       case 'With freezes':return c.freezes?.length
       default:return (c.outcome||c.status)===filter
     }
   })
+  return {all, choices, rows}
+}
+
+function renderCaseItemsHtml(rows:RecordView[], allCount:number){
+  return rows.map(c=>`<button data-do="case" value="${esc(c.id)}" class="case ${c.id===selected?'current':''}">
+    <div class="case-row-top"><b>${title(c)}</b><span class="case-id">${esc(c.id)}</span></div>
+    <span class="status">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></span>
+    <span class="case-meta">Frozen: ${amount(c.frozen)} · AI ${cost(c.llm_cost_usd)}</span></button>`).join('')||hint(allCount?'No matching cases.':'No cases recorded yet.')
+}
+
+function patchQueuePane(animateOverview=false){
+  const {all, choices, rows}=filteredQueue()
+  const optLabel=(t:string)=>['All','Urgent','Unsure','Theft','Rejected or released','With freezes'].includes(t)?t:label(t)
+  const filterEl=document.getElementById('filter') as HTMLSelectElement|null
+  if(filterEl){
+    filterEl.innerHTML=choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(optLabel(t))}</option>`).join('')
+  }
+  const summaryEl=document.getElementById('queue-summary')
+  if(summaryEl){
+    summaryEl.textContent=`${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}`
+  }
+  const listWrap=document.querySelector<HTMLElement>('.list')
+  const prevScroll=listWrap?.scrollTop||0
+  const itemsEl=document.querySelector<HTMLElement>('.case-items')
+  if(itemsEl)itemsEl.innerHTML=renderCaseItemsHtml(rows, all.length)
+  if(listWrap)listWrap.scrollTop=prevScroll
+  if(!selected){
+    const detailEl=document.getElementById('detail')
+    if(detailEl)detailEl.innerHTML=renderOverview(rows, animateOverview)
+  }
+}
+
+async function inbox(id=''){
+  const {all, choices, rows}=filteredQueue()
+  const changedCase=id!==selected
   selected=id
+  if(changedCase){
+    showAllSteps=false
+    activeCase=null
+    lastCaseKey=''
+  }
+  updateBreadcrumb(id)
   const optLabel=(t:string)=>['All','Urgent','Unsure','Theft','Rejected or released','With freezes'].includes(t)?t:label(t)
   view().innerHTML=`<div class="split ${id?'opened':''}"><section class="list">
-    <div class="tools"><label>Filter cases<select id="filter">${choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(optLabel(t))}</option>`).join('')}</select></label>
-    <small>${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}</small></div>
-    <div class="case-items">${rows.map(c=>`<button data-do="case" value="${esc(c.id)}" class="case ${c.id===id?'current':''}">
-      <div class="case-row-top"><b>${title(c)}</b><span class="case-id">${esc(c.id)}</span></div>
-      <span class="status">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></span>
-      <span class="case-meta">Frozen: ${amount(c.frozen)} · AI ${cost(c.llm_cost_usd)}</span></button>`).join('')||hint(all.length?'No matching cases.':'No cases recorded yet.')}</div></section>
-    <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):renderOverview(rows)}</div></div>`
+    <div class="tools">
+      <label class="mob-search" aria-label="Search cases">${ICON_SEARCH}<input type="search" id="mobile-search" placeholder="Search cases…" value="${esc(searchQuery)}"></label>
+      <label>Filter cases<select id="filter">${choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(optLabel(t))}</option>`).join('')}</select></label>
+      <small id="queue-summary">${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}</small>
+    </div>
+    <div class="case-items">${renderCaseItemsHtml(rows, all.length)}</div></section>
+    <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):renderOverview(rows, true)}</div></div>`
   if(id){
     const c=await api<RecordView>(url(id))
-    const crumb=document.querySelector('.head-crumb')
-    if(crumb)crumb.innerHTML=`<span class="crumb-muted">${esc(page)}</span><span class="crumb-sep">/</span><b>${esc(c.id)}</b>`
-    document.getElementById('detail')!.innerHTML=button('back','Back to cases','','back')+detail(c)
+    activeCase=c
+    lastCaseKey=JSON.stringify(c)
+    updateBreadcrumb(c.id)
+    document.getElementById('detail')!.innerHTML=button('back','Back to cases','','back')+detail(c,false)
   }
 }
 
@@ -417,8 +614,8 @@ function summarySentence(c:RecordView){
     happened=`Report logged for ${c.banks?.join(', ')||'this case'}.`
   }
 
-  const activeFreezes=(c.freezes||[]).filter(f=>f.status==='ACTIVE')
-  const frozenBanks=[...new Set(activeFreezes.map(f=>f.bank).filter(Boolean))]
+  const heldFreezes=(c.freezes||[]).filter(f=>f.status==='ACTIVE'||f.status==='UNDER_REVIEW')
+  const frozenBanks=[...new Set(heldFreezes.map(f=>f.bank).filter(Boolean))]
   const atBanks=frozenBanks.length?' at '+frozenBanks.join(', '):''
   let where=''
   if(c.outcome==='RECOVERED'){
@@ -522,7 +719,7 @@ function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
 
 type VisualNode = {
   key:string, bank:string, account?:string, role:string,
-  why:string[], evidence:string[], frozen:number, freezeLabel?:string, redacted:boolean
+  why:string[], evidence:string[], frozen:number, freezeLabel?:string, freezeTone?:'green'|'amber', redacted:boolean
 }
 
 function matchAccount(accounts:AccountNode[], bank?:string, rawLabel?:string){
@@ -553,8 +750,13 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
     return true
   })
   const activeFreeze=matchingFreezes.find(f=>f.status==='ACTIVE'||f.status==='RELEASED_TO_VICTIM')
-  const frozenAmt=activeFreeze ? activeFreeze.amount : (acct?.frozen || 0)
-  const freezeLabel=frozenAmt>0 ? `Frozen · ${amount(frozenAmt)}` : undefined
+  const reviewFreeze=matchingFreezes.find(f=>f.status==='UNDER_REVIEW')
+  const chosen=activeFreeze||reviewFreeze
+  const frozenAmt=chosen ? chosen.amount : (acct?.frozen || 0)
+  const freezeTone=reviewFreeze && !activeFreeze ? 'amber' : 'green'
+  const freezeLabel=frozenAmt>0
+    ? `${reviewFreeze && !activeFreeze ? 'Under review' : 'Frozen'} · ${amount(frozenAmt)}`
+    : undefined
 
   const role=acct?.role || (isOrigin && (c.callers||[]).some(x=>!x.bank||x.bank===effectiveBank) ? 'CALLER' : 'UNSURE')
   const why=acct?.why?.length ? acct.why : []
@@ -569,6 +771,7 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
     evidence,
     frozen:frozenAmt,
     freezeLabel,
+    freezeTone,
     redacted
   }
 }
@@ -591,7 +794,7 @@ function renderAccountRow(node:VisualNode, evidenceIndex:Map<string,number>){
           <span class="dot-pill ${pillTone}">${esc(rm.label)}</span>
         </div>
       </div>
-      ${node.freezeLabel?`<span class="freeze-pill">${esc(node.freezeLabel)}</span>`:''}
+      ${node.freezeLabel?`<span class="freeze-pill ${node.freezeTone==='amber'?'amber':''}">${esc(node.freezeLabel)}</span>`:''}
     </div>
     ${whyHtml}
     ${ev?`<div class="chip-row">${ev}</div>`:''}
@@ -665,21 +868,24 @@ function renderMoneyMap(c:RecordView, evidenceIndex:Map<string,number>){
 }
 
 function isKeyDecision(s:Step){
-  if(s.unsure)return true
+  if(s.unsure || isCorrectionStep(s))return true
   const kind=String(s.kind||'').toUpperCase()
   const res=String(s.result||'').toUpperCase()
-  if(['REPLY','ACK','ACCEPTED','LOG','NOTIFY','PING','QUEUED','RECEIVED'].includes(kind))return false
-  if(['FREEZE','DECISION','JUDGE','JUDGMENT','CONFIRM','RELEASE','REFUSE','CLOSE','INTAKE','OUTCOME','RECOVERY'].includes(kind))return true
-  if(['FROZEN','CONFIRMED','RELEASED','REFUSED','NO_FREEZE','REJECTED','CLOSED','RECOVERED','FAILED','WAITING','UNSURE','PARTIAL','LOST','DENIED','DECLINED'].includes(res))return true
+  if(['PENDING','QUEUED','WATCHING','UNVERIFIED'].includes(res))return false
+  if(['REPLY','ACK','ACCEPTED','LOG','NOTIFY','PING','QUEUED','RECEIVED','READ'].includes(kind))return false
+  if(kind==='GUARD')return res==='HELD'||res==='REJECTED'||res==='FAILED'
+  if(['FREEZE','REQUEST_FREEZE','CONFIRM_FREEZE','RELEASE_FREEZE','ESCALATE','DECISION','JUDGE','JUDGMENT','CONFIRM','RELEASE','REFUSE','CLOSE','INTAKE','OUTCOME','RECOVERY','HOLD_REVIEW','RULE_CHANGE'].includes(kind))return true
+  if(['FROZEN','CONFIRMED','RELEASED','RELEASE_REFUSED','REFUSED','NO_FREEZE','REJECTED','CLOSED','RECOVERED','FAILED','ERROR','WAITING','UNSURE','PARTIAL','LOST','DENIED','DECLINED','APPROVED','VERIFIED','HELD','DUPLICATE','CAUTION'].includes(res))return true
   return false
 }
 
 function renderStepItem(s:Step, evidenceIndex:Map<string,number>){
   const ev=renderEvidenceLinks(s.evidence, evidenceIndex)
-  return `<li class="step-item">
+  const caution=isCorrectionStep(s)
+  return `<li class="step-item${caution?' caution':''}">
     <div class="step-top">
       <span class="step-meta">${esc(shortTime(s.at))}${s.bank?' · '+esc(s.bank):''} · ${words(s.kind)}</span>
-      <span class="step-num">Step ${esc(s.n)}</span>
+      <span class="step-num">Step ${esc(s.n)}${s.repeat_count&&s.repeat_count>1?` · ×${s.repeat_count}`:''}</span>
     </div>
     <h3>${esc(s.title)} <span class="dot-pill ${statusTone(s.result)}">${words(s.result)}</span></h3>
     <p class="copy">${esc(s.reason)}</p>
@@ -694,28 +900,40 @@ function renderStepItem(s:Step, evidenceIndex:Map<string,number>){
 
 function renderDecisions(c:RecordView, evidenceIndex:Map<string,number>){
   const steps=c.steps||[]
-  if(!steps.length)return `<section class="case-sec"><div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2></div>${hint('No steps visible yet.')}</section>`
+  if(!steps.length)return `<section class="case-sec" id="sec-decisions"><div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2></div>${hint('No steps visible yet.')}</section>`
   const keySteps=steps.filter(isKeyDecision)
-  const shown=keySteps.length?keySteps:steps
-  const routine=keySteps.length?steps.filter(s=>!isKeyDecision(s)):[]
-  return `<section class="case-sec">
-    <div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2><span class="count-tag">${shown.length} key</span></div>
+  const hasRoutine=keySteps.length>0 && keySteps.length<steps.length
+  const shown=(!hasRoutine || showAllSteps) ? steps : keySteps
+  const countLabel=showAllSteps || !hasRoutine ? `${shown.length} total` : `${shown.length} key`
+  const toggleBtn=hasRoutine
+    ? button('toggle-steps', showAllSteps?`Show key decisions (${keySteps.length})`:`Show all steps (${steps.length})`, '', 'soft-btn steps-toggle')
+    : ''
+  return `<section class="case-sec" id="sec-decisions">
+    <div class="sec-bar">
+      <div class="sec-bar-left"><h2 id="timeline" tabindex="-1">Decisions</h2><span class="count-tag">${esc(countLabel)}</span></div>
+      ${toggleBtn}
+    </div>
     <ol class="timeline">${shown.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol>
-    ${routine.length?`<details class="all-steps"><summary>Show all steps (${routine.length} routine)</summary><ol class="timeline">${steps.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol></details>`:''}
   </section>`
 }
 
-function detail(c:RecordView){
-  const steps=c.steps||[]
+function buildEvidenceIndex(c:RecordView){
   const evidenceIndex=new Map<string,number>()
   ;(c.money||[]).forEach((m,i)=>{if(m.ref)evidenceIndex.set(m.ref,i)})
   ;(c.freezes||[]).forEach((f,i)=>{if(f.id)evidenceIndex.set(f.id,(c.money?.length||0)+i)})
+  return evidenceIndex
+}
+
+function detail(c:RecordView, silent=false){
+  const steps=c.steps||[]
+  const evidenceIndex=buildEvidenceIndex(c)
   const dateStr=extractDate(c)
   const statusText=c.outcome?label(c.outcome):label(c.status)
   const freezePct=c.stolen>0?Math.min(100,Math.round((c.frozen/c.stolen)*100)):0
   const monoCode=(c.money?.[0]?.from_bank||c.banks?.[0]||c.id).slice(0,2).toUpperCase()
+  const appliedStep=steps.find(isCorrectionStep)
 
-  return `<article class="case-shell">
+  return `<article class="case-shell${silent?' no-anim':''}">
     <div class="case-header">
       <div class="case-header-main">
         <span class="mono-sq lg">${esc(monoCode)}</span>
@@ -746,6 +964,10 @@ function detail(c:RecordView){
     <div class="case-grid">
       <div class="case-main">
         <p class="summary-strip">${esc(summarySentence(c))}</p>
+        ${appliedStep?`<div class="correction-banner" role="note">
+          <span class="dot-pill amber">Prior correction applied</span>
+          <p>${esc(appliedStep.reason)}</p>
+        </div>`:''}
         ${renderConversation(c, evidenceIndex)}
         ${renderMoneyMap(c, evidenceIndex)}
         ${renderDecisions(c, evidenceIndex)}
@@ -810,7 +1032,7 @@ async function action(work:()=>Promise<void>,initial=false){
     const hadSession=!!user
     if(!main.querySelector('[role=alert]')||status===403||(status===401&&user))signIn()
     else if(view()?.firstElementChild?.classList.contains('hint'))view().innerHTML=hint('Refresh to try again.')
-    else if(status===404&&selected){selected='';await inbox()}
+    else if(status===404&&selected){selected='';activeCase=null;await inbox()}
     if(status===401&&initial)return
     alertText(status===401?(hadSession?'Your session ended. Sign in again.':'Check your email and password.'):
       e instanceof Failure?e.message:'Could not reach the portal. Check your connection and try again.')
@@ -844,6 +1066,13 @@ main.onclick=e=>{
     jumpTo(act==='source'?'source-'+id:act)
     return
   }
+  if(act==='toggle-steps'){
+    if(!activeCase)return
+    showAllSteps=!showAllSteps
+    const sec=document.getElementById('sec-decisions')
+    if(sec)sec.outerHTML=renderDecisions(activeCase, buildEvidenceIndex(activeCase))
+    return
+  }
   if(act==='live'){
     livePoll=!livePoll
     b.classList.toggle('on',livePoll)
@@ -855,11 +1084,7 @@ main.onclick=e=>{
   void action(async()=>{
     switch(act){
       case 'evfail':{
-        const evData=await api<{failures:EventFailure[]}>('/event-failures')
-        const box=document.getElementById('ev-fail-list')
-        if(box)box.innerHTML=evData.failures?.length
-          ? evData.failures.map(f=>`<section class="list-row"><div class="row-left"><span class="mono-sq red">${esc((f.bank||'EV').slice(0,2))}</span><div><b>${esc(f.kind||f.event_id||'Event')}</b><small>${esc([f.run_id,f.n!=null?'#'+f.n:'',f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></div><span class="dot-pill red">${esc(label(f.status||'FAILED'))}</span></section>`).join('')
-          : hint('No event delivery failures.')
+        await fetchFailuresExtras(false)
         return
       }
       case 'document':{
@@ -875,7 +1100,7 @@ main.onclick=e=>{
       case 'login':return signIn()
       case 'logout':await api('/logout','POST');return signIn()
       case 'refresh':return session()
-      case 'nav':page=id;selected='';filter='All';searchQuery='';return load()
+      case 'nav':page=id;selected='';activeCase=null;showAllSteps=false;filter='All';searchQuery='';return load()
       case 'back':return inbox()
       case 'case':
         if(page!=='Cases'){page='Cases';shell()}
@@ -902,14 +1127,17 @@ main.oninput=e=>{
     document.querySelectorAll<HTMLElement>('#doc-list details').forEach(el=>{
       el.hidden=Boolean(q && !el.dataset.doc?.includes(q))
     })
-  }else if(input.id==='quick-search'){
+  }else if(input.id==='quick-search'||input.id==='mobile-search'){
     searchQuery=input.value
-    if(page==='Cases')void inbox(selected)
+    const otherId=input.id==='quick-search'?'mobile-search':'quick-search'
+    const other=document.getElementById(otherId) as HTMLInputElement|null
+    if(other&&other.value!==searchQuery)other.value=searchQuery
+    if(page==='Cases')patchQueuePane(false)
   }
 }
 main.onchange=e=>{
   const s=e.target as HTMLSelectElement
-  if(s.id==='filter'){filter=s.value;void action(()=>inbox())}
+  if(s.id==='filter'){filter=s.value;patchQueuePane(false)}
 }
 main.onsubmit=e=>{
   if((e.target as HTMLFormElement).method==='dialog')return
@@ -934,7 +1162,7 @@ main.onsubmit=e=>{
 }
 window.addEventListener('keydown',e=>{
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
-    const s=document.getElementById('quick-search') as HTMLInputElement|null
+    const s=(document.getElementById('quick-search')||document.getElementById('mobile-search')) as HTMLInputElement|null
     if(s){e.preventDefault();s.focus();s.select()}
   }
 })

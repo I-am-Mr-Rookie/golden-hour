@@ -357,6 +357,16 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, { failures: [] })
   }
 
+  if (pathname === '/api/ai/status') {
+    if (method !== 'GET') return sendError(res, 405, 'METHOD_NOT_ALLOWED', 'This route does not accept that method.')
+    if (!requireAdmin(req, res)) return
+    return sendJson(res, 200, {
+      enabled: true,
+      primary: { provider: 'openai', mode: 'official', small_model: 'gpt-6-luna', strong_model: 'gpt-6' },
+      backup: { provider: 'meta', model: 'ember-1.1' },
+    })
+  }
+
   if (pathname === '/api/cases') {
     if (method !== 'GET') return sendError(res, 405, 'METHOD_NOT_ALLOWED', 'This route does not accept that method.')
     const user = requireApproved(req, res)
