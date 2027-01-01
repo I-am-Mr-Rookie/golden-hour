@@ -11,3 +11,10 @@
 !web/*.css
 !web/package*.json
 !web/tsconfig.json
+!console/
+!console/index.html
+!console/package*.json
+!console/tsconfig.json
+!console/vite.config.ts
+!console/src/
+!console/src/**

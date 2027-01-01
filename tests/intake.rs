@@ -294,6 +294,47 @@ async fn health_and_status_work_without_database_or_redirect() {
 }
 
 #[tokio::test]
+async fn console_serves_only_built_assets_with_static_headers() {
+    let app = offline();
+    for (route, file, mime) in [
+        ("/console", "index.html", "text/html; charset=utf-8"),
+        ("/console/", "index.html", "text/html; charset=utf-8"),
+        (
+            "/console/app.js",
+            "app.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/console/app.css", "app.css", "text/css; charset=utf-8"),
+        ("/console/package.json", "package.json", ""),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let expected = (!mime.is_empty())
+            .then(|| std::fs::read(format!("console/dist/{file}")).ok())
+            .flatten();
+        let Some(expected) = expected else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+            continue;
+        };
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert!(!response.headers().contains_key(header::LOCATION));
+        let body = to_bytes(response.into_body(), expected.len())
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected, "{route}");
+    }
+}
+
+#[tokio::test]
 async fn authentication_happens_before_body_parsing() {
     let app = offline();
     for values in [

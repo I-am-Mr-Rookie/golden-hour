@@ -10,13 +10,14 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use serde_json::{Value, json, value::RawValue};
 use sqlx::{PgConnection, PgPool, types::Json as PgJson};
 use subtle::ConstantTimeEq;
 
 pub(crate) const BANKS: [&str; 5] = ["BCB", "DOEL", "NEON", "OHB", "SKY"];
+const CONSOLE_AT_ROOT: bool = false;
 
 #[derive(Clone)]
 pub(crate) struct Source {
@@ -54,37 +55,61 @@ pub(crate) fn router(state: State) -> Router {
     let events = post(receive).layer(DefaultBodyLimit::max(1_048_576)).layer(
         middleware::from_fn_with_state(state.key.clone(), authenticate),
     );
+    let console = static_asset("console/dist/index.html", "text/html; charset=utf-8");
+    let desk = get(|| async { Html(include_str!("../web/index.html")) });
+    let home = if CONSOLE_AT_ROOT {
+        console.clone().unwrap_or(desk)
+    } else {
+        desk
+    };
     let mut app = Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../web/index.html")) }),
-        )
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/events", events)
-        .with_state(state);
-    // Only the two fixed assets are public. A Cargo-only checkout has no bundle.
-    for (path, mime) in [
-        ("/desk.js", "text/javascript; charset=utf-8"),
-        ("/desk.css", "text/css; charset=utf-8"),
+        .with_state(state)
+        .route("/", home);
+    if let Some(console) = console {
+        app = app
+            .route("/console", console.clone())
+            .route("/console/", console);
+    }
+    // Only fixed paths are public. A Cargo-only checkout has no bundles.
+    for (route, path, mime) in [
+        (
+            "/desk.js",
+            "web/dist/desk.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/desk.css", "web/dist/desk.css", "text/css; charset=utf-8"),
+        (
+            "/console/app.js",
+            "console/dist/app.js",
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            "/console/app.css",
+            "console/dist/app.css",
+            "text/css; charset=utf-8",
+        ),
     ] {
-        if let Ok(data) = std::fs::read(format!("web/dist{path}")) {
-            let bytes = Bytes::from(data);
-            app = app.route(
-                path,
-                get(move || async move {
-                    (
-                        [
-                            (header::CONTENT_TYPE, mime),
-                            (header::CACHE_CONTROL, "no-cache"),
-                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                        ],
-                        bytes,
-                    )
-                }),
-            );
+        if let Some(asset) = static_asset(path, mime) {
+            app = app.route(route, asset);
         }
     }
     app
+}
+
+fn static_asset(path: &str, mime: &'static str) -> Option<MethodRouter> {
+    let bytes = Bytes::from(std::fs::read(path).ok()?);
+    Some(get(move || async move {
+        (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+    }))
 }
 
 async fn authenticate(AxumState(key): AxumState<Arc<[u8]>>, req: Request, next: Next) -> Response {
