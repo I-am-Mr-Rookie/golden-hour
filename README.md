@@ -52,6 +52,7 @@ These are small tests on cases we invented. They guided our choices, they are no
 - **Prompt injection test on 1 January 2027:** 46 orders hidden in caller stories and officer notes never got the verdict they asked for. 4 of 16 attacks on theft cases weakened the verdict to unclear. Orders inside a PDF were not tested.
 - **Open sign-up has no per-visitor rate limit.** Someone could flood sign-up with pending accounts or keep the two password-hashing slots busy. Next step: add a per-visitor rate limit at the edge.
 - **Login lockouts apply per account.** Ten login attempts per minute on one account block that account for up to a minute, also for the right password; that is the trade-off for protection against guessing. Next step: add a per-visitor rate limit at the edge.
+- **Post-freeze outflows can still be traced as stolen.** Money that leaves an account after our freeze can be counted as stolen, although the frozen amount was held. Traced cash-out can then be too high, and a later freeze can ask for slightly less than possible. In our live runs: 48,834 instead of 50,000 BDT.
 
 ## Stop, restart and recover
 
