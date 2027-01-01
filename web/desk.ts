@@ -11,7 +11,7 @@ type Session = {role: 'admin'|'bank', bank: string|null, status: string, email: 
 type Bank = Session & {id:number}
 type Notice = {id:number,title:string,body:string}
 type Documents = {documents:{id:string,title:string,issuer:string,body:string|null}[]}
-type EventFailure = {id?:number,at?:string,bank?:string,event_id?:string,kind?:string,error?:string,reason?:string,status?:string}
+type EventFailure = {run_id?:string,n?:number,at?:string,bank?:string,event_id?:string,kind?:string,error?:string,reason?:string,status?:string}
 type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string}
 type Caller = {name?:string,bank?:string,message?:string,language?:string,at?:string}
 type TalkTurn = {at?:string,bank?:string,from:string,text:string,evidence?:string[]}
@@ -46,9 +46,9 @@ const cost = (n?:number) => Number.isFinite(n) ? '$'+Number(n).toLocaleString('e
 const amount = (n:unknown) => typeof n==='number' && Number.isFinite(n) ? 'BDT '+n.toLocaleString('en-IN') : 'Not reported'
 
 const STATUS_LABELS: Record<string,string> = {
-  OPEN:'Open', CLOSED:'Closed', RUN_ENDED:'Closed', LOST:'Lost', RECOVERED:'Recovered',
+  OPEN:'Open', CLOSED:'Closed', RUN_ENDED:'Closed', LOST:'Lost', RECOVERED:'Frozen in full',
   PARTIAL:'Partially frozen', REJECTED:'Refused', RELEASED:'Released',
-  RELEASED_TO_VICTIM:'Returned to caller', ACTIVE:'Held', WAITING:'Waiting',
+  RELEASED_TO_VICTIM:'Frozen', ACTIVE:'Held', WAITING:'Waiting',
   CONFIRMED:'Confirmed', FROZEN:'Frozen', FAILED:'Failed', CLEAR:'Clear',
   NO_FREEZE:'Refused', SENT:'Sent', UNSURE:'Unsure', FULL:'Full freeze', TEMPORARY:'Temporary hold'
 }
@@ -125,7 +125,7 @@ const button = (action:string,labelText:string,value:unknown='',cls='') => `<but
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
 
 let user:Session|null=null, page='Cases', filter='All', searchQuery='', selected='', queue:Queue={cases:[],total_cost_usd:0}
-let busy=false, livePoll=false, pollTimer:number|undefined
+let busy=false, livePoll=true, pollTimer:number|undefined
 
 function stopPoll(){
   if(pollTimer!==undefined){clearInterval(pollTimer);pollTimer=undefined}
@@ -157,10 +157,8 @@ function alertText(message:string){
   box.scrollIntoView({block:'nearest'})
 }
 
-/* Screen 1: Bonsai-exact centered auth page (ref: Bonsai 003.png) */
 function signIn(join=false){
   stopPoll()
-  livePoll=false
   user=null
   selected=''
   filter='All'
@@ -192,7 +190,6 @@ function signIn(join=false){
   </div>`
 }
 
-/* App Shell: Bonsai sidebar (#FAFAFA) + pure white top bar & workspace (ref: Bonsai 026.png, 055.png, 085.png) */
 function shell(){
   const u=user!
   const active=u.status==='approved'
@@ -210,8 +207,9 @@ function shell(){
   main.innerHTML=`<div class="desk">
     <aside>
       <div class="aside-brand">
-        <span class="ws-monogram">${esc(initials(u.bank||'GH'))}</span>
-        <span class="ws-name">${esc(u.bank||'Golden Hour')}</span>
+        ${brandMark}
+        <span class="ws-name">Golden Hour</span>
+        <span class="ws-bank">${esc(u.bank||'Admin')}</span>
       </div>
       ${active?`<label class="side-search" aria-label="Search cases">${ICON_SEARCH}<input type="search" id="quick-search" placeholder="Search" value="${esc(searchQuery)}"><kbd>⌘K</kbd></label>`:''}
       <nav aria-label="Primary">${active?primaryTabs.map(navBtn).join(''):''}</nav>
@@ -253,7 +251,8 @@ function updateNavBadge(){
 
 async function load(){
   shell()
-  if(user?.status!=='approved')return
+  if(user?.status!=='approved'){stopPoll();return}
+  syncPoll()
   if(page==='Banks'){
     const {banks}=await api<{banks:Bank[]}>('/banks')
     banks.sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending'))
@@ -314,32 +313,17 @@ function casePriority(c:RecordView){
   return 3
 }
 
-/* Bonsai Home Overview (ref: Bonsai 026.png — unified KPI bar + Needs Attention + Bank Exposure) */
 function renderOverview(all:RecordView[]){
   if(!all.length)return ''
   const openCount=all.filter(c=>c.status==='OPEN').length
   const urgentCount=all.filter(c=>c.urgent).length
-  const totalStolen=all.reduce((s,c)=>s+(c.stolen||0),0)
+  const totalReported=all.reduce((s,c)=>s+(c.stolen||0),0)
   const totalFrozen=all.reduce((s,c)=>s+(c.frozen||0),0)
-  const freezePct=totalStolen>0?Math.min(100,Math.round((totalFrozen/totalStolen)*100)):0
-  const recoveredCount=all.filter(c=>c.outcome==='RECOVERED').length
-  const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,6)
-
-  // Bank activity bar rows (ref: Top Paying Clients in Bonsai 026.png)
-  const bankTotals=new Map<string,{stolen:number,frozen:number,count:number}>()
-  for(const c of all){
-    for(const b of c.banks||[]){
-      const cur=bankTotals.get(b)||{stolen:0,frozen:0,count:0}
-      cur.stolen+=c.stolen||0
-      cur.frozen+=c.frozen||0
-      cur.count+=1
-      bankTotals.set(b,cur)
-    }
-  }
-  const bankList=[...bankTotals.entries()].sort((a,b)=>b[1].stolen-a[1].stolen).slice(0,5)
-  const maxBank=Math.max(1,...bankList.map(([,v])=>v.stolen))
-
+  const freezePct=totalReported>0?Math.min(100,Math.round((totalFrozen/totalReported)*100)):0
+  const fullFrozenCount=all.filter(c=>c.outcome==='RECOVERED').length
+  const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,8)
   const who=user?.bank ? `${user.bank} Desk` : 'Golden Hour Desk'
+
   return `<article class="overview-wrap">
     <div class="ov-greeting stagger-1">
       <small>Live monitoring queue</small>
@@ -347,7 +331,7 @@ function renderOverview(all:RecordView[]){
       <p class="hint">Pick a case on the left to review the full record.</p>
     </div>
 
-    <section class="bonsai-kpi-strip stagger-2" aria-label="Queue metrics">
+    <section class="kpi-strip stagger-2" aria-label="Queue metrics">
       <div class="kpi-cell">
         <span class="kpi-label">Open Cases</span>
         <strong class="kpi-num">${openCount}</strong>
@@ -356,35 +340,22 @@ function renderOverview(all:RecordView[]){
       <div class="kpi-cell">
         <span class="kpi-label">Total Frozen</span>
         <strong class="kpi-num green">${amount(totalFrozen)}</strong>
-        <small>${freezePct}% of ${amount(totalStolen)} stolen</small>
+        <small>${freezePct}% of ${amount(totalReported)} reported</small>
       </div>
       <div class="kpi-cell">
-        <span class="kpi-label">Recovered</span>
-        <strong class="kpi-num">${recoveredCount}</strong>
-        <small>Returned to originating accounts</small>
+        <span class="kpi-label">Frozen in Full</span>
+        <strong class="kpi-num">${fullFrozenCount}</strong>
+        <small>Closed with full amount held</small>
       </div>
     </section>
 
-    <div class="ov-grid stagger-3">
-      <section class="panel">
-        <div class="panel-head"><h2>Needs Attention</h2><span class="count-tag">${attention.length}</span></div>
-        ${attention.length?`<div class="task-list">${attention.map(c=>`<button type="button" class="task-row" data-do="case" value="${esc(c.id)}">
-          <div class="task-main"><b>${title(c)}</b><small>${esc(c.id)} · Frozen ${amount(c.frozen)}</small></div>
-          <div class="task-pills">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></div>
-        </button>`).join('')}</div>`:hint('No urgent or open cases right now.')}
-      </section>
-
-      <section class="panel">
-        <div class="panel-head"><h2>Bank Exposure</h2><span class="count-tag">${bankList.length} banks</span></div>
-        <div class="meter-list">${bankList.map(([b,v])=>`<div class="meter-row">
-          <span class="mono-sq">${esc(b.slice(0,2))}</span>
-          <div class="meter-mid">
-            <div class="meter-top"><b>${esc(b)}</b><span class="meter-val">${amount(v.stolen)}</span></div>
-            <div class="meter-track"><i style="width:${Math.round((v.stolen/maxBank)*100)}%"></i></div>
-          </div>
-        </div>`).join('')||hint('No bank activity yet.')}</div>
-      </section>
-    </div>
+    <section class="panel stagger-3">
+      <div class="panel-head"><h2>Needs Attention</h2><span class="count-tag">${attention.length}</span></div>
+      ${attention.length?`<div class="task-list">${attention.map(c=>`<button type="button" class="task-row" data-do="case" value="${esc(c.id)}">
+        <div class="task-main"><b>${title(c)}</b><small>${esc(c.id)} · Frozen ${amount(c.frozen)}</small></div>
+        <div class="task-pills">${flags(c)}<span class="dot-pill ${statusTone(c.outcome||c.status)}">${words(c.outcome||c.status)}</span></div>
+      </button>`).join('')}</div>`:hint('No urgent or open cases right now.')}
+    </section>
   </article>`
 }
 
@@ -438,7 +409,7 @@ function summarySentence(c:RecordView){
     if(otherDests.length===1) happened=`${amount(c.stolen)} went to an account at ${otherDests[0]}.`
     else if(otherDests.length>1) happened=`${amount(c.stolen)} moved from ${srcBank||'the caller'} to ${otherDests.join(' and ')}.`
     else if(srcBank) happened=`${amount(c.stolen)} moved inside ${srcBank}.`
-    else happened=`${amount(c.stolen)} was reported stolen.`
+    else happened=`${amount(c.stolen)} was reported.`
   }else if(c.money?.length){
     const leg=c.money[0]
     happened=`${amount(leg.amount)} was transferred ${leg.from_bank&&leg.to_bank&&leg.from_bank!==leg.to_bank?`from ${leg.from_bank} to ${leg.to_bank}`:`within ${leg.from_bank||leg.to_bank||c.banks?.[0]||'the bank'}`}.`
@@ -451,7 +422,7 @@ function summarySentence(c:RecordView){
   const atBanks=frozenBanks.length?' at '+frozenBanks.join(', '):''
   let where=''
   if(c.outcome==='RECOVERED'){
-    where=`The full ${amount(c.stolen||c.frozen)} has been returned to the caller.`
+    where=`The full ${amount(c.stolen||c.frozen)} is frozen.`
   }else if(c.frozen>0 && c.cash_out>0){
     where=`${amount(c.frozen)} is frozen${atBanks}; ${amount(c.cash_out)} was cashed out.`
   }else if(c.frozen>0){
@@ -480,7 +451,6 @@ function renderEvidenceLinks(ids:string[]|undefined, evidenceIndex:Map<string,nu
   }).join('')
 }
 
-/* Section 2: Bonsai Activity-Feed style Conversation (ref: Bonsai 055.png) */
 function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
   const callers=c.callers||[]
   const talk=c.talk||[]
@@ -582,16 +552,9 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
     if(effectiveAccount && f.account)return effectiveAccount.startsWith(f.account) || f.account.startsWith(effectiveAccount)
     return true
   })
-  const activeFreeze=matchingFreezes.find(f=>f.status==='ACTIVE')
-  const returnedFreeze=matchingFreezes.find(f=>f.status==='RELEASED_TO_VICTIM')
-  const frozenAmt=activeFreeze ? activeFreeze.amount : (acct?.frozen && !returnedFreeze ? acct.frozen : 0)
-  const freezeLabel=activeFreeze
-    ? `Frozen · ${amount(activeFreeze.amount)}`
-    : returnedFreeze
-      ? `Returned · ${amount(returnedFreeze.amount)}`
-      : frozenAmt>0
-        ? `Frozen · ${amount(frozenAmt)}`
-        : undefined
+  const activeFreeze=matchingFreezes.find(f=>f.status==='ACTIVE'||f.status==='RELEASED_TO_VICTIM')
+  const frozenAmt=activeFreeze ? activeFreeze.amount : (acct?.frozen || 0)
+  const freezeLabel=frozenAmt>0 ? `Frozen · ${amount(frozenAmt)}` : undefined
 
   const role=acct?.role || (isOrigin && (c.callers||[]).some(x=>!x.bank||x.bank===effectiveBank) ? 'CALLER' : 'UNSURE')
   const why=acct?.why?.length ? acct.why : []
@@ -610,7 +573,6 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
   }
 }
 
-/* Section 3: Bonsai Ledger-Style Rectangular Money Map (ref: Bonsai 070.png + 450.png + 055.png) */
 function renderAccountRow(node:VisualNode, evidenceIndex:Map<string,number>){
   const rm=roleInfo(node.role)
   const ev=renderEvidenceLinks(node.evidence, evidenceIndex)
@@ -730,7 +692,6 @@ function renderStepItem(s:Step, evidenceIndex:Map<string,number>){
   </li>`
 }
 
-/* Section 4: Decisions */
 function renderDecisions(c:RecordView, evidenceIndex:Map<string,number>){
   const steps=c.steps||[]
   if(!steps.length)return `<section class="case-sec"><div class="sec-bar"><h2 id="timeline" tabindex="-1">Decisions</h2></div>${hint('No steps visible yet.')}</section>`
@@ -744,7 +705,6 @@ function renderDecisions(c:RecordView, evidenceIndex:Map<string,number>){
   </section>`
 }
 
-/* Case Detail: Bonsai 085.png / 070.png 2-column Project/Deal architecture */
 function detail(c:RecordView){
   const steps=c.steps||[]
   const evidenceIndex=new Map<string,number>()
@@ -813,7 +773,7 @@ function detail(c:RecordView){
         <div class="prop-group">
           <div class="prop-heading">Financials</div>
           <dl class="prop-dl">
-            <div><dt>Stolen</dt><dd class="mono">${amount(c.stolen)}</dd></div>
+            <div><dt>Reported</dt><dd class="mono">${amount(c.stolen)}</dd></div>
             <div><dt>Frozen</dt><dd class="mono green">${amount(c.frozen)}</dd></div>
             <div><dt>Cashed out</dt><dd class="mono ${c.cash_out>0?'red':''}">${amount(c.cash_out)}</dd></div>
           </dl>
@@ -898,7 +858,7 @@ main.onclick=e=>{
         const evData=await api<{failures:EventFailure[]}>('/event-failures')
         const box=document.getElementById('ev-fail-list')
         if(box)box.innerHTML=evData.failures?.length
-          ? evData.failures.map(f=>`<section class="list-row"><div class="row-left"><span class="mono-sq red">${esc((f.bank||'EV').slice(0,2))}</span><div><b>${esc(f.kind||f.event_id||'Event')}</b><small>${esc([f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></div><span class="dot-pill red">${esc(label(f.status||'FAILED'))}</span></section>`).join('')
+          ? evData.failures.map(f=>`<section class="list-row"><div class="row-left"><span class="mono-sq red">${esc((f.bank||'EV').slice(0,2))}</span><div><b>${esc(f.kind||f.event_id||'Event')}</b><small>${esc([f.run_id,f.n!=null?'#'+f.n:'',f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></div><span class="dot-pill red">${esc(label(f.status||'FAILED'))}</span></section>`).join('')
           : hint('No event delivery failures.')
         return
       }
@@ -959,6 +919,7 @@ main.onsubmit=e=>{
   void action(async()=>{
     if(form.id==='login'||form.id==='signup'){
       user=await api<Session>('/'+form.id,'POST',data)
+      livePoll=true
     }else if(form.id==='correction'){
       if(!data.reason.trim())return alertText('Enter a reason.')
       await api(url(selected)+'/corrections','POST',{reason:'Step '+data.step+': '+data.reason.trim()})
