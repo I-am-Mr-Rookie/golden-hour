@@ -1,4 +1,6 @@
+pub mod city;
 mod intake;
+mod replay;
 
 use std::{env, sync::Arc, time::Duration};
 
@@ -22,16 +24,6 @@ async fn serve() -> Result<(), &'static str> {
         return Err("CITY_KEY must be a nonempty bearer token without whitespace");
     }
     let city_url = env::var("CITY_URL").map_err(|_| "CITY_URL is required")?;
-    let url = reqwest::Url::parse(&city_url).map_err(|_| "CITY_URL must be an HTTP URL")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("CITY_URL must be an HTTP URL without credentials, query, or fragment");
-    }
     let city_instance = env::var("CITY_INSTANCE").map_err(|_| "CITY_INSTANCE is required")?;
     if city_instance.trim().is_empty() {
         return Err("CITY_INSTANCE must not be blank");
@@ -51,21 +43,25 @@ async fn serve() -> Result<(), &'static str> {
         .connect_with(database_options)
         .await
         .map_err(|_| "could not connect to PostgreSQL")?;
+    let source = Source {
+        city_url,
+        city_instance,
+    };
+    let city = city::CityClient::new(pool.clone(), source.clone(), &key)
+        .map_err(|_| "could not configure the City client; CITY_URL must be an HTTP origin")?;
     sqlx::migrate!()
         .run(&pool)
         .await
         .map_err(|_| "could not apply database migrations")?;
     let state = State {
         pool,
-        source: Source {
-            city_url,
-            city_instance,
-        },
+        source,
         key: Arc::from(key.into_bytes()),
     };
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
         .map_err(|_| "could not bind PORT")?;
+    tokio::spawn(replay::worker(city));
     axum::serve(listener, intake::router(state))
         .await
         .map_err(|_| "HTTP server stopped")
