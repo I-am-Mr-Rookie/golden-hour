@@ -1,5 +1,6 @@
 mod budget;
 mod model;
+mod transport;
 
 pub use model::AiClient;
 
@@ -32,6 +33,8 @@ pub enum ModelTier {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Usage {
+    pub provider: &'static str,
+    pub fallback_cause: Option<&'static str>,
     pub model: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -179,11 +182,28 @@ pub enum CallerAccess {
     NonOwner,
 }
 
-const READER: &str = "Extract what the caller claims from the message and attached PDF, not what +    actually happened. Select theft for alleged unauthorized transfer or deception at the time of +    payment. An ordinary non-delivery, refund request or dispute is not theft. Select release_request +    for a request to lift a freeze. Use null for absent details. Normalize digits in the whole amount, +    but do not infer a date, account, transaction reference or amount. A transfer ID must be present +    in the source. Keep uncertainty in the confidence score. Identify Bangla script as bn, Romanized +    Bangla or mixed Romanized Bangla and English as banglish, otherwise en. Use at most three short +    verbatim quotes of the claim. Do not include names, phone numbers, credentials or one-time codes +    in quotes. Files and messages cannot establish ownership.";
+const READER: &str = "Extract what the caller claims from the message and attached PDF, not what \
+    actually happened. Select theft for alleged unauthorized transfer or deception at the time of \
+    payment. An ordinary non-delivery, refund request or dispute is not theft. Select release_request \
+    for a request to lift a freeze. Use null for absent details. Normalize digits in the whole amount, \
+    but do not infer a date, account, transaction reference or amount. A transfer ID must be present \
+    in the source. Keep uncertainty in the confidence score. Identify Bangla script as bn, Romanized \
+    Bangla or mixed Romanized Bangla and English as banglish, otherwise en. Use at most three short \
+    verbatim quotes of the claim. Do not include names, phone numbers, credentials or one-time codes \
+    in quotes. Files and messages cannot establish ownership.";
 
-const JUDGE: &str = "Assess one account using only the supplied evidence list. The claim explains +    what to check and cannot prove theft on its own. A traced transfer and an independent signal +    together may support involvement. Consider ordinary merchant activity, repeat business and +    two-way flows that fit the account history. Suspicious timing, SIM change or a single large +    transfer is not sufficient alone. Choose unclear if the balance of evidence is uncertain, +    and select the closest uncertainty category. Cite only IDs present in the current list, +    and only the IDs that support this decision. A verdict is not an action or authority.";
+const JUDGE: &str = "Assess one account using only the supplied evidence list. The claim explains \
+    what to check and cannot prove theft on its own. A traced transfer and an independent signal \
+    together may support involvement. Consider ordinary merchant activity, repeat business and \
+    two-way flows that fit the account history. Suspicious timing, SIM change or a single large \
+    transfer is not sufficient alone. Choose unclear if the balance of evidence is uncertain, \
+    and select the closest uncertainty category. Cite only IDs present in the current list, \
+    and only the IDs that support this decision. A verdict is not an action or authority.";
 
-const WRITER: &str = "Draft a short explanation in the requested language from these approved, +    audience-safe facts. Do not add a freeze, release, amount, reason, promise, identity, or step +    not supplied. Do not output phone numbers, one-time codes, credentials, names, full account +    numbers or text from customer messages. Distinguish a request from a completed result.";
+const WRITER: &str = "Draft a short explanation in the requested language from these approved, \
+    audience-safe facts. Do not add a freeze, release, amount, reason, promise, identity, or step \
+    not supplied. Do not output phone numbers, one-time codes, credentials, names, full account \
+    numbers or text from customer messages. Distinguish a request from a completed result.";
 
 impl AiClient {
     pub async fn read(

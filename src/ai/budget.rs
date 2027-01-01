@@ -1,6 +1,6 @@
 use sqlx::PgPool;
 
-use super::{AiError, BudgetScope};
+use super::{AiError, BudgetScope, Usage};
 
 const DAY_SECONDS: i64 = 86_400;
 const PRE_MAX: i64 = 15_000_000;
@@ -16,6 +16,11 @@ pub(super) struct Caps {
 }
 
 impl Caps {
+    #[cfg(test)]
+    pub(super) fn caller_limit(self) -> i64 {
+        self.caller
+    }
+
     pub(super) fn from_env() -> Result<Self, AiError> {
         let judge_at = super::env_text("AI_JUDGING_START_UNIX")?
             .map(|value| positive(&value))
@@ -148,14 +153,31 @@ async fn reserve_at<'a>(
 }
 
 impl Hold<'_> {
+    #[cfg(test)]
     pub(super) async fn settle(self, pool: &PgPool, actual: i64) -> Result<(), AiError> {
+        self.finish(pool, actual, None).await
+    }
+
+    pub(super) async fn settle_call(
+        self,
+        pool: &PgPool,
+        usage: &Usage,
+        outcome: &'static str,
+    ) -> Result<(), AiError> {
+        self.finish(pool, usage.cost_microusd, Some((usage, outcome)))
+            .await
+    }
+
+    async fn finish(
+        self,
+        pool: &PgPool,
+        actual: i64,
+        record: Option<(&Usage, &'static str)>,
+    ) -> Result<(), AiError> {
         let delta = actual - self.micros;
-        if delta == 0 {
-            return Ok(());
-        }
         let settle_error = |_| AiError::new("AI usage could not be settled");
         let mut tx = pool.begin().await.map_err(settle_error)?;
-        for bucket in self.buckets {
+        for bucket in self.buckets.into_iter().filter(|_| delta != 0) {
             let row = sqlx::query(
                 "UPDATE ai_spend SET micros = micros + $4
                  WHERE kind = $1 AND bucket = $2 AND subject = $3",
@@ -170,6 +192,14 @@ impl Hold<'_> {
             if row.rows_affected() != 1 {
                 return Err(AiError::new("AI reservation missing"));
             }
+        }
+        if let Some((usage, outcome)) = record {
+            sqlx::query("INSERT INTO ai_provider_calls (usage, outcome) VALUES ($1, $2)")
+                .bind(sqlx::types::Json(usage))
+                .bind(outcome)
+                .execute(&mut *tx)
+                .await
+                .map_err(settle_error)?;
         }
         tx.commit().await.map_err(settle_error)
     }
