@@ -26,7 +26,7 @@ One Rust/Axum service accepts City webhooks, runs background replay and case pro
 8. **Execute once per intent.** Persist the intent and idempotency key before sending the City write. Reuse that key on retry and reconcile ambiguous results rather than issuing a new action.
 9. **Check release.** Recheck ownership, SIM-change risk and applicable proof before releasing a hold; a request alone does not authorize release.
 10. **Answer safely.** Ground Bangla or English answers in permitted bank notices and verified facts. A non-owner gets a generic response; there is no disclosure of another customer's case.
-11. **Keep AI failures bounded.** OpenAI is primary. Configured Meta Muse backup is eligible for supported provider failures or a provider-specific cap, not missing evidence, invalid output or an exhausted overall budget. Unavailable AI never bypasses the Rust guard.
+11. **Keep AI failures bounded.** OpenAI is primary. Configured Meta Muse backup is eligible for supported provider failures, not missing evidence or invalid output. When an OpenAI phase, day or run limit is reached, Meta may take over under its own total limit and the shared limit per caller. Unavailable AI never bypasses the Rust guard.
 12. **Project the case.** The desk shows the decision, evidence, money map and result. An approved bank sees its own case details and only redacted cross-bank legs; an administrator can inspect the broader record.
 
 ### Choices and what we rejected
@@ -49,6 +49,8 @@ These are small tests on cases we invented. They guided our choices, they are no
 - **One warning sign is not enough.** Without a validated `involved` finding from Sol, such an account stays unsure and is not frozen for good. In `test-4` this cost one victim 130,000 Tk. We accept that to protect honest people.
 - **A freeze on two signals is not lifted automatically.** Our first assessment of that account was not honest, so bank staff must release it under the bank's release rule.
 - **We do not compare a recipient's wording with the records.** Where a release rule asks for a statement, we require it and check ownership and records separately.
+- **Open sign-up has no per-visitor rate limit.** Someone could flood sign-up with pending accounts or keep the two password-hashing slots busy. Next step: add a per-visitor rate limit at the edge.
+- **Login lockouts apply per account.** Ten login attempts per minute on one account block that account for up to a minute, also for the right password; that is the trade-off for protection against guessing. Next step: add a per-visitor rate limit at the edge.
 
 ## Stop, restart and recover
 
@@ -90,6 +92,6 @@ Unauthenticated `POST /events` should return `401`. This is a liveness check, no
 - Rust crates: Axum, Tokio, SQLx, Reqwest, Serde, Chrono, Argon2, lopdf, Base64, getrandom, SHA-2 and subtle; Tower for tests. See [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock).
 - Frontend: TypeScript, tsc-rs, esbuild and open Fontsource font packages. See [web/package.json](web/package.json) and [web/package-lock.json](web/package-lock.json). Runtime infrastructure: PostgreSQL and Railway; the [Dockerfile](Dockerfile) builds the desk and Rust binary.
 - Runtime models: OpenAI GPT-6 Luna (`gpt-6-luna`) for claim reading, rule extraction and phrasing; GPT-6.2 Sol (`gpt-6.2-sol`) for ambiguous judgments. The optional OpenRouter Gemini Decision 2 route requires `AI_DECISION_MODEL` and `OPENROUTER_API_KEY`. The Meta backup supports Muse Spark and Muse Ember via `META_MODEL`. Model access is metered by PostgreSQL spend limits. No development proxy is used in the live app.
-- Build assistance: OpenAI Codex, Anthropic Claude and Google Gemini were used for coding and review. The interface style follows Bonsai and Linear; neither is a runtime dependency.
+- Build assistance: OpenAI Codex, OpenAI Daybreak (security scan: no critical or high findings on `a74fd0e`; later commits are not scanned), Anthropic Claude and Google Gemini were used for coding and review. The interface style follows Bonsai and Linear; neither is a runtime dependency.
 - Rejected alternative: our [synthetic tree-model experiment](experiments/own-model/README.md) looked strong on familiar patterns, but on held-out patterns it confidently flagged 27.6% of honest accounts in the synthetic evaluation. It is not part of the deployed system.
 - Domain source: RUET CSE Fest 2K27 Byte City Mission 02 statement, rulebook and City API documentation. The repository does not include organizer images or private datasets.
