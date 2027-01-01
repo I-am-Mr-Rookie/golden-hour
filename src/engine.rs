@@ -268,7 +268,7 @@ impl Case {
             "title":title,"result":result,"reason":reason,"documents":[],"evidence":[],
             "model":usage.map(|u| &u.model), "input_tokens":usage.map(|u| u.input_tokens),
             "output_tokens":usage.map(|u| u.output_tokens),"cached_tokens":usage.map(|u|u.cached_tokens),
-            "estimated":usage.map(|u|u.estimated),"cost_usd":cost}));
+            "estimated":usage.map(|u|u.estimated),"cost_usd":cost,"usage":usage}));
         self.record["llm_cost_usd"] =
             json!(self.record["llm_cost_usd"].as_f64().unwrap_or_default() + cost);
     }

@@ -20,7 +20,6 @@ pub(crate) async fn worker(city: CityClient, engine: Engine) {
     let mut active = HashSet::new();
     let mut jobs = JoinSet::new();
     let mut tick = interval(Duration::from_millis(300));
-    let mut ready = false;
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -29,10 +28,7 @@ pub(crate) async fn worker(city: CityClient, engine: Engine) {
                 active.retain(|(_, id)| *id != task);
             }
             _ = tick.tick(), if active.len() < 2 => {
-                if !ready {
-                    ready = matches!(crate::hydrate::ready(&city, &city.pool).await, Ok(true));
-                    if !ready { continue; }
-                }
+                if !matches!(crate::hydrate::ready(&city, &city.pool).await, Ok(true)) { continue; }
                 let rows = sqlx::query_as::<_, (i64, String)>(
                     "SELECT r.id, r.external_run_id FROM city_runs r
                      WHERE city_url=$1 AND city_instance=$2 AND (ended_at IS NULL OR EXISTS(

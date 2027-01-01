@@ -74,6 +74,14 @@ async fn serve() -> Result<(), &'static str> {
         .await
         .map_err(|_| "could not bind PORT")?;
     let readiness_city = city.clone();
+    let startup_city = city.clone();
+    tokio::spawn(async move {
+        if let Err(reason) =
+            hydrate::reuse_configured_catalog(&startup_city, &startup_city.pool).await
+        {
+            eprintln!("Golden Hour: catalog reuse unavailable: {reason}");
+        }
+    });
     tokio::spawn(replay::worker(city.clone()));
     tokio::spawn(runtime::worker(city, engine::Engine::new(pool.clone())));
     let ready = move || {

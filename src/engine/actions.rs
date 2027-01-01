@@ -286,12 +286,12 @@ impl Engine {
                     .as_array_mut()
                     .expect("case projection shape");
                 if let Some(row) = freezes.iter_mut().find(|row| row["id"] == freeze) {
-                    row["accepted_at"] = json!(at);
+                    row["at"] = json!(at);
                     row["status"] = json!("ACTIVE");
                 } else {
                     freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
                         "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
-                        "status":"ACTIVE","accepted_at":at}));
+                        "status":"ACTIVE","at":at}));
                 }
                 case.update_frozen();
                 result_label = "ACCEPTED";

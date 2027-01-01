@@ -175,7 +175,9 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     let result = json!({"run_id":"fixture-run","n":3,"kind":"ACTION_RESULT",
         "at":"2040-05-01T10:01:00Z","action_id":"fixture-action-1",
         "result":{"status":"AVAILABLE","evidence_id":"ST-fixture","text":"synthetic private answer","attachments":[]}});
-    let update = json!({"run_id":"fixture-run","n":4,"kind":"CALLER_UPDATE","at":"2040-05-01T10:59:00Z",
+    let accepted = json!({"run_id":"fixture-run","n":4,"kind":"ACTION_RESULT","at":"2040-05-01T10:02:00Z",
+        "action_id":"fixture-action-2","result":{"status":"ACCEPTED","freeze_id":"fixture-freeze","kind":"TEMPORARY"}});
+    let update = json!({"run_id":"fixture-run","n":5,"kind":"CALLER_UPDATE","at":"2040-05-01T10:59:00Z",
         "message_id":"fixture-message","info":"TRANSACTION_ID","evidence_id":"ST-fixture-later","text":"synthetic private update","attachments":[]});
     within(|| async {
         send(result.clone())
@@ -183,6 +185,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
             .is_ok_and(|r| r.status().is_success())
     })
     .await;
+    assert!(send(accepted).await.unwrap().status().is_success());
     assert!(send(update).await.unwrap().status().is_success());
     within(|| async {
         sqlx::query_scalar::<_, bool>("SELECT record->>'status' = 'CLOSED' FROM case_records")
@@ -196,6 +199,8 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
         .await
         .unwrap();
     assert_eq!(record["outcome"], "REJECTED");
+    assert_eq!(record["freezes"][0]["at"], "2040-05-01T10:02:00Z");
+    assert_eq!(record["cash_out"], 0);
     assert!(
         record["steps"]
             .as_array()

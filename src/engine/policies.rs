@@ -1,11 +1,11 @@
 use super::{Case, Engine, actions::queue, string};
 use crate::{
     ai::{AiClient, BudgetScope},
-    city::{Account, AccountView, CityRun, Error, RunStatus},
+    city::{Account, AccountView, CityRun, Document, DocumentQuery, Error, RunStatus},
     rules::{self, Cache, EffectiveRules, Evidence, Rejection},
     runtime::{Clock, parse_time},
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -63,32 +63,21 @@ impl Policies {
         bank: &str,
         at: DateTime<FixedOffset>,
     ) -> Result<Vec<Value>, Error> {
-        let rules = self.at(run, bank, at).await?;
-        if rules.blocked {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = [
-            rules.permanent.map(|r| r.basis),
-            rules.temporary.map(|r| r.basis),
-            rules.confirm.map(|r| r.basis),
-            rules.release.map(|r| r.basis),
-            rules.channel.map(|r| r.basis),
-            rules.ranges.map(|r| r.basis),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(sqlx::query_scalar(
-            "SELECT jsonb_build_object('id',id,'issuer',issuer,'title',title,'body',body) FROM portal_documents
-              WHERE issuer=$1 AND id=ANY($2)
+        let (bank_docs, city_docs) =
+            tokio::join!(question_catalog(run, bank), question_catalog(run, "CITY"));
+        let approved: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('id',id,'issuer',issuer,'title',title,'body',body)
+               FROM portal_documents WHERE issuer IN ($1,'CITY') AND body IS NOT NULL
              UNION
-             SELECT payload->'document' FROM city_events
-              WHERE run_id=$3 AND kind='RULE_CHANGE' AND payload->>'bank'=$1
-              AND payload->'document'->>'id'=ANY($2) AND (payload->>'at')::timestamptz <= $4::timestamptz",
-        ).bind(bank).bind(&ids).bind(run.id).bind(at.to_rfc3339()).fetch_all(&run.city.pool).await?)
+             SELECT e.payload->'document' FROM city_events e JOIN city_runs r ON r.id=e.run_id
+              WHERE e.run_id=$2 AND e.n<=r.replay_cursor AND e.kind='RULE_CHANGE' AND e.payload->>'bank'=$1
+              AND (e.payload->>'at')::timestamptz <= $3::timestamptz",
+        ).bind(bank).bind(run.id).bind(at.to_rfc3339()).fetch_all(&run.city.pool).await?;
+        let mut effective = Vec::new();
+        for documents in [bank_docs, city_docs].into_iter().flatten() {
+            effective.extend(effective_question_documents(&documents, &approved, at));
+        }
+        Ok(effective)
     }
 
     pub(super) async fn change(
@@ -160,6 +149,128 @@ impl Policies {
         }
         Ok(())
     }
+}
+
+async fn question_catalog(run: &CityRun, issuer: &str) -> Result<Vec<Document>, Error> {
+    let mut docs = Vec::new();
+    let mut previous_total = None;
+    loop {
+        let offset = docs.len() as u64;
+        let page = run
+            .documents(&DocumentQuery {
+                limit: Some(50),
+                offset: Some(offset),
+                issuer: Some(issuer),
+                format: None,
+            })
+            .await?;
+        let end = offset + page.documents.len() as u64;
+        if page.offset != offset
+            || page.total > 256
+            || previous_total.is_some_and(|total| total != page.total)
+            || page.documents.len() > 50
+            || end > page.total
+            || (end < page.total) != page.next.is_some()
+            || (end < page.total && end == offset)
+            || page.documents.iter().any(|doc| doc.issuer != issuer)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        previous_total = Some(page.total);
+        docs.extend(page.documents);
+        if end == page.total {
+            return Ok(docs);
+        }
+    }
+}
+
+fn effective_question_documents(
+    docs: &[Document],
+    approved: &[Value],
+    at: DateTime<FixedOffset>,
+) -> Vec<Value> {
+    let day = at
+        .with_timezone(&FixedOffset::east_opt(6 * 3600).expect("valid city offset"))
+        .date_naive();
+    let eligible = |doc: &Document| {
+        NaiveDate::parse_from_str(&doc.effective, "%Y-%m-%d").is_ok_and(|start| start <= day)
+            && doc
+                .withdrawn_at
+                .as_deref()
+                .is_none_or(|withdrawn| parse_time(withdrawn).is_ok_and(|time| time > at))
+    };
+    let replaced: std::collections::HashSet<_> = docs
+        .iter()
+        .filter(|doc| eligible(doc))
+        .filter_map(|doc| doc.replaces.as_deref())
+        .collect();
+    docs.iter()
+        .filter(|doc| eligible(doc) && !replaced.contains(doc.id.as_str()))
+        .filter_map(|doc| {
+            let body = doc.body.as_deref()?;
+            approved
+                .iter()
+                .find(|row| {
+                    row["id"] == doc.id
+                        && row["issuer"] == doc.issuer
+                        && row["body"].as_str() == Some(body)
+                })
+                .cloned()
+        })
+        .collect()
+}
+
+#[test]
+fn question_sources_keep_only_unchanged_effective_text() {
+    let doc = |id: &str,
+               issuer: &str,
+               effective: &str,
+               replaces: Option<&str>,
+               withdrawn_at: Option<&str>| Document {
+        id: id.into(),
+        issuer: issuer.into(),
+        title: "Synthetic public guide".into(),
+        issued: "2040-05-01".into(),
+        effective: effective.into(),
+        replaces: replaces.map(str::to_owned),
+        body: Some(format!("Public guide {id}")),
+        attachment: None,
+        withdrawn_at: withdrawn_at.map(str::to_owned),
+    };
+    let docs = [
+        doc("service-old", "BCB", "2040-05-01", None, None),
+        doc(
+            "service-live",
+            "BCB",
+            "2040-05-02",
+            Some("service-old"),
+            None,
+        ),
+        doc(
+            "service-future",
+            "BCB",
+            "2040-05-03",
+            Some("service-live"),
+            None,
+        ),
+        doc("city-guide", "CITY", "2040-05-01", None, None),
+        doc(
+            "withdrawn",
+            "BCB",
+            "2040-05-01",
+            None,
+            Some("2040-05-01T18:00:00Z"),
+        ),
+        doc("changed", "BCB", "2040-05-01", None, None),
+    ];
+    let mut approved: Vec<_> = docs
+        .iter()
+        .map(|doc| json!({"id":doc.id,"issuer":doc.issuer,"body":doc.body}))
+        .collect();
+    approved[5]["body"] = json!("Different source text");
+    let at = parse_time("2040-05-01T18:00:00Z").unwrap();
+    let selected = effective_question_documents(&docs, &approved, at);
+    assert_eq!(selected, [approved[1].clone(), approved[3].clone()]);
 }
 
 fn rule_error(error: rules::RuleError) -> Error {
@@ -310,7 +421,7 @@ impl Engine {
             {
                 continue;
             }
-            let at = parse_time(string(row, "accepted_at")?)?;
+            let at = parse_time(string(row, "at")?)?;
             if real.kind == "TEMPORARY"
                 && rule.rule.before_expiry
                 && rules
@@ -351,7 +462,10 @@ impl Engine {
             None
         };
         let state = run.run_state().await?;
-        if state.status != RunStatus::Running || state.run_id != run.external_id() {
+        if state.status != RunStatus::Running
+            || state.run_id != run.external_id()
+            || !crate::hydrate::ready(&run.city, &run.city.pool).await?
+        {
             return Ok(false);
         }
         let at = parse_time(&state.at)?;
