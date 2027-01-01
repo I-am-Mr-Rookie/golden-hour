@@ -1284,6 +1284,29 @@ pub(super) async fn proof_for(
             Evidence::Trace => None,
             Evidence::AccountCheck => Some(account.account_id.clone()),
             Evidence::Statement if releasing && case.intent != Intent::ReleaseRequest => None,
+            Evidence::Statement if releasing => {
+                let mut found = None;
+                for entry in case.evidence.iter().filter(|item| {
+                    item.info == "HOW_IT_HAPPENED"
+                        && item.message == case.message
+                        && item.id.starts_with("ST-")
+                }) {
+                    let non_blank: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM city_events WHERE run_id=$1
+                         AND COALESCE(payload->'result'->>'evidence_id',payload->>'evidence_id')=$2
+                         AND length(btrim(COALESCE(payload->'result'->>'text',payload->>'text','')))>0)",
+                    )
+                    .bind(run.id)
+                    .bind(&entry.id)
+                    .fetch_one(&run.city.pool)
+                    .await?;
+                    if non_blank {
+                        found = Some(entry.id.clone());
+                        break;
+                    }
+                }
+                found
+            }
             Evidence::Statement => case.evidence.iter().find(|item| item.info == "HOW_IT_HAPPENED" && item.message == case.message && item.id.starts_with("ST-")).map(|item| item.id.clone()),
             Evidence::PoliceReport => case.evidence.iter().find(|item| item.info == "POLICE_REPORT" && item.message == case.message && item.checked_file==Some(true))
                 .and_then(|item| item.files.first()).cloned(),

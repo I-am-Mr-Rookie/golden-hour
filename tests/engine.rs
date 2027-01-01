@@ -2013,7 +2013,9 @@ macro_rules! customer_release_cases {
 customer_release_cases! {
     customer_release_at_bcb_uses_trace: "BCB", "TRACE", Owner;
     customer_release_at_doel_requires_statement: "DOEL", "STATEMENT", Owner;
+    customer_release_at_doel_rejects_blank_statement: "DOEL", "STATEMENT", OwnerBlank;
     customer_release_at_neon_requires_statement: "NEON", "STATEMENT", Owner;
+    customer_release_at_neon_rejects_blank_statement: "NEON", "STATEMENT", OwnerBlank;
     customer_release_at_ohb_uses_trace: "OHB", "TRACE", Owner;
     customer_release_refuses_correct_code_with_wrong_activity: "BCB", "TRACE", WrongActivity;
     customer_release_refuses_code_and_one_fact_after_sim_change: "BCB", "TRACE", RecentSim;
@@ -2022,6 +2024,7 @@ customer_release_cases! {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReleaseCaller {
     Owner,
+    OwnerBlank,
     WrongActivity,
     RecentSim,
 }
@@ -2035,7 +2038,7 @@ async fn customer_release_fixture(pool: PgPool, bank: &str, required: &str, call
     const TRACE: &str = "TX-release-fixture";
     let bank = bank.to_owned();
     let owner = "release-fixture-owner";
-    let customer = if caller == ReleaseCaller::Owner {
+    let customer = if matches!(caller, ReleaseCaller::Owner | ReleaseCaller::OwnerBlank) {
         owner
     } else {
         "release-fixture-other-caller"
@@ -2225,7 +2228,28 @@ async fn customer_release_fixture(pool: PgPool, bank: &str, required: &str, call
         )
     };
 
-    if caller == ReleaseCaller::Owner {
+    if caller == ReleaseCaller::OwnerBlank {
+        pending("HOW_IT_HAPPENED").await;
+        assert_eq!(releases().await.unwrap(), 0);
+        assert!(
+            answer(3, "HOW_IT_HAPPENED", "ST-release-blank", "   ")
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        within(|| async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT (SELECT processed_at IS NOT NULL FROM city_events WHERE n=3)
+                    AND (SELECT NOT dirty FROM engine_cases WHERE id='release-case')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(false)
+        })
+        .await;
+        assert_eq!(releases().await.unwrap(), 0);
+    } else if caller == ReleaseCaller::Owner {
         let receipt_n = if required == "STATEMENT" {
             pending("HOW_IT_HAPPENED").await;
             assert_eq!(releases().await.unwrap(), 0);
