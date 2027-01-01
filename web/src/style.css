@@ -1,0 +1,265 @@
+:root {
+  font-family: "Inter Variable", sans-serif;
+  color: #102342;
+  background: #fff;
+  font-size: 14px;
+  line-height: 1.5;
+  --sub: #5b6b82;
+  --blue: #245adc;
+  --gold: #f6b64b;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-width: 300px;
+}
+h1,
+p {
+  margin: 0;
+}
+h1 {
+  font-weight: 680;
+  line-height: 1.2;
+}
+p {
+  color: var(--sub);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+small {
+  font-size: 10.5px;
+  letter-spacing: 0.145em;
+  font-weight: 700;
+}
+button,
+input {
+  font: inherit;
+}
+button {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: none;
+  border: 0;
+  color: var(--blue);
+  padding: 0;
+  font-weight: 600;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+:focus-visible {
+  outline: 3px solid #699bff;
+  outline-offset: 2px;
+}
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 17px 0 7px;
+}
+input {
+  display: block;
+  border: 1px solid #d4dce8;
+  border-radius: 8px;
+  background: white;
+  color: #102342;
+  padding: 10px 13px;
+  width: 100%;
+  font-size: 14px;
+}
+.primary,
+.secondary {
+  border-radius: 8px;
+  padding: 9px 14px;
+  line-height: 20px;
+}
+.primary {
+  background: var(--blue);
+  color: white;
+  transition: background 0.16s;
+}
+.primary:hover {
+  background: #1647c4;
+}
+.secondary {
+  background: white;
+  border: 1px solid #d9e1ec;
+  color: #284262;
+}
+.problem {
+  border-radius: 8px;
+  color: #a12c2c;
+  background: #fff0ed;
+  padding: 12px;
+  margin: 8px 0;
+}
+.entry footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.entry strong {
+  display: block;
+  margin-bottom: 20px;
+}
+.entry .pass {
+  margin-bottom: 16px;
+}
+.brand {
+  color: white;
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  font-size: 21px;
+  letter-spacing: -0.05em;
+  font-weight: 690;
+}
+.brand svg {
+  color: var(--gold);
+}
+.access {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: white;
+}
+.city {
+  position: relative;
+  background: linear-gradient(
+    163deg,
+    #0d1e3e 6%,
+    #173365 52%,
+    #5584b9 80%,
+    #ffbd65
+  );
+  color: white;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.city > .brand {
+  padding: clamp(30px, 4vw, 75px) 11% 18px;
+}
+.city > .headline {
+  margin: 30px 11% 0;
+  z-index: 1;
+}
+.city small {
+  color: #ffce76;
+}
+.city h1 {
+  font-size: clamp(43px, 5vw, 88px);
+  letter-spacing: -0.068em;
+  line-height: 1.04;
+  margin: 19px 0 20px;
+}
+.city h1 span {
+  color: var(--gold);
+}
+.city p {
+  color: #d2e1fb;
+  font-size: 17px;
+  max-width: 375px;
+}
+.city > svg {
+  width: 100%;
+  max-height: 44vh;
+  flex: 0 1 auto;
+}
+.formwrap {
+  display: grid;
+  place-items: center;
+  padding: 40px 24px;
+}
+.entry {
+  width: 100%;
+  max-width: 394px;
+}
+.entry small,
+.entry > svg {
+  color: var(--blue);
+}
+.entry h1 {
+  margin: 12px 0 9px;
+  font-size: 36px;
+  letter-spacing: -0.05em;
+}
+.entry p {
+  margin-bottom: 29px;
+  font-size: 15px;
+}
+.entry input {
+  height: 48px;
+}
+.entry .primary {
+  width: 100%;
+  height: 49px;
+  margin: 9px 0;
+  font-size: 15px;
+}
+.entry footer {
+  text-align: center;
+  color: var(--sub);
+  margin-top: 18px;
+}
+.pass {
+  position: relative;
+}
+.pass button {
+  position: absolute;
+  right: 14px;
+  top: 14px;
+  color: var(--sub);
+}
+.pass input {
+  padding-right: 48px;
+}
+.pass svg {
+  width: 18px;
+  height: 18px;
+}
+
+@media (max-width: 850px) {
+  .access {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+  .city {
+    min-height: 145px;
+  }
+  .city > .brand {
+    padding: 24px;
+    position: relative;
+    z-index: 1;
+    font-size: 18px;
+  }
+  .city > .headline {
+    display: none;
+  }
+  .city > svg {
+    position: absolute;
+    max-height: 170px;
+    right: 0;
+    bottom: 0;
+    width: 54%;
+    mask-image: linear-gradient(to right, transparent, #000 30%);
+  }
+  .formwrap {
+    padding: 32px 24px 55px;
+  }
+  .entry h1 {
+    font-size: 30px;
+  }
+  input {
+    font-size: 16px;
+  }
+}

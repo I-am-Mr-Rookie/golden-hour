@@ -47,15 +47,47 @@ impl From<sqlx::Error> for IngestError {
     }
 }
 
+include!(concat!(env!("OUT_DIR"), "/portal_assets.rs"));
+
+async fn login_page() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(INDEX),
+    )
+}
+
+async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    match bundle(&name) {
+        Some((mime, bytes)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "public,max-age=31536000,immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub(crate) fn router(state: State) -> Router {
     let events = post(receive).layer(DefaultBodyLimit::max(1_048_576)).layer(
         middleware::from_fn_with_state(state.key.clone(), authenticate),
     );
     Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../web/index.html")) }),
-        )
+        .route("/", get(login_page))
+        .route("/login", get(login_page))
+        .route("/assets/{name}", get(asset))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/events", events)
         .with_state(state)
