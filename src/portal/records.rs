@@ -51,6 +51,24 @@ pub(super) async fn cases(mut session: Session) -> Api<Value> {
             view
         })
         .collect();
+    if scope.is_none() {
+        let extra_micros: f64 = sqlx::query_scalar(
+            "SELECT (COALESCE((SELECT SUM(cost_microusd) FROM engine_replies
+                               WHERE cost_microusd >= 0), 0)
+                    + COALESCE((SELECT SUM(CASE
+                          WHEN jsonb_typeof(a) = 'object'
+                           AND a->'usage'->>'cost_microusd' ~ '^[0-9]+$'
+                           AND pg_input_is_valid(a->'usage'->>'cost_microusd', 'bigint')
+                          THEN (a->'usage'->>'cost_microusd')::bigint END)
+                       FROM engine_rule_reads
+                       CROSS JOIN LATERAL jsonb_array_elements(CASE
+                           WHEN jsonb_typeof(attempts) = 'array' THEN attempts
+                           ELSE '[]'::jsonb END) a), 0))::double precision",
+        )
+        .fetch_one(&mut *session.tx)
+        .await?;
+        total_cost += extra_micros / 1_000_000.0;
+    }
     Ok(Json(
         json!({"cases": cases, "total_cost_usd": total_cost, "failures": failures}),
     ))

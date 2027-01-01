@@ -516,6 +516,49 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
         json!([])
     );
 
+    sqlx::query(
+        "INSERT INTO engine_replies (run_id,n,reply,cost_microusd)
+         VALUES ($1,6,'Synthetic reply',250000), ($1,7,'Invalid cost',-1)",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO city_events (run_id,n,kind,payload,processed_at)
+         SELECT $1,n,'RULE_CHANGE','{}',now() FROM generate_series(3,5) n",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let attempts = json!([
+        {"stage":"SOURCE","reason":"Source text prepared.","usage":{"cost_microusd":150000}},
+        null,
+        {"usage":null},
+        {"usage":{}},
+        {"usage":{"cost_microusd":"invalid"}},
+        {"usage":{"cost_microusd":-1}},
+        {"usage":{"cost_microusd":9223372036854775808u64}}
+    ]);
+    sqlx::query(
+        "INSERT INTO engine_rule_reads (run_id,n,attempts)
+         VALUES ($1,3,$2), ($1,4,'{}'), ($1,5,'null')",
+    )
+    .bind(run)
+    .bind(attempts)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first.payload("GET", "/api/cases", Value::Null).await["total_cost_usd"],
+        cases["total_cost_usd"]
+    );
+    assert_eq!(
+        admin.payload("GET", "/api/cases", Value::Null).await["total_cost_usd"],
+        admin_cases["total_cost_usd"].as_f64().unwrap() + 0.4
+    );
+
     let restarted = portal::router_for_origin(
         PgPoolOptions::new().connect_with(options).await.unwrap(),
         Some(ORIGIN.into()),
