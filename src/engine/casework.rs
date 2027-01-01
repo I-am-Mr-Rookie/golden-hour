@@ -1146,6 +1146,7 @@ impl Engine {
                 &trace,
                 freeze.amount,
                 &rule.rule.evidence,
+                true,
             )
             .await?;
             if !proof.missing.is_empty() {
@@ -1585,6 +1586,7 @@ impl Engine {
                     &evidence,
                     freeze.amount,
                     &rule.rule.evidence,
+                    true,
                 )
                 .await?,
             )

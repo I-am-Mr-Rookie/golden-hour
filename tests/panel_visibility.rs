@@ -613,11 +613,29 @@ async fn lock_run(pool: &PgPool) -> sqlx::Transaction<'_, sqlx::Postgres> {
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
 async fn panel_student_fee_verdict(pool: PgPool) {
-    let verdicts = student_fee_fixture(&pool, false).await;
+    let (verdicts, releases) = student_fee_fixture(&pool, false).await;
     assert_eq!(verdicts, ["INVOLVED", "HONEST"]);
+    assert_eq!(releases, 1);
 }
 
-async fn student_fee_fixture(pool: &PgPool, release_needs_statement: bool) -> Vec<String> {
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn panel_missing_recipient_statement(pool: PgPool) {
+    let (verdicts, releases) = student_fee_fixture(&pool, true).await;
+    assert_eq!(verdicts, ["INVOLVED", "HONEST"]);
+    assert_eq!(releases, 0);
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM case_records, jsonb_array_elements(record->'steps') step
+         WHERE step->>'kind'='HOLD_REVIEW' AND step->>'title'='Hold reviewed for release'
+           AND step->>'result'='HELD' AND step->>'bank'='BCB')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(held);
+}
+
+async fn student_fee_fixture(pool: &PgPool, release_needs_statement: bool) -> (Vec<String>, i64) {
     // Astra's StudentFee fixture, keeping the same bank records and reassessment.
     const ROOT: &str = "TX-sandbox-origin";
     const TRANSFER_AT: &str = "2041-05-01T10:00:00Z";
@@ -784,12 +802,33 @@ async fn student_fee_fixture(pool: &PgPool, release_needs_statement: bool) -> Ve
         .unwrap_or(false)
     })
     .await;
+    if !release_needs_statement {
+        within(|| async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM engine_actions WHERE request->>'type'='RELEASE_FREEZE' AND state='pending'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+                == 1
+        })
+        .await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let releases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_actions WHERE request->>'type'='RELEASE_FREEZE'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
     server.abort();
-    sqlx::query_scalar(
+    let verdicts = sqlx::query_scalar(
         "SELECT step->>'result' FROM case_records, jsonb_array_elements(record->'steps') step
         WHERE step->>'title'='Account assessed' ORDER BY (step->>'n')::bigint",
     )
     .fetch_all(pool)
     .await
-    .unwrap()
+    .unwrap();
+    (verdicts, releases)
 }

@@ -1,5 +1,6 @@
 use super::{AssessmentTier, Case, Engine, actions::queue, fraud, string};
 use crate::{
+    ai::Intent,
     city::{Account, AccountView, CityRun, Document, DocumentQuery, Error, RunStatus},
     rules::{self, Cache, EffectiveRules, Evidence, Rejection, RuleBook},
     runtime::{Clock, parse_time},
@@ -315,6 +316,7 @@ impl Engine {
                 trace_ids,
                 confirm_amount,
                 &confirm.rule.requirements(confirm_amount),
+                false,
             )
             .await?;
             ask_for_missing(
@@ -383,7 +385,7 @@ impl Engine {
                 continue;
             }
             let required = rule.rule.requirements(amount);
-            let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
+            let proof = proof_for(run, case, account, trace_ids, amount, &required, false).await?;
             checked_proof = Some((
                 rule.basis.as_str(),
                 amount,
@@ -649,7 +651,7 @@ impl Engine {
                 continue;
             }
             let required = rule.rule.requirements(amount);
-            let proof = proof_for(run, case, &account, &trace, amount, &required).await?;
+            let proof = proof_for(run, case, &account, &trace, amount, &required, false).await?;
             let review = |result, reason| -> Result<_, Error> {
                 Ok(HoldReview::new(row, result, reason)?
                     .basis(&rule.basis)
@@ -971,8 +973,16 @@ impl Engine {
                     {
                         return Ok(false);
                     }
-                    let proof =
-                        proof_for(run, case, &account, &trace, amount, &rule.rule.evidence).await?;
+                    let proof = proof_for(
+                        run,
+                        case,
+                        &account,
+                        &trace,
+                        amount,
+                        &rule.rule.evidence,
+                        true,
+                    )
+                    .await?;
                     return Ok(proof.missing.is_empty()
                         && proof.ids.iter().all(|id| evidence.contains(&id.as_str())));
                 }
@@ -1012,7 +1022,16 @@ impl Engine {
             }
             _ => return Ok(false),
         };
-        let proof = proof_for(run, case, &account, &trace, amount, &required).await?;
+        let proof = proof_for(
+            run,
+            case,
+            &account,
+            &trace,
+            amount,
+            &required,
+            kind == "RELEASE_FREEZE",
+        )
+        .await?;
         if proof.missing.is_empty() && proof.ids.iter().all(|id| evidence.contains(&id.as_str())) {
             if let Some(assessment) =
                 assessment.filter(|_| matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE"))
@@ -1253,6 +1272,7 @@ pub(super) async fn proof_for(
     trace_ids: &[String],
     amount: i64,
     required: &[Evidence],
+    releasing: bool,
 ) -> Result<Proof, Error> {
     let mut result = Proof {
         ids: trace_ids.to_vec(),
@@ -1263,6 +1283,7 @@ pub(super) async fn proof_for(
             Evidence::Trace if !trace_ids.is_empty() => continue,
             Evidence::Trace => None,
             Evidence::AccountCheck => Some(account.account_id.clone()),
+            Evidence::Statement if releasing && case.intent != Intent::ReleaseRequest => None,
             Evidence::Statement => case.evidence.iter().find(|item| item.info == "HOW_IT_HAPPENED" && item.message == case.message && item.id.starts_with("ST-")).map(|item| item.id.clone()),
             Evidence::PoliceReport => case.evidence.iter().find(|item| item.info == "POLICE_REPORT" && item.message == case.message && item.checked_file==Some(true))
                 .and_then(|item| item.files.first()).cloned(),
