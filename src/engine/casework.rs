@@ -3,7 +3,7 @@ use super::{
     actions::queue,
     case_for_message, cases, fraud,
     judgments::{self, Judge},
-    policies::{ask, incoming, proof_for},
+    policies::{HoldReview, ask, incoming, proof_for},
     string, transfer_reference,
 };
 use crate::{
@@ -585,6 +585,7 @@ impl Engine {
                     "prior_bank_corrections":corrections}),
                 },
             ];
+            let signals = judgments::activity_summary(&inputs[2].detail);
             let mut refs = trace_ids.clone();
             refs.sort_unstable();
             let key = format!(
@@ -616,6 +617,9 @@ impl Engine {
                 || judgments::validated(sol, "honest")
                 || self.decision_required
                     && judgments::validated(judgments::completed(case, &key), "honest");
+            let model_uncertainty = judgments::uncertainty(sol)
+                .or_else(|| judgments::uncertainty(decision))
+                .map(str::to_owned);
             let job = if !judge_needed || clock.closing() || model_veto {
                 None
             } else if let Some(decision_key) = decision_key.as_deref() {
@@ -725,6 +729,36 @@ impl Engine {
                     None,
                 );
             }
+            let counter_signal = if model_veto {
+                Some("A validated model judgment supported ordinary activity.")
+            } else if fraud::is_business(current) {
+                Some("The account is protected business or agent activity.")
+            } else if !eligible_trace {
+                Some(if case.intent_conflict {
+                    "The caller's intent could not be resolved."
+                } else if report.truncated {
+                    "The trace was truncated."
+                } else if trace_ids.is_empty() {
+                    "No verified incoming trace reaches this account."
+                } else {
+                    "The caller's intent does not support a theft hold."
+                })
+            } else {
+                risk.uncertainty.iter().copied().find(|reason| {
+                    matches!(
+                        *reason,
+                        "history does not establish coverage from the first credit"
+                            | "a prior hop mixes funds or lacks detail"
+                            | "same-time transfers have no verified order"
+                            | "full account data unavailable"
+                    )
+                })
+            };
+            let counter =
+                counter_signal.map_or_else(String::new, |fact| format!(" Counter-signal: {fact}"));
+            let detail = format!(
+                "{reason} Account {account}. Independent signals: {independent_signals}. {signals}{counter}"
+            );
             case.step(
                 &key,
                 &now,
@@ -732,7 +766,7 @@ impl Engine {
                 "JUDGE",
                 "Account assessed",
                 verdict,
-                reason,
+                &detail,
                 None,
             );
             if let Some(step) = case.record["steps"]
@@ -744,7 +778,7 @@ impl Engine {
                 if self.decision_required {
                     step["decision_involved"] = json!(decision_involved);
                     step["result"] = json!(verdict);
-                    step["reason"] = json!(reason);
+                    step["reason"] = json!(detail);
                 }
                 if model_veto {
                     step["model_veto"] = json!("CURRENT_BANK_EVIDENCE_CITED_FOR_ORDINARY_ACTIVITY");
@@ -762,10 +796,21 @@ impl Engine {
                 .collect();
             case.cite(
                 &key,
-                &[],
+                &risk
+                    .documents
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
                 &same_bank_evidence,
-                (verdict == "UNCERTAIN")
-                    .then_some("The available activity does not establish involvement."),
+                match tier {
+                    AssessmentTier::Suspected | AssessmentTier::Uncertain => counter_signal
+                        .or_else(|| {
+                            model_uncertainty.as_deref().or(Some(
+                                "The available activity does not establish involvement.",
+                            ))
+                        }),
+                    _ => None,
+                },
             );
             if !caller_account {
                 let passed = tier == AssessmentTier::Uncertain
@@ -922,16 +967,15 @@ impl Engine {
                 .release
                 .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty())
             else {
-                reviews.push((
-                    id,
-                    bank,
+                reviews.push(HoldReview::new(
+                    row,
                     "HELD",
                     if row["kind"] == "TEMPORARY" {
                         "Verified ordinary activity; no enforceable release authority was found, so the hold will not be extended."
                     } else {
                         "Verified ordinary activity; no enforceable release authority was found."
                     },
-                ));
+                )?);
                 continue;
             };
             let current = run.account(account_id).await?;
@@ -940,12 +984,14 @@ impl Engine {
                 || current.account_id != account_id
                 || !fraud::same_hold(row, &current, &freeze)
             {
-                reviews.push((
-                    id,
-                    bank,
-                    "HELD",
-                    "Verified ordinary activity; City hold and account records did not agree.",
-                ));
+                reviews.push(
+                    HoldReview::new(
+                        row,
+                        "HELD",
+                        "Verified ordinary activity; City hold and account records did not agree.",
+                    )?
+                    .basis(&rule.basis),
+                );
                 continue;
             }
             let trace = incoming(case, bank, account_id);
@@ -959,12 +1005,15 @@ impl Engine {
             )
             .await?;
             if !proof.missing.is_empty() {
-                reviews.push((
-                    id,
-                    bank,
-                    "HELD",
-                    "Verified ordinary activity; required bank release proof is unavailable.",
-                ));
+                reviews.push(
+                    HoldReview::new(
+                        row,
+                        "HELD",
+                        "Verified ordinary activity; required bank release proof is unavailable.",
+                    )?
+                    .basis(&rule.basis)
+                    .proof(&rule.rule.evidence, &proof),
+                );
                 continue;
             }
             let purpose = format!(
@@ -975,28 +1024,18 @@ impl Engine {
             queue(run,case,bank,&purpose,json!({"type":"RELEASE_FREEZE","account_id":account_id,
                 "freeze_id":id,"amount":freeze.amount,"basis":rule.basis,"evidence":proof.ids,
                 "assessment":assessment.key,"reason":"Bank records from reassessment do not support retaining our hold."})).await?;
-            reviews.push((
-                id,
-                bank,
-                "QUEUED",
-                "Verified ordinary activity and current bank rule support releasing our hold.",
-            ));
-        }
-        for (id, bank, result, reason) in reviews
-            .into_iter()
-            .map(|(id, bank, result, reason)| (id.to_owned(), bank.to_owned(), result, reason))
-            .collect::<Vec<_>>()
-        {
-            case.step(
-                &format!("hold-release:{id}:{reason}"),
-                &clock.at.to_rfc3339(),
-                &bank,
-                "HOLD_REVIEW",
-                "Hold reviewed for release",
-                result,
-                reason,
-                None,
+            reviews.push(
+                HoldReview::new(
+                    row,
+                    "QUEUED",
+                    "Verified ordinary activity and current bank rule support releasing our hold.",
+                )?
+                .basis(&rule.basis)
+                .proof(&rule.rule.evidence, &proof),
             );
+        }
+        for review in reviews {
+            review.write(case, clock, true);
         }
         Ok(())
     }
@@ -1266,16 +1305,34 @@ impl Engine {
         let Some(account_id) = case.release_account.as_deref().or_else(|| {
             (case.source_accounts.len() == 1).then(|| case.source_accounts[0].as_str())
         }) else {
-            return case.save(run, false).await;
+            return record_release_hold(
+                run,
+                case,
+                clock,
+                "No single account was identified for ownership verification.",
+            )
+            .await;
         };
         let account = run.account(account_id).await?;
         let AccountView::Full { freezes, .. } = &account.view else {
-            return case.save(run, false).await;
+            return record_release_hold(
+                run,
+                case,
+                clock,
+                "The bank did not provide account records sufficient to verify ownership.",
+            )
+            .await;
         };
         let Some(candidate) =
             assistance::release_target(origin["text"].as_str().unwrap_or_default(), freezes)
         else {
-            return case.save(run, false).await;
+            return record_release_hold(
+                run,
+                case,
+                clock,
+                "The request did not identify a single active hold against bank records.",
+            )
+            .await;
         };
         let freeze = run.freeze(&candidate.freeze_id).await?;
         if freeze.freeze_id != candidate.freeze_id
@@ -1285,7 +1342,13 @@ impl Engine {
             || freeze.kind != candidate.kind
             || freeze.basis != candidate.basis
         {
-            return case.save(run, false).await;
+            return record_release_hold(
+                run,
+                case,
+                clock,
+                "The current hold records did not agree; proof for release is incomplete.",
+            )
+            .await;
         }
         let action_results:Vec<(String,Value)>=sqlx::query_as("SELECT a.request->>'type',e.payload->'result' FROM engine_actions a
             JOIN city_events e ON e.payload->>'action_id'=a.city_action WHERE a.case_id=$1 AND e.run_id=$2 AND e.kind='ACTION_RESULT'
@@ -1352,7 +1415,7 @@ impl Engine {
         } else {
             None
         };
-        let decision = assistance::release_decision(assistance::ReleaseInput {
+        let (decision, why) = assistance::release_check(assistance::ReleaseInput {
             customer_id: &case.customer,
             account: &account,
             freeze: &freeze,
@@ -1367,6 +1430,8 @@ impl Engine {
             bank_permits_release: proof.as_ref().is_some_and(|proof| proof.missing.is_empty()),
         });
         let bank = account.bank.as_str();
+        let basis = rule.as_ref().map(|rule| rule.basis.clone());
+        let missing = proof.as_ref().map(|proof| proof.missing.as_slice());
         let (result, reason) = match decision {
             assistance::ReleaseDecision::SendCode => {
                 queue(
@@ -1383,7 +1448,7 @@ impl Engine {
                 )
             }
             assistance::ReleaseDecision::AskCode if response("ONE_TIME_CODE").is_some() => {
-                ("HELD", "The challenge answer could not be verified.")
+                ("HELD", "Independent ownership verification did not pass.")
             }
             assistance::ReleaseDecision::AskCode => {
                 ask(run, case, "ONE_TIME_CODE").await?;
@@ -1404,14 +1469,32 @@ impl Engine {
                     "Verified records and bank rules support the request.",
                 )
             }
-            assistance::ReleaseDecision::Refuse => (
-                "HELD",
-                "Ownership, bank authority or evidence for releasing the freeze was insufficient.",
-            ),
+            assistance::ReleaseDecision::Refuse => {
+                use assistance::ReleaseReason;
+                let reason = match why {
+                    ReleaseReason::MissingBankAuthority
+                        if missing.is_some_and(|items| !items.is_empty()) =>
+                    {
+                        "Required proof for release was missing."
+                    }
+                    ReleaseReason::MissingBankAuthority => {
+                        "No enforceable bank rule authorized release."
+                    }
+                    ReleaseReason::MissingCorrection => {
+                        "Verified bank evidence did not establish that the freeze was mistaken."
+                    }
+                    ReleaseReason::RecentActivityNotVerified => {
+                        "Independent ownership verification did not pass."
+                    }
+                    _ => "Bank ownership or freeze records could not be verified.",
+                };
+                ("HELD", reason)
+            }
         };
         case.add_bank(bank);
+        let key = format!("release:{bank}:{}:{result}:{reason}", freeze.freeze_id);
         case.step(
-            &format!("release:{result}"),
+            &key,
             &clock.at.to_rfc3339(),
             bank,
             "RELEASE",
@@ -1420,6 +1503,8 @@ impl Engine {
             reason,
             None,
         );
+        let documents: Vec<_> = basis.as_deref().into_iter().collect();
+        case.cite(&key, &documents, &[], (result == "HELD").then_some(reason));
         case.save(run, false).await
     }
 }
@@ -1603,6 +1688,28 @@ impl Reads {
             !retry.uncertain && intent_conflicts(self.primary.value.intent, retry.value.intent)
         })
     }
+}
+
+async fn record_release_hold(
+    run: &CityRun,
+    case: &mut Case,
+    clock: &Clock,
+    reason: &str,
+) -> Result<(), Error> {
+    let key = format!("release:unverified:{reason}");
+    let bank = case.bank.clone();
+    case.step(
+        &key,
+        &clock.at.to_rfc3339(),
+        &bank,
+        "RELEASE_FREEZE",
+        "Release request checked",
+        "HELD",
+        reason,
+        None,
+    );
+    case.cite(&key, &[], &[], Some(reason));
+    case.save(run, false).await
 }
 
 fn intent_conflicts(a: Intent, b: Intent) -> bool {

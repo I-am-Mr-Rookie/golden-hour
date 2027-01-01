@@ -30,6 +30,16 @@ pub(super) fn completed<'a>(case: &'a Case, key: &str) -> Option<&'a Value> {
         .map(|step| &step["model_decision"])
 }
 
+pub(super) fn uncertainty(result: Option<&Value>) -> Option<&str> {
+    let result = result?;
+    result["uncertainty"]
+        .as_str()
+        .or(match result["validation"].as_str() {
+            Some("WITHHELD_UNCERTAIN") => Some("The judgment did not establish a sure finding."),
+            _ => None,
+        })
+}
+
 pub(super) fn validated(result: Option<&Value>, verdict: &str) -> bool {
     result.is_some_and(|data| data["validation"] == "VALIDATED" && data["verdict"] == verdict)
 }
@@ -82,6 +92,16 @@ impl Engine {
         let (pool, case_id, key) = (pool.clone(), case.id.clone(), key.to_owned());
         let caller = case.customer.clone();
         let scope = run.id.to_string();
+        let summary = inputs
+            .iter()
+            .find(|item| item.id == "account_activity")
+            .map(|item| {
+                format!(
+                    "Account {}. {}",
+                    account.account_id,
+                    activity_summary(&item.detail)
+                )
+            });
         tokio::spawn(async move {
             let _slot = slot;
             let scope = BudgetScope {
@@ -94,13 +114,14 @@ impl Engine {
                     Some(ai.judge_sol(scope, &claim, &inputs).await)
                 }
             };
-            let data = result.map_or_else(
+            let mut data = result.map_or_else(
                 || {
                     json!({"validation":"WITHHELD_UNAVAILABLE","outcome":"WITHHELD_UNAVAILABLE",
                     "reason":"Decision model is not configured."})
                 },
                 |result| model_data(result, judge),
             );
+            explain_model(&mut data, summary.as_deref());
             let fallback_key = key
                 .strip_prefix("decision:")
                 .filter(|_| data["provider_unavailable"] == true)
@@ -122,13 +143,9 @@ impl Engine {
                 match reserved {
                     Ok(reserved) if reserved.rows_affected() == 1 => {
                         let result = ai.judge_sol(scope, &claim, &inputs).await;
-                        persist(
-                            &pool,
-                            &case_id,
-                            &fallback_key,
-                            model_data(result, Judge::Fallback),
-                        )
-                        .await;
+                        let mut data = model_data(result, Judge::Fallback);
+                        explain_model(&mut data, summary.as_deref());
+                        persist(&pool, &case_id, &fallback_key, data).await;
                     }
                     Ok(_) => {}
                     Err(_) => eprintln!("Could not claim sanitized judge fallback"),
@@ -185,6 +202,14 @@ impl Engine {
                 reason,
                 None,
             );
+            let citations: Vec<_> = result["citations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| matches!(*id, "account_activity" | "current_trace"))
+                .collect();
+            case.cite(&audit_key, &[], &citations, uncertainty(Some(&result)));
             let usage = result["usage"].take();
             result["evidence_hash"] = json!(key.rsplit(':').next());
             result["requested_at"] = json!(requested_at);
@@ -224,6 +249,53 @@ async fn persist(pool: &sqlx::PgPool, case: &str, key: &str, data: Value) {
     {
         eprintln!("Could not persist sanitized judge result");
     }
+}
+
+pub(super) fn activity_summary(activity: &Value) -> String {
+    let count = |key: &str| activity[key].as_u64();
+    let mut parts = Vec::new();
+    if let Some(share) = count("rapid_share_percent") {
+        parts.push(format!("Rapid onward share: {share}%."));
+    }
+    if let Some(senders) = count("new_sender_count") {
+        parts.push(format!("Verified first-time senders: {senders}."));
+    }
+    if let Some(sources) = count("linked_verified_source_accounts").filter(|count| *count > 1) {
+        parts.push(format!("Independent verified source accounts: {sources}."));
+    }
+    if activity["dormant_outlier"] == true {
+        parts.push("A new credit exceeded both normal ranges after a dormant period.".into());
+    }
+    if let Some(pairs) = activity["repeated_pass_through"]
+        .as_array()
+        .filter(|pairs| pairs.len() >= 2)
+    {
+        parts.push(format!("Earlier pass-through pairs: {}.", pairs.len()));
+    }
+    if let Some(days) = count("prior_relationship_days").filter(|days| *days > 0) {
+        parts.push(format!("Counter-signal: earlier dealings on {days} days."));
+    } else if activity["prior_deal_hint"] == true {
+        parts.push("Counter-signal: the bank reported prior dealings.".into());
+    }
+    parts.join(" ")
+}
+
+fn explain_model(data: &mut Value, summary: Option<&str>) {
+    let block = match data["validation"].as_str() {
+        Some("WITHHELD_UNCERTAIN") => "The judgment did not establish a sure finding.",
+        Some("WITHHELD_INVALID_CITATIONS") => {
+            "The judgment supplied invalid or duplicate evidence citations."
+        }
+        Some("WITHHELD_MISSING_BANK_CITATIONS") => {
+            "The judgment did not cite enough current bank records."
+        }
+        Some("WITHHELD_NOT_SOL") => "The second opinion was not returned by Sol.",
+        Some("WITHHELD_UNAVAILABLE") => "No usable model response was received.",
+        _ => "",
+    };
+    let reason = data["reason"].as_str().unwrap_or_default();
+    let notes = summary.unwrap_or_default();
+    data["reason"] = json!(format!("{reason} {block} {notes}").trim());
 }
 
 fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
@@ -530,8 +602,24 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(case.record["steps"][index]["result"], expected);
-            assert!(case.record["steps"][index]["usage"]["input_tokens"].is_number());
+            let step = &case.record["steps"][index];
+            assert_eq!(step["result"], expected);
+            assert!(step["usage"]["input_tokens"].is_number());
+            assert!(
+                !step["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("synthetic-private-claim")
+            );
+            assert!(
+                step["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("current_trace"))
+            );
+            if expected == "WITHHELD_UNCERTAIN" {
+                assert!(step["unsure"].is_string());
+            }
         }
         let restarted = Engine::new(city.pool.clone(), Some(ai.clone()));
         restarted

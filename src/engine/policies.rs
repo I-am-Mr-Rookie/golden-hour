@@ -332,6 +332,7 @@ impl Engine {
         }
         let mut selected = None;
         let mut decision_hold = None;
+        let mut checked_proof = None;
         for (rule, temporary) in [
             (rules.permanent.as_ref(), false),
             (rules.temporary.as_ref(), true),
@@ -382,6 +383,11 @@ impl Engine {
             }
             let required = rule.rule.requirements(amount);
             let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
+            checked_proof = Some((
+                rule.basis.as_str(),
+                amount,
+                proof_summary(&required, &proof),
+            ));
             if !proof.missing.is_empty() {
                 ask_for_missing(run, case, account, amount, trace_ids, &proof.missing).await?;
                 continue;
@@ -443,23 +449,30 @@ impl Engine {
             if unsure {
                 case.record["unsure"] = json!(true);
             }
+            let reason = if unsure && needs_decision {
+                UNSURE_SOL_ESCALATION
+            } else if unsure {
+                UNSURE_ESCALATION
+            } else {
+                "Current trace, balance and required evidence support the requested amount."
+            };
+            let proof = checked_proof.as_ref().map_or("", |(_, _, text)| text);
+            let details = format!(
+                "{reason} Account {}. Requested {amount} BDT; {available} BDT traced and available to lock. {proof}",
+                account.account_id
+            );
+            let key = format!("guard:{purpose}");
             case.step(
-                &format!("guard:{purpose}"),
+                &key,
                 &at,
                 bank,
                 "GUARD",
                 "The guard queued a freeze",
                 "QUEUED",
-                if unsure && needs_decision {
-                    UNSURE_SOL_ESCALATION
-                } else if unsure {
-                    UNSURE_ESCALATION
-                } else {
-                    "Current trace, balance and required evidence support the requested amount."
-                },
+                &details,
                 None,
             );
-            case.cite(&format!("guard:{purpose}"), &[basis], &[], None);
+            case.cite(&key, &[basis], &[], unsure.then_some(reason));
         } else {
             let model_limited = assessment.tier == super::AssessmentTier::Suspected
                 && !assessment.model_involved
@@ -497,16 +510,41 @@ impl Engine {
             } else {
                 "No current rule with complete evidence supports the amount."
             };
+            let mut documents = Vec::new();
+            let detail = match checked_proof {
+                Some((basis, amount, proof)) => {
+                    documents.push(basis);
+                    format!(
+                        "{reason} Account {}. Considered {amount} BDT; {available} BDT traced and available to lock. {proof}",
+                        account.account_id
+                    )
+                }
+                None => {
+                    documents.extend(
+                        rules
+                            .permanent
+                            .iter()
+                            .chain(&rules.temporary)
+                            .map(|rule| rule.basis.as_str()),
+                    );
+                    format!(
+                        "{reason} Account {}. No amount was requested; {available} BDT traced and available to lock. Present: verified trace and account check. Rule-specific proof was not evaluated.",
+                        account.account_id
+                    )
+                }
+            };
+            let key = format!("guard-held:{assessment_key}:{reason}");
             case.step(
-                &format!("guard-held:{assessment_key}:{reason}"),
+                &key,
                 &at,
                 bank,
                 "GUARD",
                 "No freeze request yet",
                 "HELD",
-                reason,
+                &detail,
                 None,
             );
+            case.cite(&key, &documents, &[], Some(reason));
         }
         Ok(())
     }
@@ -572,30 +610,33 @@ impl Engine {
                     .count()
                     == 1;
             if renewable {
-                reviews.push((id, bank, "WATCHING", "Replacement can be checked once after expiry; existing held funds cannot be locked twice."));
+                reviews.push(HoldReview::new(row, "WATCHING", "Replacement can be checked once after expiry; existing held funds cannot be locked twice.")?
+                    .basis(&rules.temporary.as_ref().expect("renewable requires a rule").basis));
             }
             let Some(assessment) =
                 assessment.filter(|a| fraud::can_confirm(a, true, self.decision_required))
             else {
-                reviews.push((
-                    id,
-                    bank,
+                let mut review = HoldReview::new(
+                    row,
                     "HELD",
                     if self.decision_required {
                         "Confirmation needs a sure decision-model verdict, an independent bank signal and a Sol review of the same evidence."
                     } else {
                         "Confirmation needs at least one independent signal with verified corroboration, or two signals with a safe undo path."
                     },
-                ));
+                )?;
+                if let Some(rule) = rules.confirm.as_ref().filter(|_| !rules.blocked) {
+                    review = review.basis(&rule.basis);
+                }
+                reviews.push(review);
                 continue;
             };
             let Some(rule) = rules.confirm.as_ref().filter(|_| !rules.blocked) else {
-                reviews.push((
-                    id,
-                    bank,
+                reviews.push(HoldReview::new(
+                    row,
                     "HELD",
                     "No currently enforceable rule authorizes confirmation.",
-                ));
+                )?);
                 continue;
             };
             let account = run.account(account_id).await?;
@@ -603,18 +644,16 @@ impl Engine {
             let trace = incoming(case, bank, &account.account_id);
             let unsure = !assessment.model_involved;
             if unsure && !can_undo(run, case, &account, &trace, amount, &rules).await? {
-                reviews.push((id, bank, "HELD", "The judge has not corroborated involvement and the bank provides no enforceable undo path."));
+                reviews.push(HoldReview::new(row, "HELD", "The judge has not corroborated involvement and the bank provides no enforceable undo path.")?.basis(&rule.basis));
                 continue;
             }
-            let proof = proof_for(
-                run,
-                case,
-                &account,
-                &trace,
-                amount,
-                &rule.rule.requirements(amount),
-            )
-            .await?;
+            let required = rule.rule.requirements(amount);
+            let proof = proof_for(run, case, &account, &trace, amount, &required).await?;
+            let review = |result, reason| -> Result<_, Error> {
+                Ok(HoldReview::new(row, result, reason)?
+                    .basis(&rule.basis)
+                    .proof(&required, &proof))
+            };
             if !proof.missing.is_empty() {
                 if !case.closed {
                     ask_for_missing(
@@ -627,33 +666,27 @@ impl Engine {
                     )
                     .await?;
                 }
-                reviews.push((
-                    id,
-                    bank,
+                reviews.push(review(
                     "HELD",
                     "Required bank proof has not arrived; confirmation was not requested.",
-                ));
+                )?);
                 continue;
             }
             let real = run.freeze(id).await?;
             if real.freeze_id != id || !fraud::same_hold(row, &account, &real) {
-                reviews.push((
-                    id,
-                    bank,
+                reviews.push(review(
                     "HELD",
                     "Current freeze details did not match the local hold.",
-                ));
+                )?);
                 continue;
             }
             if real.kind == "TEMPORARY"
                 && !self.confirmation_window(run, bank, row, clock.at).await?
             {
-                reviews.push((
-                    id,
-                    bank,
+                reviews.push(review(
                     "HELD",
                     "The conservative eligibility window has ended.",
-                ));
+                )?);
                 continue;
             }
             let purpose = format!(
@@ -679,29 +712,16 @@ impl Engine {
             } else {
                 "Validated involvement, an independent signal and required bank proof support confirmation."
             };
-            reviews.push((id, bank, "QUEUED", reason));
+            reviews.push(review("QUEUED", reason)?);
         }
-        let unsure = reviews.iter().any(|(_, _, result, reason)| {
-            *result == "QUEUED" && matches!(*reason, UNSURE_ESCALATION | UNSURE_SOL_ESCALATION)
-        });
-        let reviews = reviews
-            .into_iter()
-            .map(|(id, bank, result, reason)| (id.to_owned(), bank.to_owned(), result, reason))
-            .collect::<Vec<_>>();
-        if unsure {
+        if reviews.iter().any(|review| {
+            review.result == "QUEUED"
+                && matches!(review.reason, UNSURE_ESCALATION | UNSURE_SOL_ESCALATION)
+        }) {
             case.record["unsure"] = json!(true);
         }
-        for (id, bank, result, reason) in reviews {
-            case.step(
-                &format!("hold-review:{id}:{reason}"),
-                &clock.at.to_rfc3339(),
-                &bank,
-                "HOLD_REVIEW",
-                "Hold reviewed against bank records",
-                result,
-                reason,
-                None,
-            );
+        for review in reviews {
+            review.write(case, clock, false);
         }
         Ok(())
     }
@@ -1129,6 +1149,115 @@ async fn reserved(run: &CityRun, account: &Account, ignore: Option<i64>) -> Resu
         JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.bank=$2 AND a.request->>'account_id'=$3
         AND a.request->>'type'='REQUEST_FREEZE' AND a.state IN ('queued','pending') AND ($4::bigint IS NULL OR a.id<>$4)")
         .bind(run.id).bind(&account.bank).bind(&account.account_id).bind(ignore).fetch_one(&run.city.pool).await?)
+}
+
+fn proof_summary(required: &[Evidence], proof: &Proof) -> String {
+    let labels = |missing| {
+        required
+            .iter()
+            .filter(|item| proof.missing.contains(item) == missing)
+            .map(|item| match item {
+                Evidence::Trace => "verified trace",
+                Evidence::AccountCheck => "account check",
+                Evidence::Statement => "caller statement",
+                Evidence::Approval => "bank approval",
+                Evidence::PoliceReport => "verified police report",
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let present = labels(false);
+    let missing = labels(true);
+    format!(
+        "Present: {}. Missing: {}.",
+        if present.is_empty() {
+            "none identified"
+        } else {
+            &present
+        },
+        if missing.is_empty() { "none" } else { &missing }
+    )
+}
+
+pub(super) struct HoldReview {
+    bank: String,
+    account: String,
+    id: String,
+    amount: Option<i64>,
+    basis: Option<String>,
+    detail: Option<String>,
+    result: &'static str,
+    reason: &'static str,
+}
+
+impl HoldReview {
+    pub(super) fn new(
+        row: &Value,
+        result: &'static str,
+        reason: &'static str,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            bank: string(row, "bank")?.to_owned(),
+            account: string(row, "account")?.to_owned(),
+            id: string(row, "id")?.to_owned(),
+            amount: row["amount"].as_i64(),
+            basis: None,
+            detail: None,
+            result,
+            reason,
+        })
+    }
+
+    pub(super) fn basis(mut self, basis: &str) -> Self {
+        self.basis = Some(basis.to_owned());
+        self
+    }
+
+    pub(super) fn proof(mut self, required: &[Evidence], proof: &Proof) -> Self {
+        self.detail = Some(proof_summary(required, proof));
+        self
+    }
+
+    pub(super) fn write(self, case: &mut Case, clock: &Clock, releasing: bool) {
+        let (prefix, title) = if releasing {
+            ("hold-release", "Hold reviewed for release")
+        } else {
+            ("hold-review", "Hold reviewed against bank records")
+        };
+        let key = format!("{prefix}:{}:{}", self.id, self.reason);
+        let amount = self.amount.map_or_else(
+            || "No verified hold amount was recorded.".to_owned(),
+            |amount| {
+                if self.result == "QUEUED" {
+                    format!("Requested {amount} BDT of the recorded hold.")
+                } else {
+                    format!("No action requested on the recorded {amount} BDT hold.")
+                }
+            },
+        );
+        let detail = self
+            .detail
+            .as_deref()
+            .unwrap_or("Rule-specific proof was not evaluated.");
+        let reason = format!(
+            "{} Account {}. {amount} {detail}",
+            self.reason, self.account
+        );
+        case.step(
+            &key,
+            &clock.at.to_rfc3339(),
+            &self.bank,
+            "HOLD_REVIEW",
+            title,
+            self.result,
+            &reason,
+            None,
+        );
+        let documents: Vec<_> = self.basis.as_deref().into_iter().collect();
+        let unsure = self.result == "HELD"
+            || matches!(self.reason, UNSURE_ESCALATION | UNSURE_SOL_ESCALATION);
+        case.cite(&key, &documents, &[], unsure.then_some(self.reason));
+    }
 }
 
 pub(super) struct Proof {
