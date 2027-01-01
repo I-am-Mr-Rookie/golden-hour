@@ -275,6 +275,27 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     let hidden = format!("{fixture}-hidden");
     let own = format!("{fixture}-own");
     let tag = "foreign-private-fixture";
+    sqlx::query("INSERT INTO city_events (run_id,n,kind,payload,processed_at) VALUES ($1,1,'RULE_CHANGE','{}',now())")
+        .bind(run).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO city_event_quarantine (run_id,n,bank,raw_payload) VALUES ($1,1,'DOEL',$2)",
+    )
+    .bind(run)
+    .bind(tag.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failures = "/api/event-failures";
+    anonymous
+        .status(Code::UNAUTHORIZED, "GET", failures, Value::Null)
+        .await;
+    first
+        .status(Code::FORBIDDEN, "GET", failures, Value::Null)
+        .await;
+    assert_eq!(
+        admin.payload("GET", failures, Value::Null).await,
+        json!({"failures":[{"run_id":run,"n":1,"kind":"RULE_CHANGE","reason":"UNREADABLE_PAYLOAD"}]})
+    );
     let record = json!({
         "id":shared,"run":"temporary-fixture","status":"OPEN","stolen":42,"frozen":12,
         "banks":["DOEL","OHB"],"llm_cost_usd":0.5,"linked":[own,hidden],

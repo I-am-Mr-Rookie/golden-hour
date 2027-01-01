@@ -132,6 +132,19 @@ impl Engine {
             }
             let key = format!("action:{}:sent", action.id);
             let at = clock.at.to_rfc3339();
+            if matches!(
+                kind,
+                "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE" | "ESCALATE"
+            ) && state.as_deref() != Some("finished")
+                && sqlx::query_scalar::<_, bool>("SELECT city_money_blocked($1,$2)")
+                    .bind(run.id)
+                    .bind(&action.bank)
+                    .fetch_one(&run.city.pool)
+                    .await?
+            {
+                defer(run, action.id, 3).await?;
+                continue;
+            }
             match run.action(&intent, &case.city_case, &payload).await {
                 Ok(ack) => {
                     crate::runtime::parse_time(&ack.ready_at)?;

@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+#[path = "intake/shape.rs"]
+mod shape;
+
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -8,8 +11,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::DateTime;
-use serde_json::Value;
+use serde_json::{Value, json, value::RawValue};
 use sqlx::{PgPool, types::Json as PgJson};
 use subtle::ConstantTimeEq;
 
@@ -84,13 +86,16 @@ async fn authenticate(AxumState(key): AxumState<Arc<[u8]>>, req: Request, next: 
 
 async fn receive(
     AxumState(state): AxumState<State>,
-    json: Result<Json<Value>, JsonRejection>,
+    json: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> StatusCode {
-    let Json(payload) = match json {
+    let Json(raw) = match json {
         Ok(payload) => payload,
         Err(rejection) => return rejection.status(),
     };
-    match ingest(&state.pool, &state.source, payload).await {
+    let Ok(payload) = serde_json::from_str(raw.get()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match persist(&state.pool, &state.source, payload, Some(raw.get())).await {
         Ok(_) => StatusCode::OK,
         Err(IngestError::InvalidEvent) => StatusCode::BAD_REQUEST,
         Err(IngestError::Conflict) => StatusCode::CONFLICT,
@@ -101,13 +106,26 @@ async fn receive(
 pub(crate) async fn ingest(
     pool: &PgPool,
     source: &Source,
-    mut payload: Value,
+    payload: Value,
 ) -> Result<Ingested, IngestError> {
-    normalize_numbers(&mut payload, true)?;
-    let (external_id, n, kind) = event_header(&payload).ok_or(IngestError::InvalidEvent)?;
+    persist(pool, source, payload, None).await
+}
+
+async fn persist(
+    pool: &PgPool,
+    source: &Source,
+    mut payload: Value,
+    raw: Option<&str>,
+) -> Result<Ingested, IngestError> {
+    let (external_id, n, kind) = shape::header(&payload).ok_or(IngestError::InvalidEvent)?;
     if kind == "CONNECTION_CHECK" {
         return Ok(Ingested::ConnectionCheck);
     }
+    let readable = shape::readable(&payload, kind) && shape::jsonb_safe(&payload, true);
+    let raw = (!readable).then(|| match raw {
+        Some(bytes) => Cow::Borrowed(bytes),
+        None => Cow::Owned(payload.to_string()),
+    });
 
     let mut tx = pool.begin().await?;
     // The upsert locks this run until receipt and cursor commit together.
@@ -122,41 +140,80 @@ pub(crate) async fn ingest(
     .bind(external_id)
     .fetch_one(&mut *tx)
     .await?;
+    let stub;
+    let stored = if readable {
+        shape::normalize(&mut payload, true);
+        &payload
+    } else {
+        stub = json!({"n": n, "kind": kind});
+        &stub
+    };
     let inserted = sqlx::query(
-        "INSERT INTO city_events (run_id, n, kind, payload) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (run_id, n) DO NOTHING",
+        "INSERT INTO city_events (run_id,n,kind,payload,processed_at)
+         VALUES ($1,$2,$3,$4,CASE WHEN $5 THEN NULL ELSE clock_timestamp() END)
+         ON CONFLICT (run_id,n) DO NOTHING",
     )
     .bind(run_id)
     .bind(n)
     .bind(kind)
-    .bind(PgJson(&payload))
+    .bind(PgJson(stored))
+    .bind(readable)
     .execute(&mut *tx)
     .await?
     .rows_affected()
         == 1;
 
     if !inserted {
-        let same: bool =
-            sqlx::query_scalar("SELECT payload = $3 FROM city_events WHERE run_id = $1 AND n = $2")
-                .bind(run_id)
-                .bind(n)
-                .bind(PgJson(&payload))
-                .fetch_one(&mut *tx)
-                .await?;
-        if !same {
+        let (same, previous): (bool, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT e.payload=$3, q.raw_payload FROM city_events e
+             LEFT JOIN city_event_quarantine q USING (run_id,n) WHERE e.run_id=$1 AND e.n=$2",
+        )
+        .bind(run_id)
+        .bind(n)
+        .bind(PgJson(stored))
+        .fetch_one(&mut *tx)
+        .await?;
+        let unchanged = match (raw.as_deref(), previous) {
+            (None, None) => same,
+            (Some(raw), Some(previous)) if same => {
+                raw.as_bytes() == previous || {
+                    let mut original: Value =
+                        serde_json::from_slice(&previous).map_err(|_| IngestError::Storage)?;
+                    // Replay may reserialize the same envelope rather than send the original bytes.
+                    original["n"] = n.into();
+                    payload["n"] = n.into();
+                    original == payload
+                }
+            }
+            _ => false,
+        };
+        if !unchanged {
             return Err(IngestError::Conflict);
         }
-    } else if cursor.checked_add(1) == Some(n) {
+    } else if let Some(raw) = raw {
+        sqlx::query(
+            "INSERT INTO city_event_quarantine (run_id,n,bank,raw_payload) VALUES ($1,$2,$3,$4)",
+        )
+        .bind(run_id)
+        .bind(n)
+        .bind(shape::rule_bank(&payload))
+        .bind(raw.as_bytes())
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if inserted && cursor.checked_add(1) == Some(n) {
         sqlx::query(
             "WITH RECURSIVE contiguous(n) AS (
                  SELECT $2::bigint
                  UNION ALL
                  SELECT event.n FROM contiguous
-                 JOIN city_events event ON event.run_id = $1 AND event.n = contiguous.n + 1
+                 JOIN city_events event ON event.run_id = $1 AND event.n =
+                   CASE WHEN contiguous.n < 9223372036854775807 THEN contiguous.n + 1 END
              ), tip AS (SELECT max(n) AS n FROM contiguous)
              UPDATE city_runs SET replay_cursor = tip.n, ended_at = COALESCE(ended_at, (
                  SELECT (payload->>'at')::timestamptz FROM city_events
-                 WHERE run_id = $1 AND n > $2 AND n <= tip.n AND kind = 'RUN_ENDED'
+                 WHERE run_id = $1 AND n > $2 AND n <= tip.n AND kind = 'RUN_ENDED' AND payload ? 'at'
                  ORDER BY n LIMIT 1
              )) FROM tip WHERE id = $1",
         )
@@ -167,110 +224,4 @@ pub(crate) async fn ingest(
     }
     tx.commit().await?;
     Ok(Ingested::Event { run_id, inserted })
-}
-
-// The wire format may encode an integer as a decimal, including in nested transfers.
-fn normalize_numbers(value: &mut Value, root: bool) -> Result<(), IngestError> {
-    match value {
-        Value::Object(fields) => {
-            for (key, field) in fields {
-                if !(root && key == "seconds_per_minute") {
-                    normalize_numbers(field, false)?;
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                normalize_numbers(item, false)?;
-            }
-        }
-        Value::Number(n) if !n.is_i64() => {
-            let f = n.as_f64().ok_or(IngestError::InvalidEvent)?;
-            if f.fract() != 0.0 || f.abs() >= 9_007_199_254_740_992.0 {
-                return Err(IngestError::InvalidEvent);
-            }
-            *n = (f as i64).into();
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn event_header(payload: &Value) -> Option<(&str, i64, &str)> {
-    let run_id = payload.get("run_id")?.as_str()?;
-    let n = payload.get("n")?.as_i64()?;
-    let kind = payload.get("kind")?.as_str()?;
-    if run_id.trim().is_empty() || run_id.len() > 256 || !timestamp(&payload["at"]) {
-        return None;
-    }
-    if kind == "CONNECTION_CHECK" {
-        return (n == 0).then_some((run_id, n, kind));
-    }
-    let strings = |keys: &[&str]| keys.iter().all(|key| payload[*key].is_string());
-    let valid = match kind {
-        "BANK_JOINED" => {
-            strings(&["bank", "name"]) && payload["token"].as_str().is_some_and(|s| !s.is_empty())
-        }
-        "RUN_STARTED" => {
-            timestamp(&payload["starts_at"])
-                && timestamp(&payload["ends_at"])
-                && payload["seconds_per_minute"]
-                    .as_f64()
-                    .is_some_and(|n| n > 0.0 && n <= 600.0)
-        }
-        "MESSAGE" => {
-            strings(&["id", "bank", "text"])
-                && payload["customer"].is_object()
-                && payload
-                    .get("transfer_ref")
-                    .is_some_and(|value| value.is_null() || value.is_string())
-                && payload["attachments"].is_array()
-        }
-        "ACTION_RESULT" => strings(&["action_id"]) && payload["result"].is_object(),
-        "CALLER_UPDATE" => {
-            strings(&["message_id", "info", "evidence_id", "text"])
-                && payload["attachments"].is_array()
-        }
-        "TRANSFER_SEEN" => strings(&["action_id", "account_id"]) && payload["transfer"].is_object(),
-        "FREEZE_LAPSED" => strings(&["freeze_id", "account_id"]) && payload["amount"].is_i64(),
-        "RULE_CHANGE" => {
-            strings(&["bank", "withdrawn"])
-                && payload["document"].is_object()
-                && payload["freezes_under_review"].is_array()
-        }
-        "RUN_ENDED" => true,
-        _ => false,
-    };
-    (n > 0 && valid).then_some((run_id, n, kind))
-}
-
-fn timestamp(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|text| DateTime::parse_from_rfc3339(text).is_ok())
-}
-
-#[cfg(test)]
-#[test]
-fn decimal_event_numbers_are_lossless() {
-    use serde_json::json;
-    for kind in [
-        "BANK_JOINED", "RUN_STARTED", "MESSAGE", "ACTION_RESULT", "CALLER_UPDATE",
-        "TRANSFER_SEEN", "FREEZE_LAPSED", "RULE_CHANGE", "RUN_ENDED", "CONNECTION_CHECK",
-    ] {
-        let mut event = json!({"kind":kind,"n":3.0,"transfer":[{"amount":12.0}]});
-        normalize_numbers(&mut event, true).unwrap();
-        assert_eq!(event["n"].as_i64(), Some(3));
-        assert_eq!(event["transfer"][0]["amount"].as_i64(), Some(12));
-    }
-    for bad in [json!({"n":1.5}), json!({"transfer":{"amount":12.5}})] {
-        assert!(normalize_numbers(&mut bad.clone(), true).is_err());
-    }
-    let at = "2031-02-01T10:00:00Z";
-    for speed in [9.0, 1.5, 0.0, -1.0] {
-        let mut event = json!({"kind":"RUN_STARTED","n":5.0,"run_id":"fixture",
-            "at":at,"starts_at":at,"ends_at":at,"seconds_per_minute":speed});
-        normalize_numbers(&mut event, true).unwrap();
-        assert_eq!(event_header(&event).is_some(), speed > 0.0);
-    }
 }

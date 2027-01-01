@@ -53,6 +53,7 @@ pub(crate) async fn connect_pending(run: &CityRun) -> Result<(), Error> {
         "SELECT e.n, e.payload->>'bank', e.payload->>'token'
          FROM city_events e LEFT JOIN city_writes w ON w.run_id=e.run_id AND w.intent='bank-join:'||e.n::text
          WHERE e.run_id=$1 AND e.kind='BANK_JOINED'
+           AND NOT EXISTS (SELECT 1 FROM city_event_quarantine q WHERE q.run_id=e.run_id AND q.n=e.n)
            AND (w.state IS NULL OR (w.state<>'finished' AND w.retry_at<=clock_timestamp()))
            AND NOT EXISTS (SELECT 1 FROM city_events later WHERE later.run_id=e.run_id
              AND later.kind IN ('RUN_STARTED','RUN_ENDED'))

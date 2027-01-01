@@ -44,6 +44,7 @@ pub(crate) fn router_for_origin(pool: PgPool, origin: Option<String>) -> Router 
         .route("/logout", post(auth::logout))
         .route("/banks", get(auth::banks))
         .route("/banks/{id}", patch(auth::change_status))
+        .route("/event-failures", get(auth::event_failures))
         .route("/cases", get(records::cases))
         .route("/cases/{id}", get(records::case))
         .route("/cases/{id}/corrections", post(records::correct))

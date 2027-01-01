@@ -16,6 +16,206 @@ use std::{
 use tower::ServiceExt;
 
 const FIXTURE_AUTH: &str = "Bearer synthetic-intake-fixture";
+const RAW_BAD_RULE: &str = r#"{ "run_id":"fixture-quarantine", "n":2.0, "kind":"RULE_CHANGE", "at":"2031-03-13T07:00:00Z", "bank":"BCB", "document":"fixture-private-content" }"#;
+
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+#[sqlx::test(migrations = "./migrations")]
+async fn unreadable_rule_does_not_stall_cursor_or_release_money_guard(pool: PgPool) {
+    let scope = source("fixture-quarantine");
+    let first = app(pool.clone(), scope.clone());
+    assert_eq!(
+        post(&first, &[FIXTURE_AUTH], RAW_BAD_RULE).await.status(),
+        StatusCode::OK
+    );
+    let id: i64 = sqlx::query_scalar("SELECT id FROM city_runs WHERE city_instance=$1")
+        .bind(&scope.city_instance)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(money_blocked(&pool, id, Some("DOEL")).await);
+    drop(first);
+
+    let reconnected = PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let restarted = app(reconnected, scope);
+    assert_eq!(
+        post(&restarted, &[FIXTURE_AUTH], RAW_BAD_RULE)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &restarted,
+            &[FIXTURE_AUTH],
+            RAW_BAD_RULE.replace("fixture-private-content", "changed")
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(
+            &restarted,
+            &[FIXTURE_AUTH],
+            event("fixture-quarantine", 1, "RUN_STARTED").to_string()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let (cursor, raw, stub, skipped): (i64, Vec<u8>, Value, bool) = sqlx::query_as(
+        "SELECT r.replay_cursor,q.raw_payload,e.payload,e.processed_at IS NOT NULL
+         FROM city_event_quarantine q JOIN city_events e USING(run_id,n)
+         JOIN city_runs r ON r.id=q.run_id WHERE q.run_id=$1 AND q.n=2",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cursor, 2);
+    assert_eq!(raw, RAW_BAD_RULE.as_bytes());
+    assert!(skipped);
+    assert!(stub.get("document").is_none() && stub.get("bank").is_none());
+    assert!(money_blocked(&pool, id, Some("BCB")).await);
+    assert!(!money_blocked(&pool, id, Some("DOEL")).await);
+    assert!(money_blocked(&pool, id, None).await);
+}
+
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+#[sqlx::test(migrations = "./migrations")]
+async fn decimal_events_work_for_each_kind_but_fractional_values_are_quarantined(pool: PgPool) {
+    let scope = source("fixture-decimal");
+    let app = app(pool.clone(), scope);
+    let time = "2031-03-13T07:00:00Z";
+    let entries = [
+        (
+            "BANK_JOINED",
+            json!({"bank":"DOEL","name":"Synthetic institution","token":"fixture-token"}),
+        ),
+        (
+            "RUN_STARTED",
+            json!({"starts_at":time,"ends_at":"2031-03-13T08:00:00Z","seconds_per_minute":9.0}),
+        ),
+        (
+            "MESSAGE",
+            json!({"id":"note","bank":"DOEL","customer":{"id":"author","name":"Synthetic caller","accounts":[]},"text":"Synthetic report","transfer_ref":null,"attachments":[]}),
+        ),
+        (
+            "ACTION_RESULT",
+            json!({"action_id":"request","result":{"status":"APPROVED","evidence_id":"evidence","amount":12.0}}),
+        ),
+        (
+            "CALLER_UPDATE",
+            json!({"message_id":"note","info":"AMOUNT_AND_TIME","evidence_id":"evidence","text":"Synthetic reply","attachments":[]}),
+        ),
+        (
+            "TRANSFER_SEEN",
+            json!({"action_id":"watch","account_id":"fixture-account","transfer":{"ref":"trace","at":time,"dir":"IN","amount":42.0,"other_bank":"DOEL"}}),
+        ),
+        (
+            "FREEZE_LAPSED",
+            json!({"freeze_id":"freeze","account_id":"fixture-account","amount":2400.0}),
+        ),
+        (
+            "RULE_CHANGE",
+            json!({"bank":"DOEL","withdrawn":"old","document":{"id":"new","issuer":"DOEL","title":"Fixture rules","issued":"2031-03-13","effective":"2031-03-13","replaces":"old","body":"Synthetic rules","attachment":null},"freezes_under_review":[]}),
+        ),
+        ("RUN_ENDED", json!({})),
+    ];
+    let app_event = |kind, n: i64, fields: Value| {
+        let mut body = event("fixture-decimal-run", n, kind);
+        body["n"] = json!(n as f64);
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        body.to_string()
+    };
+    assert_eq!(
+        post(
+            &app,
+            &[FIXTURE_AUTH],
+            app_event("CONNECTION_CHECK", 0, json!({}))
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    for (index, (kind, fields)) in entries.into_iter().enumerate() {
+        let body = app_event(kind, index as i64 + 1, fields);
+        assert_eq!(
+            post(&app, &[FIXTURE_AUTH], body).await.status(),
+            StatusCode::OK,
+            "{kind}"
+        );
+    }
+    let (run_id, cursor, ended): (i64, i64, bool) =
+        sqlx::query_as("SELECT id,replay_cursor,ended_at IS NOT NULL FROM city_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((cursor, ended), (9, true));
+    let readable: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM city_events WHERE run_id=$1 AND processed_at IS NULL ORDER BY n",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(readable.len(), 9);
+    assert_eq!(readable[3]["result"]["amount"].as_i64(), Some(12));
+    assert_eq!(readable[5]["transfer"]["amount"].as_i64(), Some(42));
+    assert_eq!(readable[6]["amount"].as_i64(), Some(2400));
+    assert!(!money_blocked(&pool, run_id, Some("DOEL")).await);
+
+    for (n, body) in [
+        (
+            1,
+            r#"{"run_id":"fixture-broken-shift","n":1,"kind":"FREEZE_LAPSED","at":"2031-03-13T07:00:00Z","freeze_id":"freeze","account_id":"fixture-account","amount":12.00000000000000001}"#,
+        ),
+        (
+            2,
+            r#"{"run_id":"fixture-broken-shift","n":2,"kind":"ACTION_RESULT","at":"2031-03-13T07:00:00Z","action_id":"request","result":{"status":"REFUSED","count":1.5}}"#,
+        ),
+        (
+            3,
+            r#"{"run_id":"fixture-broken-shift","n":3,"kind":"RUN_ENDED","at":"not a date"}"#,
+        ),
+        (
+            4,
+            r#"{"run_id":"fixture-broken-shift","n":4,"kind":"RUN_ENDED","at":"2031-03-13T08:00:00Z"}"#,
+        ),
+    ] {
+        assert_eq!(
+            post(&app, &[FIXTURE_AUTH], body).await.status(),
+            StatusCode::OK,
+            "{n}"
+        );
+    }
+    let (run_id, cursor, ended): (i64, i64, bool) =
+        sqlx::query_as("SELECT id,replay_cursor,ended_at IS NOT NULL FROM city_runs WHERE external_run_id='fixture-broken-shift'")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!((cursor, ended), (4, true));
+    let quarantined: Vec<i64> =
+        sqlx::query_scalar("SELECT n FROM city_event_quarantine WHERE run_id=$1 ORDER BY n")
+            .bind(run_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(quarantined, [1, 2, 3]);
+    assert!(money_blocked(&pool, run_id, Some("DOEL")).await);
+}
+
+async fn money_blocked(pool: &PgPool, id: i64, bank: Option<&str>) -> bool {
+    sqlx::query_scalar("SELECT city_money_blocked($1,$2)")
+        .bind(id)
+        .bind(bank)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
 
 fn source(instance: &str) -> Source {
     Source {
@@ -130,8 +330,9 @@ async fn rejects_malformed_events_and_oversize_bodies() {
         event("fixture-shift", 0, "RUN_ENDED").to_string(),
         event("fixture-shift", 1, "CONNECTION_CHECK").to_string(),
         event("fixture-shift", 1, "NOT_AN_EVENT").to_string(),
-        event("fixture-shift", 1, "BANK_JOINED").to_string(),
-        json!({"run_id":"fixture-shift", "n":1, "kind":"RUN_ENDED", "at":"not a time"}).to_string(),
+        r#"{"n":1,"kind":"BANK_JOINED"}"#.to_owned(),
+        r#"{"run_id":"fixture-shift","n":1.00000000000000001,"kind":"RUN_ENDED"}"#.to_owned(),
+        r#"{"run_id":"fixture-shift","n":"1","kind":"RUN_ENDED"}"#.to_owned(),
     ];
     for body in invalid {
         assert_eq!(

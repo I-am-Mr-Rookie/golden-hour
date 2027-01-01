@@ -286,7 +286,7 @@ async fn bank_outage_then_restart_fills_gap_without_repeating_delivered_joins(po
         EXTERNAL,
         2,
         "RUN_STARTED",
-        json!({"starts_at":AT,"ends_at":AT,"seconds_per_minute":9}),
+        json!({"starts_at":AT,"ends_at":"2040-01-02T03:34:05+00:00","seconds_per_minute":9}),
     );
     let message = |n| {
         envelope(
@@ -301,7 +301,7 @@ async fn bank_outage_then_restart_fills_gap_without_repeating_delivered_joins(po
         )
     };
     let remote = json!({"events":[message(3), gap, join(EXTERNAL, 1, "BCB")]});
-    let final_gap = json!({"events":[message(4)]});
+    let final_gap = json!({"events":[envelope(EXTERNAL, 4, "RULE_CHANGE", json!({"bank":"BCB","document":"unreadable"}))]});
     let (url, calls) = fixture(move |n, target| {
         let remote = remote.clone();
         let final_gap = final_gap.clone();
@@ -394,8 +394,16 @@ async fn bank_outage_then_restart_fills_gap_without_repeating_delivered_joins(po
     .unwrap();
     assert_eq!(
         rows,
-        [(1, true), (2, true), (3, true), (4, true), (5, true)]
+        [(1, true), (2, true), (3, true), (4, false), (5, true)]
     );
+    let raw: Vec<u8> =
+        sqlx::query_scalar("SELECT raw_payload FROM city_event_quarantine WHERE run_id=$1 AND n=4")
+            .bind(old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let event: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(event["document"], "unreadable");
 }
 
 async fn cursor(pool: &PgPool, run_id: i64) -> (i64, bool) {
