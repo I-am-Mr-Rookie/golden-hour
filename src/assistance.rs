@@ -62,10 +62,6 @@ pub enum ReleaseReason {
     Verified,
 }
 
-pub fn release_decision(input: ReleaseInput<'_>) -> ReleaseDecision {
-    release_check(input).0
-}
-
 // Reasons are internal only. Use the same caller reply for every refusal.
 pub fn release_check(input: ReleaseInput<'_>) -> (ReleaseDecision, ReleaseReason) {
     use ReleaseDecision::*;

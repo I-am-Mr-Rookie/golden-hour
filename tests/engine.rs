@@ -819,6 +819,19 @@ async fn varied_fraud_fixture(
             .await
             .unwrap();
         let nodes = nodes.as_array().unwrap();
+        let steps: Value = sqlx::query_scalar("SELECT record->'steps' FROM case_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let step = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["title"] == "Account assessed" && step["bank"] == "BCB")
+            .unwrap();
+        let reason = step["reason"].as_str().unwrap();
+        assert!(reason.contains("Rapid onward share:") && reason.contains("Independent signals:"));
+        assert!(!reason.contains("DW-source"));
         assert!(
             nodes
                 .iter()
@@ -860,12 +873,27 @@ async fn varied_fraud_fixture(
         let mut tx = lock_run(&pool).await;
         // Persist a successful judge result, exactly where a validated model response lands.
         // No model transport or provider credentials are used by this fixture.
-        sqlx::query("UPDATE engine_cases SET state=jsonb_set(state,'{record,steps}',(state->'record'->'steps') || $2)
+        sqlx::query("UPDATE engine_cases SET dirty=true, state=jsonb_set(state,'{record,steps}',(state->'record'->'steps') || $2)
             WHERE state->'assessments'->0->>'key'=$1")
             .bind(&before).bind(json!([{"key":format!("model:{before}"),"bank":"BCB","kind":"JUDGE",
                 "model_decision":{"verdict":"involved","confidence":0.96,"validation":"VALIDATED","citations":["current_trace","account_activity"]}}]))
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
+        let held = || {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT step FROM case_records, jsonb_array_elements(record->'steps') step
+             WHERE step->>'kind'='GUARD' AND step->>'result'='HELD' AND step->>'bank'='BCB'
+             AND step->>'reason' LIKE '%Missing: caller statement%'",
+            )
+            .fetch_optional(&pool)
+        };
+        within(|| async { held().await.unwrap().is_some() }).await;
+        let held = held().await.unwrap().unwrap();
+        let reason = held["reason"].as_str().unwrap();
+        assert!(reason.contains("BC-target"));
+        assert!(!reason.contains("DW-source") && !reason.contains(ROOT));
+        assert_eq!(held["documents"], json!(["synthetic-fraud-policy"]));
+        assert_eq!(held["evidence"], json!([])); // Cross-bank transfer and statement IDs are private.
         assert!(
             send(
                 json!({"run_id":"sandbox-run","n":3,"kind":"CALLER_UPDATE","at":CITY_NOW,
@@ -1030,6 +1058,15 @@ async fn varied_fraud_fixture(
                         .any(|a| a["type"] == "RELEASE_FREEZE" && a["freeze_id"] == "sandbox-hold")
                 })
                 .await;
+                let review: Value = sqlx::query_scalar(
+                    "SELECT step FROM case_records, jsonb_array_elements(record->'steps') step
+                     WHERE step->>'kind'='HOLD_REVIEW' AND step->>'title'='Hold reviewed for release'
+                       AND step->>'result'='QUEUED' AND step->>'bank'='BCB'")
+                    .fetch_one(&pool).await.unwrap();
+                let reason = review["reason"].as_str().unwrap();
+                assert!(reason.contains("BC-target") && reason.contains("Present: account check"));
+                assert!(!reason.contains("DW-source"));
+                assert_eq!(review["documents"], json!(["synthetic-fraud-policy"]));
                 assert!(
                     !posted
                         .lock()
