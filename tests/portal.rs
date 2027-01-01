@@ -469,12 +469,50 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     first
         .status(Code::UNAUTHORIZED, "GET", &case, Value::Null)
         .await;
-    let replacement = Client::sign_in(&app, "/api/login", creds(&one_email)).await;
+    let previous = Client::sign_in(&app, "/api/login", creds(&one_email)).await;
+    let response = previous
+        .request("POST", "/api/login", creds(&one_email))
+        .await;
+    assert_eq!(response.status(), Code::OK);
+    let new_cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_ne!(previous.session.as_deref(), Some(new_cookie));
+    previous
+        .status(Code::UNAUTHORIZED, "GET", "/api/me", Value::Null)
+        .await;
+    let replacement = Client {
+        app: &app,
+        session: Some(new_cookie.to_owned()),
+    };
+    replacement
+        .status(Code::OK, "GET", "/api/me", Value::Null)
+        .await;
     replacement
         .status(Code::OK, "POST", "/api/logout", Value::Null)
         .await;
     replacement
         .status(Code::UNAUTHORIZED, "GET", "/api/me", Value::Null)
+        .await;
+    // Exercise the persisted one-minute limit at the boundary without generating traffic.
+    sqlx::query("UPDATE portal_users SET login_attempts=10,login_window=now() WHERE email=$1")
+        .bind(&one_email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    anonymous
+        .status(Code::UNAUTHORIZED, "POST", "/api/login", creds(&one_email))
+        .await;
+    sqlx::query("UPDATE portal_users SET login_window=now()-interval '61 seconds' WHERE email=$1")
+        .bind(&one_email)
+        .execute(&pool)
+        .await
+        .unwrap();
+    anonymous
+        .status(Code::OK, "POST", "/api/login", creds(&one_email))
         .await;
     sqlx::query("UPDATE portal_sessions SET expires_at = now() WHERE user_id = (SELECT id FROM portal_users WHERE email = $1)")
         .bind(&two_email).execute(&pool).await.unwrap();

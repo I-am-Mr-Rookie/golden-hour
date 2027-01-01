@@ -288,6 +288,7 @@ pub(super) async fn signup(
 
 pub(super) async fn login(
     State(pool): State<PgPool>,
+    headers: HeaderMap,
     payload: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
     let Credentials {
@@ -308,9 +309,16 @@ pub(super) async fn login(
     )
     .bind(&address)
     .fetch_optional(&pool)
-    .await?
-    .ok_or(Error::LOGIN)?;
+    .await?;
     let hash = password_work(move || {
+        // Missing accounts and exhausted windows must not skip the costly password
+        // operation. This dummy output is discarded and never stored as a credential.
+        let Some(hash) = hash else {
+            Argon2::default()
+                .hash_password_into(password.as_bytes(), b"portal-login-pad", &mut [0_u8; 32])
+                .map_err(|_| Error::STORAGE)?;
+            return Err(Error::LOGIN);
+        };
         let phc = PasswordHash::new(&hash).map_err(|_| Error::STORAGE)?;
         Argon2::default()
             .verify_password(password.as_bytes(), &phc)
@@ -329,6 +337,13 @@ pub(super) async fn login(
     .ok_or(Error::LOGIN)?;
     if user.status == "suspended" {
         return Err(Error::FORBIDDEN);
+    }
+    // Replace just this browser's old session in the same transaction as issuance.
+    if let Some(previous) = session_hash(&headers) {
+        sqlx::query("DELETE FROM portal_sessions WHERE token_hash = $1")
+            .bind(previous.as_slice())
+            .execute(&mut *tx)
+            .await?;
     }
     issue(tx, user).await
 }
