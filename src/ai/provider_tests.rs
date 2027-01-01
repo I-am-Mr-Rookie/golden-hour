@@ -97,6 +97,7 @@ impl AiClient {
                 context: 400_000,
             },
             strong: None,
+            decision: None,
             backup: backup.map(|(url, key)| {
                 (
                     provider("meta", url, key),
