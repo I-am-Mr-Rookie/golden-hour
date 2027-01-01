@@ -1,6 +1,10 @@
-import '@fontsource-variable/anek-latin'
-import '@fontsource-variable/anek-bangla'
-import '@fontsource-variable/sometype-mono'
+import '@fontsource/ibm-plex-sans/400.css'
+import '@fontsource/ibm-plex-sans/500.css'
+import '@fontsource/ibm-plex-sans/600.css'
+import '@fontsource/ibm-plex-sans/700.css'
+import '@fontsource/ibm-plex-mono/400.css'
+import '@fontsource/ibm-plex-mono/500.css'
+import '@fontsource/ibm-plex-mono/600.css'
 import './desk.css'
 
 type Session = {role: 'admin'|'bank', bank: string|null, status: string, email: string}
@@ -23,7 +27,7 @@ type RecordView = {
 type Queue = {cases:RecordView[], total_cost_usd:number, failures?:{case_id?:string,at?:string,bank?:string,kind:string,result:string}[]}
 
 const main = document.querySelector('main')!
-const brand = '<strong class="brand"><svg width="28" height="28" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="8" fill="#163f3b"/><path d="M5 17h16M7 14a6 6 0 0 1 12 0M13 5v2" stroke="#ffca60" stroke-width="2" fill="none"/></svg>Golden Hour</strong>'
+const brand = '<strong class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#30AFFF"/><path d="M5 17h16M7 14a6 6 0 0 1 12 0M13 5v2" stroke="#062438" stroke-width="2" stroke-linecap="round" fill="none"/></svg>Golden Hour</strong>'
 
 const NAV_ICONS: Record<string,string> = {
   Cases:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>',
