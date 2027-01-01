@@ -7,6 +7,7 @@ type Session = {role: 'admin'|'bank', bank: string|null, status: string, email: 
 type Bank = Session & {id:number}
 type Notice = {id:number,title:string,body:string}
 type Documents = {documents:{id:string,title:string,issuer:string,body:string|null}[]}
+type EventFailure = {id?:number,at?:string,bank?:string,event_id?:string,kind?:string,error?:string,reason?:string,status?:string}
 type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string}
 type Caller = {name?:string,bank?:string,message?:string,language?:string,at?:string}
 type TalkTurn = {at?:string,bank?:string,from:string,text:string,evidence?:string[]}
@@ -36,6 +37,7 @@ const SEC_ICONS = {
   flow:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg>',
   shield:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
   edit:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  alert:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>',
 }
 
 const esc = (v:unknown) => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
@@ -112,8 +114,22 @@ const hint = (s:string) => `<p class="hint">${s}</p>`
 const button = (action:string,labelText:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(labelText)}</button>`
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
 
-let user:Session|null=null, page='Cases', filter='All', selected='', queue:Queue
-let busy=false
+let user:Session|null=null, page='Cases', filter='All', selected='', queue:Queue={cases:[],total_cost_usd:0}
+let busy=false, livePoll=false, pollTimer:number|undefined
+
+function stopPoll(){
+  if(pollTimer!==undefined){clearInterval(pollTimer);pollTimer=undefined}
+}
+function syncPoll(){
+  stopPoll()
+  if(!livePoll||user?.status!=='approved')return
+  pollTimer=window.setInterval(()=>{
+    if(busy||document.hidden||document.querySelector('dialog[open]'))return
+    const tag=document.activeElement?.tagName
+    if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return
+    if(page==='Cases'||page==='Failures')void action(()=>load())
+  },10000)
+}
 
 class Failure extends Error {
   constructor(readonly status:number,message:string){super(message)}
@@ -131,6 +147,8 @@ function alertText(message:string){
   box.scrollIntoView({block:'nearest'})
 }
 function signIn(join=false){
+  stopPoll()
+  livePoll=false
   user=null
   selected=''
   filter='All'
@@ -152,7 +170,8 @@ function shell(){
   const u=user!
   const tabs=u.role==='admin'?['Cases','Failures','Banks','Documents']:['Cases','Notices','Documents']
   const active=u.status==='approved'
-  const navBtn=(t:string)=>`<button type="button" class="${t===page?'current':''}" data-do="nav" value="${esc(t)}">${NAV_ICONS[t]||''}<span>${esc(t)}</span></button>`
+  const openCount=queue.cases.filter(c=>c.status==='OPEN').length
+  const navBtn=(t:string)=>`<button type="button" class="${t===page?'current':''}" data-do="nav" value="${esc(t)}" aria-label="${esc(t)}">${NAV_ICONS[t]||''}<span class="nav-text">${esc(t)}</span>${t==='Cases'&&openCount?`<span class="nav-badge" aria-hidden="true">${openCount}</span>`:''}</button>`
   const crumb=active?(selected?`Desk › ${page} › ${selected}`:`Desk › ${page}`):'Desk › Bank access'
   main.innerHTML=`<div class="desk"><aside>
     <div class="aside-top">${brand}<span class="role-tag">${esc(u.bank||'Admin')}</span></div>
@@ -168,13 +187,27 @@ function shell(){
    <div class="surface">
      <header>
        <div class="head-title"><span class="crumb">${esc(crumb)}</span><b>${active?page:'Bank access'}</b></div>
-       ${button('refresh',active?'Refresh':'Check status','','soft-btn')}
+       <div class="head-actions">
+         ${active&&(page==='Cases'||page==='Failures')?`<button type="button" class="live-btn ${livePoll?'on':''}" data-do="live" aria-pressed="${livePoll}"><i aria-hidden="true"></i>${livePoll?'Live · 10s':'Live off'}</button>`:''}
+         ${button('refresh',active?'Refresh':'Check status','','soft-btn')}
+       </div>
      </header>
      <div role="alert"></div>
      <div id="view">${active?hint('Loading records…'):`<article><div class="card"><h1>${u.status==='pending'?'Waiting for approval':'Access suspended'}</h1>${hint('Only an administrator can approve bank access.')}</div></article>`}</div>
    </div></div>`
 }
 const view=()=>document.getElementById('view')!
+
+function updateNavBadge(){
+  const openCount=queue.cases.filter(c=>c.status==='OPEN').length
+  const btn=document.querySelector('nav button[value="Cases"]')
+  if(!btn)return
+  const existing=btn.querySelector('.nav-badge')
+  if(openCount){
+    if(existing)existing.textContent=String(openCount)
+    else btn.insertAdjacentHTML('beforeend',`<span class="nav-badge">${openCount}</span>`)
+  }else if(existing)existing.remove()
+}
 
 async function load(){
   shell()
@@ -188,7 +221,8 @@ async function load(){
   }else if(page==='Documents'){
     const {documents}=await api<Documents>('/documents')
     view().innerHTML=`<article><div class="card"><h1>Bank documents</h1>${hint('Read only. Issued by the banks and the city.')}
-      ${documents.map(d=>`<details><summary><span class="pill subtle">${esc(d.issuer)}</span> <b>${esc(d.id)}</b> · ${esc(d.title)}</summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</div></article>`
+      ${documents.length>3?'<input type="search" id="doc-search" class="doc-search" placeholder="Filter by bank, ID, or title…">':''}
+      <div id="doc-list">${documents.map(d=>`<details data-doc="${esc((d.issuer+' '+d.id+' '+d.title).toLowerCase())}"><summary><span class="pill subtle">${esc(d.issuer)}</span> <b>${esc(d.id)}</b> · ${esc(d.title)}</summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</div></div></article>`
   }else if(page==='Notices'){
     const {notices}=await api<{notices:Notice[]}>('/notices')
     view().innerHTML=`<article><div class="card"><h1>Bank notices</h1>${hint('These answers help customers. They cannot authorize a freeze.')}
@@ -196,8 +230,13 @@ async function load(){
       ${notices.map(n=>`<details><summary>${esc(n.title)}</summary>${noticeForm(n)}</details>`).join('')||hint('No notices published.')}</div></article>`
   }else{
     queue=await api<Queue>('/cases')
+    updateNavBadge()
     if(page==='Failures'){
-      view().innerHTML=`<article><div class="card"><h1>Failed actions</h1>${queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · <span class="pill urgent">${esc(label(f.result))}</span><br><small>${esc(f.bank)} ${esc(shortTime(f.at))}</small></div>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</section>`).join('')||hint('No failures recorded.')}</div></article>`
+      const stepRows=queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · <span class="pill urgent">${esc(label(f.result))}</span><br><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</section>`).join('')||hint('No failures recorded.')
+      view().innerHTML=`<article class="case-article">
+        <div class="card section-card"><h1>Failed actions</h1>${hint('Actions that failed or were rejected during case handling.')}${stepRows}</div>
+        <div class="card section-card"><div class="top-meta"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div id="ev-fail-list">${hint('Check incoming city events that could not be processed.')}</div></div>
+      </article>`
     }else await inbox(selected)
   }
 }
@@ -225,32 +264,43 @@ function renderOverview(all:RecordView[]){
   const totalFrozen=all.reduce((s,c)=>s+(c.frozen||0),0)
   const freezePct=totalStolen>0?Math.min(100,Math.round((totalFrozen/totalStolen)*100)):0
   const recoveredCount=all.filter(c=>c.outcome==='RECOVERED').length
-  return `<article class="overview">
+  const attention=all.filter(c=>c.status==='OPEN'||c.urgent||c.unsure).slice(0,5)
+  return `<article class="case-article">
     <div class="overview-head">
-      <small>Queue summary</small>
+      <small>Live monitoring queue</small>
       <h1>Case desk overview</h1>
-      <p class="hint">Choose a case on the left to review the conversation, money map, and decisions.</p>
+      <p class="hint">Select a case on the left to inspect its conversation, money map, and decisions.</p>
     </div>
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-top"><span>Open cases</span><span class="kpi-badge amber">${urgentCount} urgent</span></div>
         <div class="kpi-val">${openCount}</div>
-        <small>${all.length} total cases in queue</small>
+        <small>${all.length} total in queue</small>
         <div class="bar"><i style="width:${all.length?Math.round((openCount/all.length)*100):0}%"></i></div>
       </div>
       <div class="kpi-card hero">
         <div class="kpi-top"><span>Total frozen</span><span class="kpi-badge hero-pill">${freezePct}% held</span></div>
         <div class="kpi-val">${amount(totalFrozen)}</div>
-        <small>Of ${amount(totalStolen)} reported stolen</small>
+        <small>Of ${amount(totalStolen)} stolen</small>
         <div class="bar"><i style="width:${freezePct}%"></i></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-top"><span>Recovered</span><span class="kpi-badge teal">${recoveredCount} closed</span></div>
         <div class="kpi-val">${recoveredCount}</div>
-        <small>Returned to originating accounts</small>
+        <small>Returned to callers</small>
         <div class="bar"><i style="width:${all.length?Math.round((recoveredCount/all.length)*100):0}%"></i></div>
       </div>
     </div>
+    ${attention.length?`<section class="card section-card">
+      <div class="sec-head"><span class="sec-icon amber">${SEC_ICONS.alert}</span><h2>Needs attention</h2><span class="pill subtle">${attention.length}</span></div>
+      <div class="attn-list">${attention.map(c=>`<div class="attn-row">
+        <div class="attn-info">
+          <b>${title(c)}</b>
+          <div class="status">${flags(c)}<span class="pill state">${words(c.outcome||c.status)}</span><small>${esc(c.id)}</small></div>
+        </div>
+        ${button('case','Inspect',c.id,'soft-btn')}
+      </div>`).join('')}</div>
+    </section>`:''}
   </article>`
 }
 
@@ -672,8 +722,24 @@ main.onclick=e=>{
     if(h){h.focus();h.scrollIntoView({block:'center',behavior:'smooth'})}
     return
   }
+  if(b.dataset.do==='live'){
+    livePoll=!livePoll
+    b.classList.toggle('on',livePoll)
+    b.setAttribute('aria-pressed',String(livePoll))
+    b.innerHTML=`<i aria-hidden="true"></i>${livePoll?'Live · 10s':'Live off'}`
+    syncPoll()
+    return
+  }
   void action(async()=>{
     switch(b.dataset.do){
+      case 'evfail':{
+        const evData=await api<{failures:EventFailure[]}>('/event-failures')
+        const box=document.getElementById('ev-fail-list')
+        if(box)box.innerHTML=evData.failures?.length
+          ? evData.failures.map(f=>`<section class="row"><div><b>${esc(f.kind||f.event_id||'Event')}</b> · <span class="pill urgent">${esc(label(f.status||'FAILED'))}</span><br><small>${esc([f.bank,shortTime(f.at),f.error||f.reason].filter(Boolean).join(' · '))}</small></div></section>`).join('')
+          : hint('No event delivery failures.')
+        return
+      }
       case 'document':{
         const d=(await api<Documents>('/documents')).documents.find(d=>d.id===id)
         const dialog=document.createElement('dialog')
@@ -706,6 +772,15 @@ main.onclick=e=>{
         return load()
     }
   })
+}
+main.oninput=e=>{
+  const input=e.target as HTMLInputElement
+  if(input.id==='doc-search'){
+    const q=input.value.trim().toLowerCase()
+    document.querySelectorAll<HTMLElement>('#doc-list details').forEach(el=>{
+      el.hidden=Boolean(q && !el.dataset.doc?.includes(q))
+    })
+  }
 }
 main.onchange=e=>{
   const s=e.target as HTMLSelectElement

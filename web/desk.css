@@ -73,6 +73,8 @@ nav button{display:flex;align-items:center;gap:10px;background:transparent;borde
 nav button:hover{background:#f4f7fa;color:var(--ink)}
 nav button.current{background:#e8f5f2;color:var(--green);font-weight:650}
 nav button svg{flex:none;opacity:.85}
+.nav-text{flex:1}
+.nav-badge{font-family:var(--mono);font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--green);color:#ffffff}
 
 footer{margin-top:auto;padding-top:14px;border-top:1px solid var(--line);display:grid;gap:10px}
 .user-card{display:flex;align-items:center;gap:10px;padding:2px 4px;min-width:0}
@@ -84,6 +86,11 @@ footer{margin-top:auto;padding-top:14px;border-top:1px solid var(--line);display
 .surface{display:flex;flex-direction:column;min-width:0;background:var(--canvas)}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 24px;background:#ffffff;border-bottom:1px solid var(--line)}
 .head-title{display:grid;gap:1px;min-width:0}
+.head-actions{display:flex;align-items:center;gap:8px;flex:none}
+.live-btn{display:inline-flex;align-items:center;gap:7px;background:#ffffff;border:1px solid var(--line);border-radius:9px;padding:6px 12px;font-size:13px;color:var(--muted)}
+.live-btn i{width:7px;height:7px;border-radius:50%;background:#94a3b8;display:inline-block}
+.live-btn.on{background:#e8f5f2;border-color:#9bc9bf;color:var(--green)}
+.live-btn.on i{background:#16a34a}
 .crumb{font-size:12px;color:var(--muted)}
 header b{font-size:17px;letter-spacing:-.01em}
 
@@ -153,8 +160,13 @@ small{font-size:13px;display:block}
 .kpi-card.hero .bar{background:rgba(255,255,255,.22)}
 .kpi-card.hero .bar i{background:#ffca60}
 
-.overview-head{margin-bottom:18px}
+.overview-head{margin-bottom:2px}
 .overview-head h1{margin-bottom:4px}
+.attn-list{display:grid;gap:8px}
+.attn-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border:1px solid var(--line);border-radius:11px;background:#fbfdfe}
+.attn-info{display:grid;gap:5px;min-width:0}
+.attn-info b{font-size:14px}
+.doc-search{margin:12px 0 6px}
 
 /* Section headers with pastel icon badges */
 .sec-head{display:flex;align-items:center;gap:10px;margin-bottom:16px}
@@ -188,14 +200,6 @@ small{font-size:13px;display:block}
 
 /* Money map */
 .map-flow{display:flex;align-items:flex-start;justify-content:center;gap:10px;flex-wrap:nowrap;padding:8px 0 14px}
-@container (max-width: 720px){
-  .map-flow{flex-direction:column;align-items:center;gap:6px}
-  .map-node{flex:none;width:100%;max-width:340px}
-  .map-arrow{flex:none;width:100%;padding:6px 0;gap:4px}
-  .arrow-line{width:auto;height:28px;justify-content:center}
-  .arrow-line i{width:2px;height:100%}
-  .arrow-line i:after{right:-3px;top:auto;bottom:0;transform:rotate(135deg)}
-}
 .map-node{flex:1 1 155px;min-width:140px;max-width:210px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px}
 .node-circle{width:132px;height:132px;border-radius:50%;border:2px solid var(--line-strong);background:#ffffff;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:12px 10px;gap:3px;position:relative;box-shadow:0 4px 14px rgba(15,23,42,.06)}
 .node-role{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;line-height:1.2}
@@ -228,6 +232,15 @@ small{font-size:13px;display:block}
 .arrow-line i:after{content:"";position:absolute;right:0;top:-3px;width:8px;height:8px;border-top:2px solid;border-right:2px solid;transform:rotate(45deg)}
 .arrow-meta{font-family:var(--mono);font-size:12px;color:var(--muted);white-space:nowrap}
 .arrow-ref{font-family:var(--mono);font-size:11px;color:#7b8a99;white-space:nowrap}
+
+@container (max-width: 720px){
+  .map-flow{flex-direction:column;align-items:center;gap:6px}
+  .map-node{flex:none;width:100%;max-width:340px}
+  .map-arrow{flex:none;width:100%;padding:6px 0;gap:4px}
+  .arrow-line{width:auto;height:28px;justify-content:center}
+  .arrow-line i{width:2px;height:100%}
+  .arrow-line i:after{right:-3px;top:auto;bottom:0;transform:rotate(135deg)}
+}
 
 /* Freezes list (Finance Transactions card inspired) */
 .freeze-list{display:grid;gap:8px}
