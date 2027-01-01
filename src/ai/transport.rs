@@ -91,6 +91,7 @@ impl Provider {
         http: &Client,
         body: &Value,
         count: bool,
+        generation_timeout: Option<Duration>,
     ) -> Result<Value, Failure> {
         let mut url = self.url.clone();
         if count {
@@ -102,7 +103,7 @@ impl Provider {
             .timeout(if count {
                 Duration::from_secs(4)
             } else {
-                self.timeout
+                generation_timeout.unwrap_or(self.timeout)
             })
             .json(body);
         if let Some(marker) = &self.benchmark {
@@ -287,7 +288,7 @@ mod tests {
         };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let failure = provider
-            .send(&http(false).unwrap(), &Value::Null, false)
+            .send(&http(false).unwrap(), &Value::Null, false, None)
             .await
             .expect_err("reject non-subscription response");
         assert_eq!(failure.message, "AI benchmark did not use the subscription");

@@ -71,7 +71,7 @@ fn key() -> reqwest::header::HeaderValue {
 }
 
 impl AiClient {
-    pub(super) fn synthetic(
+    pub(crate) fn synthetic(
         pool: PgPool,
         primary: reqwest::Url,
         key: reqwest::header::HeaderValue,
@@ -227,6 +227,25 @@ async fn synthetic_provider_routes(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(actual, seed + primary_hold);
+
+    let (primary, primary_hits) = endpoint(Reply::Slow).await;
+    let mut client = AiClient::synthetic(pool, primary, key(), None);
+    client.primary.timeout = Duration::from_millis(100);
+    let scope = BudgetScope {
+        caller: "synthetic-doc",
+        run: "synthetic-doc",
+    };
+    assert_eq!(
+        read(&client, "synthetic-doc").await.err().unwrap().reason,
+        "AI timed out"
+    );
+    let transcription = client
+        .extract_pdf(scope, b"%PDF-synthetic-only")
+        .await
+        .unwrap();
+    assert_eq!(transcription.value, "ready");
+    assert_eq!(transcription.usage.provider, "openai");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
 }
 
 #[sqlx::test(migrations = "./migrations")]
