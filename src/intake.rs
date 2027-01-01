@@ -5,6 +5,7 @@ use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Request, State as AxumState, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
@@ -51,14 +52,37 @@ pub(crate) fn router(state: State) -> Router {
     let events = post(receive).layer(DefaultBodyLimit::max(1_048_576)).layer(
         middleware::from_fn_with_state(state.key.clone(), authenticate),
     );
-    Router::new()
+    let mut app = Router::new()
         .route(
             "/",
             get(|| async { Html(include_str!("../web/index.html")) }),
         )
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/events", events)
-        .with_state(state)
+        .with_state(state);
+    // Only the two fixed assets are public. A Cargo-only checkout has no bundle.
+    for (path, mime) in [
+        ("/desk.js", "text/javascript; charset=utf-8"),
+        ("/desk.css", "text/css; charset=utf-8"),
+    ] {
+        if let Ok(data) = std::fs::read(format!("web/dist{path}")) {
+            let bytes = Bytes::from(data);
+            app = app.route(
+                path,
+                get(move || async move {
+                    (
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CACHE_CONTROL, "no-cache"),
+                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                        ],
+                        bytes,
+                    )
+                }),
+            );
+        }
+    }
+    app
 }
 
 async fn authenticate(AxumState(key): AxumState<Arc<[u8]>>, req: Request, next: Next) -> Response {
