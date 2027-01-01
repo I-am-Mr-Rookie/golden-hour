@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1140" viewBox="0 0 1200 1140" font-family="sans-serif" font-size="26" role="img" aria-labelledby="title desc">
+  <title id="title">Golden Hour: when do we freeze?</title>
+  <desc id="desc">Decision flow with the fast model enabled. Bank records and rules determine whether to watch, temporarily freeze, permanently freeze, or take no action.</desc>
+  <defs>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#365261"/></marker>
+  </defs>
+  <style>
+    text{fill:#142e3b}
+    .title{font-size:42px;font-weight:700}
+    .label{font-size:27px;font-weight:700}
+    .branch{font-size:24px;font-weight:700}
+    .small{font-size:23px}
+    .ai{fill:#e9e2ff;stroke:#7759ad}
+    .code{fill:#d8f2ec;stroke:#388171}
+    .out{fill:#fff;stroke:#647986}
+  </style>
+  <rect width="1200" height="1140" rx="22" fill="#f3f8fa"/>
+  <text class="title" x="32" y="64" text-anchor="start">When do we freeze?</text>
+  <rect class="ai" x="827" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="865" y="60" text-anchor="start">AI</text>
+  <rect class="code" x="915" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="953" y="60" text-anchor="start">Code</text>
+  <rect class="out" x="1027" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="1065" y="60" text-anchor="start">Outcome</text>
+  <text class="branch" x="184" y="126" text-anchor="middle">Message arrives</text>
+  <text class="branch" x="830" y="126" text-anchor="middle">doesn’t match</text>
+  <text class="branch" x="623" y="282" text-anchor="start">matches</text>
+  <g fill="none" stroke="#365261" stroke-width="3">
+    <path d="M337 202H403" marker-end="url(#tip)"/>
+    <path d="M796 202H862" marker-end="url(#tip)"/>
+    <path d="M600 250V297" marker-end="url(#tip)"/>
+    <path d="M600 395V422H184V494" marker-end="url(#tip)"/>
+    <path d="M600 422H1016V494" marker-end="url(#tip)"/>
+    <path d="M600 422V494" marker-end="url(#tip)"/>
+    <path d="M600 479H825V698H797" marker-end="url(#tip)"/>
+    <path d="M600 763V790H184V820" marker-end="url(#tip)"/>
+    <path d="M600 790H1016V820" marker-end="url(#tip)"/>
+    <path d="M1016 922V970" marker-end="url(#tip)"/>
+  </g>
+  <rect class="ai" x="32" y="152" width="305" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="184.5" y="210" text-anchor="middle">Reads the message</text>
+  <rect class="code" x="404" y="152" width="392" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="195" text-anchor="middle">Checks it against</text>
+  <text class="label" x="600" y="225" text-anchor="middle">bank records</text>
+  <rect class="out" x="863" y="152" width="305" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="195" text-anchor="middle">No freeze.</text>
+  <text class="label" x="1015.5" y="225" text-anchor="middle">We ask the caller.</text>
+  <rect class="code" x="404" y="298" width="392" height="97" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="341" text-anchor="middle">Follows the money,</text>
+  <text class="label" x="600" y="371" text-anchor="middle">looks at each account</text>
+  <rect class="out" x="32" y="495" width="305" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="184.5" y="539" text-anchor="middle">No freeze.</text>
+  <text class="label" x="184.5" y="569" text-anchor="middle">Reason recorded.</text>
+  <rect class="code" x="404" y="495" width="392" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="539" text-anchor="middle">Short freeze, if this</text>
+  <text class="label" x="600" y="569" text-anchor="middle">bank’s rule allows it</text>
+  <rect class="out" x="863" y="495" width="305" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="524" text-anchor="middle">Watch the account,</text>
+  <text class="label" x="1015.5" y="554" text-anchor="middle">look again when</text>
+  <text class="label" x="1015.5" y="584" text-anchor="middle">money moves</text>
+  <rect class="ai" x="404" y="633" width="392" height="130" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="662" text-anchor="middle">Fast model first,</text>
+  <text class="label" x="600" y="692" text-anchor="middle">strong model when unsure</text>
+  <text class="label" x="600" y="722" text-anchor="middle">and before a freeze</text>
+  <text class="label" x="600" y="752" text-anchor="middle">for good</text>
+  <rect class="out" x="32" y="821" width="305" height="164" rx="14" stroke-width="2"/>
+  <text class="branch" x="48" y="854" text-anchor="start">Honest: no new freeze</text>
+  <path d="M48 870H321" stroke="#aebdc5"/>
+  <text class="small" x="48" y="902" text-anchor="start">Unsure: nothing</text>
+  <text class="small" x="48" y="931" text-anchor="start">permanent. Judge again</text>
+  <text class="small" x="48" y="960" text-anchor="start">on new evidence.</text>
+  <rect class="code" x="863" y="821" width="305" height="101" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="866" text-anchor="middle">Checks bank rule,</text>
+  <text class="label" x="1015.5" y="896" text-anchor="middle">proof and balance</text>
+  <rect class="out" x="863" y="971" width="305" height="115" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="1008" text-anchor="middle">Freeze for good</text>
+  <text class="label" x="1015.5" y="1038" text-anchor="middle">or no action.</text>
+  <text class="label" x="1015.5" y="1068" text-anchor="middle">Reason recorded.</text>
+  <rect x="62" y="439" width="245" height="49" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="184" y="457" text-anchor="middle">ordinary, or they</text>
+  <text class="branch" x="184" y="482" text-anchor="middle">dealt before</text>
+  <rect x="515" y="438" width="170" height="30" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="600" y="461" text-anchor="middle">looks wrong</text>
+  <rect x="893" y="444" width="246" height="32" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="1016" y="468" text-anchor="middle">not enough to tell</text>
+  <text class="branch" x="395" y="783" text-anchor="middle">honest / unsure</text>
+  <text class="branch" x="811" y="783" text-anchor="middle">involved</text>
+  <text class="label" x="32" y="1120" text-anchor="start">AI gives an opinion. Only code can call a bank.</text>
+</svg>

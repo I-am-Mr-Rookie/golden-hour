@@ -1,78 +1,87 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="680" viewBox="0 0 1000 680" font-family="sans-serif" font-size="16" role="img" aria-labelledby="title desc">
-  <title id="title">Golden Hour decision flow</title>
-  <desc id="desc">Twelve numbered stages from event intake to a bank-scoped case record, with safe handling of missing evidence, inactive rules and AI outages.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1140" viewBox="0 0 1200 1140" font-family="sans-serif" font-size="26" role="img" aria-labelledby="title desc">
+  <title id="title">Golden Hour: when do we freeze?</title>
+  <desc id="desc">Decision flow with the fast model disabled. Bank records and rules determine whether to watch, temporarily freeze, permanently freeze, or take no action.</desc>
   <defs>
-    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#416a78"/></marker>
+    <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#365261"/></marker>
   </defs>
   <style>
-    text{fill:#233d49}
-    .title{font-size:30px;font-weight:700;fill:#112c39}
-    .head{font-size:19px;font-weight:700;fill:#112c39}
-    .card{fill:#fff;stroke:#b7d1d8;stroke-width:2}
+    text{fill:#142e3b}
+    .title{font-size:42px;font-weight:700}
+    .label{font-size:27px;font-weight:700}
+    .branch{font-size:24px;font-weight:700}
+    .small{font-size:23px}
+    .ai{fill:#e9e2ff;stroke:#7759ad}
+    .code{fill:#d8f2ec;stroke:#388171}
+    .out{fill:#fff;stroke:#647986}
   </style>
-  <rect width="1000" height="680" rx="22" fill="#f3f8fa"/>
-  <text class="title" x="28" y="51">From City event to bank decision</text>
-  <text x="28" y="79">Follow the numbers. Release, answers and backup run only when needed.</text>
-  <rect class="card" x="28" y="125" width="300" height="98" rx="12"/>
-  <text class="head" x="45" y="155">1. Receive &amp; replay</text>
-  <text x="45" y="183">Authenticate event; commit it.</text>
-  <text x="45" y="205">Fill gaps from saved cursor.</text>
-  <rect class="card" x="350" y="125" width="300" height="98" rx="12"/>
-  <text class="head" x="367" y="155">2. Read claim</text>
-  <text x="367" y="183">Luna extracts references.</text>
-  <text x="367" y="205">Caller content is untrusted.</text>
-  <rect class="card" x="672" y="125" width="300" height="98" rx="12"/>
-  <text class="head" x="689" y="155">3. Verify &amp; link</text>
-  <text x="689" y="183">Check ownership and transfer.</text>
-  <text x="689" y="205">Link on verified receiver.</text>
-  <rect class="card" x="672" y="251" width="300" height="98" rx="12"/>
-  <text class="head" x="689" y="281">4. Trace &amp; score</text>
-  <text x="689" y="309">FIFO attribution across banks.</text>
-  <text x="689" y="331">Independent risk signals.</text>
-  <rect class="card" x="350" y="251" width="300" height="98" rx="12"/>
-  <text class="head" x="367" y="281">5. Judge ambiguity</text>
-  <text x="367" y="309">Sol reviews evidence.</text>
-  <text x="367" y="331">Gemini lane is optional.</text>
-  <rect class="card" x="28" y="251" width="300" height="98" rx="12"/>
-  <text class="head" x="45" y="281">6. Resolve current rules</text>
-  <text x="45" y="309">Bank, date and precedence.</text>
-  <text x="45" y="331">Queue live rule changes.</text>
-  <rect class="card" x="28" y="377" width="300" height="98" rx="12"/>
-  <text class="head" x="45" y="407">7. Guard funds</text>
-  <text x="45" y="435">Cap by eligible funds.</text>
-  <text x="45" y="457">Missing authority: no action.</text>
-  <rect class="card" x="350" y="377" width="300" height="98" rx="12"/>
-  <text class="head" x="367" y="407">8. Execute &amp; reconcile</text>
-  <text x="367" y="435">Persist intent and retry key.</text>
-  <text x="367" y="457">Check ambiguous outcomes.</text>
-  <rect class="card" x="672" y="377" width="300" height="98" rx="12"/>
-  <text class="head" x="689" y="407">9. Verify release</text>
-  <text x="689" y="435">Check ownership and SIM risk.</text>
-  <text x="689" y="457">Require bank release proof.</text>
-  <rect class="card" x="672" y="503" width="300" height="98" rx="12"/>
-  <text class="head" x="689" y="533">10. Answer safely</text>
-  <text x="689" y="561">Ground Bangla/English replies.</text>
-  <text x="689" y="583">No details for non-owners.</text>
-  <rect class="card" x="350" y="503" width="300" height="98" rx="12"/>
-  <text class="head" x="367" y="533">11. Provider backup</text>
-  <text x="367" y="561">Meta on eligible primary failure.</text>
-  <text x="367" y="583">Caps and guards still apply.</text>
-  <rect class="card" x="28" y="503" width="300" height="98" rx="12"/>
-  <text class="head" x="45" y="533">12. Show case record</text>
-  <text x="45" y="561">Map, outcomes and corrections.</text>
-  <text x="45" y="583">Redact other banks' details.</text>
-  <g fill="none" stroke="#416a78" stroke-width="2">
-    <path marker-end="url(#arrow)" d="M328 174h21"/>
-    <path marker-end="url(#arrow)" d="M650 174h21"/>
-    <path marker-end="url(#arrow)" d="M822 223v27"/>
-    <path marker-end="url(#arrow)" d="M672 300h-21"/>
-    <path marker-end="url(#arrow)" d="M350 300h-21"/>
-    <path marker-end="url(#arrow)" d="M178 349v27"/>
-    <path marker-end="url(#arrow)" d="M328 426h21"/>
-    <path marker-end="url(#arrow)" d="M650 426h21"/>
-    <path marker-end="url(#arrow)" d="M822 475v27"/>
-    <path marker-end="url(#arrow)" d="M672 552h-21"/>
-    <path marker-end="url(#arrow)" d="M350 552h-21"/>
+  <rect width="1200" height="1140" rx="22" fill="#f3f8fa"/>
+  <text class="title" x="32" y="64" text-anchor="start">When do we freeze?</text>
+  <rect class="ai" x="827" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="865" y="60" text-anchor="start">AI</text>
+  <rect class="code" x="915" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="953" y="60" text-anchor="start">Code</text>
+  <rect class="out" x="1027" y="40" width="28" height="24" rx="5" stroke-width="2"/>
+  <text class="small" x="1065" y="60" text-anchor="start">Outcome</text>
+  <text class="branch" x="184" y="126" text-anchor="middle">Message arrives</text>
+  <text class="branch" x="830" y="126" text-anchor="middle">doesn’t match</text>
+  <text class="branch" x="623" y="282" text-anchor="start">matches</text>
+  <g fill="none" stroke="#365261" stroke-width="3">
+    <path d="M337 202H403" marker-end="url(#tip)"/>
+    <path d="M796 202H862" marker-end="url(#tip)"/>
+    <path d="M600 250V297" marker-end="url(#tip)"/>
+    <path d="M600 395V422H184V494" marker-end="url(#tip)"/>
+    <path d="M600 422H1016V494" marker-end="url(#tip)"/>
+    <path d="M600 422V494" marker-end="url(#tip)"/>
+    <path d="M600 479H825V698H797" marker-end="url(#tip)"/>
+    <path d="M600 763V790H184V820" marker-end="url(#tip)"/>
+    <path d="M600 790H1016V820" marker-end="url(#tip)"/>
+    <path d="M1016 922V970" marker-end="url(#tip)"/>
   </g>
-  <text x="28" y="646">A model verdict cannot override ownership, rule authority, proof or balance checks.</text>
+  <rect class="ai" x="32" y="152" width="305" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="184.5" y="210" text-anchor="middle">Reads the message</text>
+  <rect class="code" x="404" y="152" width="392" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="195" text-anchor="middle">Checks it against</text>
+  <text class="label" x="600" y="225" text-anchor="middle">bank records</text>
+  <rect class="out" x="863" y="152" width="305" height="98" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="195" text-anchor="middle">No freeze.</text>
+  <text class="label" x="1015.5" y="225" text-anchor="middle">We ask the caller.</text>
+  <rect class="code" x="404" y="298" width="392" height="97" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="341" text-anchor="middle">Follows the money,</text>
+  <text class="label" x="600" y="371" text-anchor="middle">looks at each account</text>
+  <rect class="out" x="32" y="495" width="305" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="184.5" y="539" text-anchor="middle">No freeze.</text>
+  <text class="label" x="184.5" y="569" text-anchor="middle">Reason recorded.</text>
+  <rect class="code" x="404" y="495" width="392" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="539" text-anchor="middle">Short freeze, if this</text>
+  <text class="label" x="600" y="569" text-anchor="middle">bank’s rule allows it</text>
+  <rect class="out" x="863" y="495" width="305" height="100" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="524" text-anchor="middle">Watch the account,</text>
+  <text class="label" x="1015.5" y="554" text-anchor="middle">look again when</text>
+  <text class="label" x="1015.5" y="584" text-anchor="middle">money moves</text>
+  <rect class="ai" x="404" y="633" width="392" height="130" rx="14" stroke-width="2"/>
+  <text class="label" x="600" y="692" text-anchor="middle">Strong model</text>
+  <text class="label" x="600" y="722" text-anchor="middle">judges the evidence</text>
+  <rect class="out" x="32" y="821" width="305" height="164" rx="14" stroke-width="2"/>
+  <text class="branch" x="48" y="854" text-anchor="start">Honest: no new freeze</text>
+  <path d="M48 870H321" stroke="#aebdc5"/>
+  <text class="small" x="48" y="902" text-anchor="start">Unsure: nothing</text>
+  <text class="small" x="48" y="931" text-anchor="start">permanent. Judge again</text>
+  <text class="small" x="48" y="960" text-anchor="start">on new evidence.</text>
+  <rect class="code" x="863" y="821" width="305" height="101" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="866" text-anchor="middle">Checks bank rule,</text>
+  <text class="label" x="1015.5" y="896" text-anchor="middle">proof and balance</text>
+  <rect class="out" x="863" y="971" width="305" height="115" rx="14" stroke-width="2"/>
+  <text class="label" x="1015.5" y="1008" text-anchor="middle">Freeze for good</text>
+  <text class="label" x="1015.5" y="1038" text-anchor="middle">or no action.</text>
+  <text class="label" x="1015.5" y="1068" text-anchor="middle">Reason recorded.</text>
+  <rect x="62" y="439" width="245" height="49" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="184" y="457" text-anchor="middle">ordinary, or they</text>
+  <text class="branch" x="184" y="482" text-anchor="middle">dealt before</text>
+  <rect x="515" y="438" width="170" height="30" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="600" y="461" text-anchor="middle">looks wrong</text>
+  <rect x="893" y="444" width="246" height="32" rx="6" fill="#f3f8fa"/>
+  <text class="branch" x="1016" y="468" text-anchor="middle">not enough to tell</text>
+  <text class="branch" x="395" y="783" text-anchor="middle">honest / unsure</text>
+  <text class="branch" x="811" y="783" text-anchor="middle">involved</text>
+  <text class="label" x="32" y="1120" text-anchor="start">AI gives an opinion. Only code can call a bank.</text>
 </svg>

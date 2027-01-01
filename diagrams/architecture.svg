@@ -22,13 +22,13 @@
   <text x="48" y="209">Inbox, bank API, actions</text>
 
   <rect class="box" x="30" y="350" width="210" height="120" rx="13"/>
-  <text class="label" x="48" y="383">Officer / judge</text>
+  <text class="label" x="48" y="383">Bank officer</text>
   <text x="48" y="410">Static TypeScript desk</text>
   <text x="48" y="434">Sign-in and case views</text>
 
   <rect class="app" x="290" y="125" width="420" height="345" rx="15"/>
   <text class="label" x="314" y="160">Rust / Axum on Railway</text>
-  <text x="314" y="201">Intake: check bearer, journal, replay gaps</text>
+  <text x="314" y="201">Intake: check the key, journal, replay gaps</text>
   <text x="314" y="252">Engine: link, trace, judge and resolve rules</text>
   <text x="314" y="303">Guard and executor: validate, write, reconcile</text>
   <text x="314" y="354">AI router: schemas, deadlines and spend caps</text>
