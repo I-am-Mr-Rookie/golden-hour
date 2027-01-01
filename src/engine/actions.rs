@@ -295,14 +295,19 @@ impl Engine {
     pub(super) async fn action_event(
         &self,
         run: &CityRun,
-        _n: i64,
+        n: i64,
         event: &Value,
     ) -> Result<(), Error> {
+        let id = string(event, "action_id")?;
         let row = sqlx::query_as::<_, Action>(
             "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
              JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.city_action=$2 AND a.state='pending'",
-        ).bind(run.id).bind(string(event, "action_id")?).fetch_optional(&run.city.pool).await?;
-        if let Some(action) = row {
+        ).bind(run.id).bind(id).fetch_optional(&run.city.pool).await?;
+        let action = match row {
+            Some(action) => Some(action),
+            None => reconcile_action_result(run, n, id, event).await?,
+        };
+        if let Some(action) = action {
             let at = string(event, "at")?;
             self.apply_result(run, action, at, None, &event["result"])
                 .await?;
@@ -469,6 +474,154 @@ impl Engine {
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn reconcile_action_result(
+    run: &CityRun,
+    n: i64,
+    id: &str,
+    event: &Value,
+) -> Result<Option<Action>, Error> {
+    let unbound: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM engine_actions a JOIN engine_cases c ON c.id=a.case_id
+            JOIN city_writes w ON w.run_id=c.run_id AND w.intent='engine-action:'||a.id
+            WHERE c.run_id=$1 AND a.state='queued' AND a.city_action IS NULL
+              AND w.state IN ('sending','uncertain')
+         ) AND NOT EXISTS (
+            SELECT 1 FROM engine_actions a JOIN engine_cases c ON c.id=a.case_id
+            WHERE c.run_id=$1 AND a.city_action=$2
+         ) AND NOT EXISTS (
+            SELECT 1 FROM city_writes WHERE run_id=$1 AND receipt->'Accepted'->>'action_id'=$2
+         )",
+    )
+    .bind(run.id)
+    .bind(id)
+    .fetch_one(&run.city.pool)
+    .await?;
+    if !unbound {
+        return Ok(None);
+    }
+    let city = match run.action_state(id).await {
+        Err(Error::Rejected {
+            status: 404,
+            code: ErrorCode::ActionNotFound,
+        }) => return Ok(None),
+        result => result?,
+    };
+    if city.action_id != id {
+        return Err(Error::InvalidResponse);
+    }
+    let kind = city.action_type.as_str();
+    let mut candidates = sqlx::query_as::<_, Action>(
+        "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
+         JOIN engine_cases c ON c.id=a.case_id
+         JOIN city_writes w ON w.run_id=c.run_id AND w.intent='engine-action:'||a.id
+         WHERE c.run_id=$1 AND c.city_case=$2 AND a.request->>'type'=$3
+           AND a.state='queued' AND a.city_action IS NULL AND w.state IN ('sending','uncertain')",
+    ).bind(run.id).bind(&city.case_id).bind(kind).fetch_all(&run.city.pool).await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let result = &event["result"];
+    if result["status"] == "ACCEPTED"
+        && matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE")
+    {
+        let Some(freeze_id) = result["freeze_id"].as_str() else {
+            return Ok(None);
+        };
+        let freeze = match run.freeze(freeze_id).await {
+            Err(Error::Rejected {
+                status: 404,
+                code: ErrorCode::FreezeNotFound,
+            }) => return Ok(None),
+            result => result?,
+        };
+        if freeze.freeze_id != freeze_id
+            || !matches!(freeze.kind.as_str(), "TEMPORARY" | "PERMANENT")
+            || result["kind"]
+                .as_str()
+                .is_some_and(|kind| kind != freeze.kind)
+        {
+            return Ok(None);
+        }
+        if kind == "RELEASE_FREEZE" {
+            // A release cites a separate rule, and its result does not include the hold's kind.
+            let prior_hold: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM engine_cases WHERE run_id=$1
+                 AND state->'record'->'freezes' @> $2::jsonb)",
+            )
+            .bind(run.id)
+            .bind(
+                json!([{"id":freeze_id,"account":freeze.account_id,"amount":freeze.amount,
+                "kind":freeze.kind,"basis":freeze.basis}]),
+            )
+            .fetch_one(&run.city.pool)
+            .await?;
+            if !prior_hold || freeze.status != "RELEASED" {
+                return Ok(None);
+            }
+        }
+        candidates.retain(|action| {
+            let request = &action.request;
+            request["account_id"] == freeze.account_id
+                && request["amount"] == freeze.amount
+                && (kind == "RELEASE_FREEZE"
+                    || freeze
+                        .basis
+                        .as_deref()
+                        .is_some_and(|basis| request["basis"] == basis))
+                && match kind {
+                    "REQUEST_FREEZE" => {
+                        result["kind"] == freeze.kind
+                            && request["temporary"].as_bool().unwrap_or(false)
+                                == (freeze.kind == "TEMPORARY")
+                    }
+                    "CONFIRM_FREEZE" => {
+                        request["freeze_id"] == freeze_id && freeze.kind == "PERMANENT"
+                    }
+                    _ => request["freeze_id"] == freeze_id,
+                }
+        });
+    }
+    let Some(action) = candidates.pop() else {
+        return Ok(None);
+    };
+    let at = string(event, "at")?;
+    if !candidates.is_empty() {
+        let dirty: bool = sqlx::query_scalar("SELECT dirty FROM engine_cases WHERE id=$1")
+            .bind(&action.case_id)
+            .fetch_one(&run.city.pool)
+            .await?;
+        let mut case = Case::decode(action.case_state)?;
+        case.step(
+            &format!("event:{n}"),
+            at,
+            &case.bank.clone(),
+            kind,
+            "City returned a result for an unconfirmed request",
+            "UNCERTAIN",
+            "More than one sent request matches this City result.",
+            None,
+        );
+        case.save(run, dirty).await?;
+        return Ok(None);
+    }
+    crate::runtime::parse_time(&city.ready_at)?;
+    // The run's poll lock serializes dispatch and event processing.
+    let bound = sqlx::query(
+        "UPDATE engine_actions SET state='pending',city_action=$2,ready_city=$3
+         WHERE id=$1 AND state='queued' AND city_action IS NULL",
+    )
+    .bind(action.id)
+    .bind(id)
+    .bind(&city.ready_at)
+    .execute(&run.city.pool)
+    .await?;
+    if bound.rows_affected() != 1 {
+        return Err(Error::InProgress);
+    }
+    Ok(Some(action))
 }
 
 async fn defer(run: &CityRun, id: i64, sec: i32) -> Result<(), Error> {
