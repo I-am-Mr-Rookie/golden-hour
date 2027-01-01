@@ -7,36 +7,28 @@ use crate::{
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::Value;
 
+pub(super) const UPSTREAM_REASON: &str =
+    "Money arrived directly from a traced account our code rated involved.";
+
 pub(super) fn tier(
     row: &AccountTrace,
     current: &Account,
     source_sim: bool,
     direct_theft_claim: bool,
+    upstream_involved: bool,
 ) -> AssessmentTier {
     let risk = &row.risk;
     let business = is_business(current);
     if risk.route == Route::Honest || risk.prior_relationship_days > 0 || risk.prior_deal_hint {
         return AssessmentTier::Honest;
     }
-    // No observed earlier dealings is not the same as a verified history with none.
-    if business
-        || !matches!(current.view, AccountView::Full { .. })
-        || risk.new_sender_count == 0
-        || risk.uncertainty.iter().any(|reason| {
-            matches!(
-                *reason,
-                "history does not establish coverage from the first credit"
-                    | "a prior hop mixes funds or lacks detail"
-                    | "same-time transfers have no verified order"
-            )
-        })
-    {
+    if business || !has_new_sender_coverage(current, risk) {
         return AssessmentTier::Uncertain;
     }
     if risk.route == Route::Involved || direct_theft_claim && risk.prior_pass_through.len() >= 2 {
         return AssessmentTier::Involved;
     }
-    if risk.prior_pass_through.len() >= 2 || risk.dormant_outlier {
+    if risk.prior_pass_through.len() >= 2 || risk.dormant_outlier || upstream_involved {
         return AssessmentTier::Suspected;
     }
     let unusual = risk.reasons.iter().any(|reason| {
@@ -53,6 +45,19 @@ pub(super) fn tier(
         risk.linked_source_accounts,
         source_sim,
     )
+}
+
+pub(super) fn has_new_sender_coverage(current: &Account, risk: &RiskAssessment) -> bool {
+    matches!(current.view, AccountView::Full { .. })
+        && risk.new_sender_count > 0
+        && !risk.uncertainty.iter().any(|reason| {
+            matches!(
+                *reason,
+                "history does not establish coverage from the first credit"
+                    | "a prior hop mixes funds or lacks detail"
+                    | "same-time transfers have no verified order"
+            )
+        })
 }
 
 fn independent(
@@ -119,7 +124,11 @@ pub(super) fn can_freeze(
     }
     match assessment.tier {
         AssessmentTier::Involved => true,
-        AssessmentTier::Suspected => temporary || assessment.model_involved,
+        AssessmentTier::Suspected => {
+            temporary
+                || assessment.model_involved
+                || reversible_corroboration(assessment, reversible)
+        }
         AssessmentTier::Uncertain | AssessmentTier::Honest => false,
     }
 }
@@ -136,14 +145,22 @@ pub(super) fn can_confirm(
             && (assessment.model_involved || reversible)
     } else {
         assessment.model_involved && assessment.independent_signals >= 1
-            || reversible && assessment.independent_signals >= 2
+            || reversible_corroboration(assessment, reversible)
     }) && matches!(
         assessment.tier,
         AssessmentTier::Involved | AssessmentTier::Suspected
     )
 }
 
-pub(super) fn independent_signals(risk: &RiskAssessment, source_sim: bool) -> u8 {
+fn reversible_corroboration(assessment: &Assessment, reversible: bool) -> bool {
+    reversible && assessment.independent_signals >= 2 && assessment.model_checked
+}
+
+pub(super) fn independent_signals(
+    risk: &RiskAssessment,
+    source_sim: bool,
+    upstream_involved: bool,
+) -> u8 {
     let unusual = risk.reasons.iter().any(|reason| {
         matches!(
             *reason,
@@ -160,6 +177,7 @@ pub(super) fn independent_signals(risk: &RiskAssessment, source_sim: bool) -> u8
         concentrated_recent_inflow || risk.dormant_outlier,
         risk.linked_source_accounts > 1,
         source_sim,
+        upstream_involved,
     ]
     .into_iter()
     .map(u8::from)
@@ -287,6 +305,7 @@ mod tests {
             key: "verified".into(),
             tier: independent(64, false, Some(500), 1, false),
             model_involved: false,
+            model_checked: false,
             decision_involved: false,
             sol_asked: false,
             decision_fallback: false,
@@ -312,16 +331,57 @@ mod tests {
         assessment.model_involved = false;
         assert!(can_confirm(&assessment, true, true));
         assert!(!can_confirm(&assessment, false, true));
+        assert!(!can_confirm(&assessment, true, false));
+        assert!(!can_freeze(&assessment, false, false, true, false));
+        assessment.model_checked = true;
         assert!(can_confirm(&assessment, true, false));
         assert!(can_freeze(&assessment, false, true, true, false));
+        assert!(can_freeze(&assessment, false, false, true, false));
+        assert!(!can_freeze(&assessment, false, false, false, false));
         assert!(!can_confirm(&assessment, false, false));
         assert!(!can_freeze(&assessment, false, true, false, false));
+        assessment.independent_signals = 1;
+        assert!(!can_freeze(&assessment, false, false, true, false));
+        assessment.independent_signals = 2;
         assessment.tier = AssessmentTier::Honest;
         assessment.model_involved = true;
+        assert!(!can_freeze(&assessment, false, false, true, false));
         assert!(!can_confirm(&assessment, true, true));
         assert!(!can_confirm(&assessment, true, false));
         assert!(!can_freeze(&assessment, false, true, true, true));
         assert!(!can_freeze(&assessment, true, true, true, true));
+    }
+
+    #[test]
+    fn upstream_involvement_counts_separately_from_unusual_credit() {
+        let risk = RiskAssessment {
+            route: Route::Uncertain,
+            reasons: vec!["one credit exceeded the documented bank range"],
+            uncertainty: vec![],
+            evidence: vec![],
+            documents: vec![],
+            first_credit_at: None,
+            last_debit_at: None,
+            received_taka: 100,
+            onward_taka: 0,
+            rapid_taka: 0,
+            rapid_share_percent: 0,
+            simultaneous_taka: 0,
+            prior_relationship_days: 0,
+            prior_deal_hint: false,
+            new_sender_count: 1,
+            prior_active_months: 0,
+            median_monthly_in: None,
+            usual_bank_max: Some(50),
+            account_age_days: Some(500),
+            sim_change_minutes: None,
+            shared_phone_count: 0,
+            linked_source_accounts: 1,
+            prior_pass_through: vec![],
+            dormant_outlier: false,
+        };
+        assert_eq!(independent_signals(&risk, false, false), 1);
+        assert_eq!(independent_signals(&risk, false, true), 2);
     }
 
     #[test]

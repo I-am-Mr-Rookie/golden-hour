@@ -266,6 +266,9 @@ pub(super) fn activity_summary(activity: &Value) -> String {
     if activity["dormant_outlier"] == true {
         parts.push("A new credit exceeded both normal ranges after a dormant period.".into());
     }
+    if activity["upstream_involved_source"] == true {
+        parts.push(super::fraud::UPSTREAM_REASON.into());
+    }
     if let Some(pairs) = activity["repeated_pass_through"]
         .as_array()
         .filter(|pairs| pairs.len() >= 2)
@@ -684,6 +687,7 @@ mod tests {
             key: "verified".into(),
             tier: crate::engine::AssessmentTier::Suspected,
             model_involved: false,
+            model_checked: false,
             decision_involved: false,
             sol_asked: false,
             decision_fallback: false,

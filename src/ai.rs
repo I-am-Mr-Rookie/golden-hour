@@ -226,7 +226,9 @@ const JUDGE_GUIDANCE: &str = "How to weigh the signs: Look first at where money 
     unclear by itself; together with a recent SIM change, a phone shared with other accounts, \
     another theft report or a quick cash-out it points to involvement. An old account with a good \
     history can have been sold: a recent SIM change followed by new first-time payers outweighs \
-    that history. Money that has not moved yet does not show honesty when the other signs agree.";
+    that history. An unusual credit from a directly traced rapid pass-through account with no earlier \
+    dealings points to involvement unless business or prior-dealing records explain it. Money that \
+    has not moved yet does not show honesty when the other signs agree.";
 
 const WRITER: &str = "Draft a short explanation in the requested language from these approved, \
     audience-safe facts. Do not add a freeze, release, amount, reason, promise, identity, or step \

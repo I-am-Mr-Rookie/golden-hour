@@ -371,15 +371,26 @@ impl Engine {
             };
             let unsure = !temporary
                 && (assessment.requires_decision(self.decision_required)
-                    || rules.temporary.is_some())
+                    || rules.temporary.is_some()
+                    || assessment.tier == AssessmentTier::Suspected)
                 && !assessment.model_involved;
-            if unsure && !can_undo(run, case, account, trace_ids, amount, rules).await? {
-                if assessment.requires_decision(self.decision_required) {
-                    decision_hold = Some(
-                        "Sol did not corroborate involvement and no enforceable release path is available.",
-                    );
+            if unsure {
+                let release = release_proof(run, case, account, trace_ids, amount, rules).await?;
+                if !release
+                    .as_ref()
+                    .is_some_and(|proof| proof.missing.is_empty())
+                {
+                    if let Some(proof) = release {
+                        ask_for_missing(run, case, account, amount, trace_ids, &proof.missing)
+                            .await?;
+                    }
+                    if assessment.requires_decision(self.decision_required) {
+                        decision_hold = Some(
+                            "Sol did not corroborate involvement and no enforceable release path is available.",
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
             let required = rule.rule.requirements(amount);
             let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
@@ -814,7 +825,8 @@ impl Engine {
                 };
                 let reversible = !temporary
                     && (assessment.requires_decision(self.decision_required)
-                        || rules.temporary.is_some())
+                        || rules.temporary.is_some()
+                        || assessment.tier == AssessmentTier::Suspected)
                     && !assessment.model_involved
                     && can_undo(run, case, &account, &trace, amount, &rules).await?;
                 if !fraud::can_freeze(
@@ -952,7 +964,6 @@ impl Engine {
                 };
                 if request.get("assessment").is_some() {
                     if basis != Some(rule.basis.as_str())
-                        || !rule.rule.conditions.is_empty()
                         || !assessment.is_some_and(|a| a.tier == AssessmentTier::Honest)
                     {
                         return Ok(false);
@@ -1045,19 +1056,25 @@ async fn can_undo(
     amount: i64,
     rules: &EffectiveRules,
 ) -> Result<bool, Error> {
-    let Some(release) = rules
-        .release
-        .as_ref()
-        .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty())
-    else {
-        return Ok(false);
+    Ok(release_proof(run, case, account, trace, amount, rules)
+        .await?
+        .is_some_and(|proof| proof.missing.is_empty()))
+}
+
+async fn release_proof(
+    run: &CityRun,
+    case: &Case,
+    account: &Account,
+    trace: &[String],
+    amount: i64,
+    rules: &EffectiveRules,
+) -> Result<Option<Proof>, Error> {
+    let Some(release) = rules.release.as_ref().filter(|_| !rules.blocked) else {
+        return Ok(None);
     };
-    Ok(
-        proof_for(run, case, account, trace, amount, &release.rule.evidence)
-            .await?
-            .missing
-            .is_empty(),
-    )
+    Ok(Some(
+        proof_for(run, case, account, trace, amount, &release.rule.evidence).await?,
+    ))
 }
 
 fn proof_contains<S: AsRef<str>>(

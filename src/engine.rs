@@ -315,6 +315,8 @@ struct Assessment {
     tier: AssessmentTier,
     model_involved: bool,
     #[serde(default)]
+    model_checked: bool,
+    #[serde(default)]
     decision_involved: bool,
     #[serde(default)]
     sol_asked: bool,

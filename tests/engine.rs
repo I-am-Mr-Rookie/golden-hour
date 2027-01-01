@@ -146,7 +146,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     let money = json!([{"ref":"TX-synthetic","from":"BC-origin","to":"BC-synthetic","from_bank":"BCB","to_bank":"BCB"}]);
     sqlx::query("UPDATE engine_cases SET state=jsonb_set(jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2),'{record,freezes}',$3)")
         .bind(money)
-        .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false,"independent_signals":2}]))
+        .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false,"model_checked":true,"independent_signals":2}]))
         .bind(json!([{"id":"fixture-freeze","account":"BC-synthetic","bank":"BCB","amount":4,"kind":"TEMPORARY",
             "status":"ACTIVE","basis":"synthetic-policy","at":"2040-05-01T10:00:00Z","rule_minutes":20}]))
         .execute(&mut *tx)
@@ -427,6 +427,14 @@ enum FraudCase {
     GiftPool,
     YearlyFee,
     SalaryCashOut,
+    UpstreamUnclear,
+    UpstreamUnavailable,
+    UpstreamNoRelease,
+    UpstreamReleaseNeedsStatement,
+    UpstreamMerchant,
+    UpstreamPrior,
+    UpstreamHonest,
+    SingleSignalUnclear,
 }
 
 #[ignore = "requires disposable PostgreSQL"]
@@ -527,6 +535,14 @@ invented_cases! {
     unclear_decision_uses_sol_for_permanent_freeze: DecisionUnclear, "SUSPECTED", None, 0;
     unclear_decision_and_unclear_sol_do_not_freeze_permanently: DecisionBothUnclear, "SUSPECTED", None, 0;
     unclear_decision_and_honest_sol_veto_permanent_freeze: DecisionUnclearSolHonest, "SUSPECTED", None, 0;
+    second_hop_can_be_frozen_after_unclear_sol: UpstreamUnclear, "SUSPECTED", None, 0;
+    second_hop_can_be_frozen_after_unavailable_sol: UpstreamUnavailable, "SUSPECTED", None, 0;
+    second_hop_requires_a_release_rule: UpstreamNoRelease, "SUSPECTED", None, 0;
+    second_hop_requests_missing_release_evidence: UpstreamReleaseNeedsStatement, "SUSPECTED", None, 0;
+    second_hop_merchant_is_protected: UpstreamMerchant, "UNCERTAIN", None, 0;
+    second_hop_with_earlier_dealings_is_protected: UpstreamPrior, "HONEST", None, 0;
+    second_hop_validated_honest_sol_blocks_freeze: UpstreamHonest, "SUSPECTED", None, 0;
+    permanent_only_single_signal_stays_unfrozen_after_unclear_sol: SingleSignalUnclear, "SUSPECTED", None, 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -544,6 +560,18 @@ async fn varied_fraud_fixture(
     const TRANSFER_AT: &str = "2041-05-01T10:00:00Z";
     const OUT_AT: &str = "2041-05-01T10:02:00Z";
     const CITY_NOW: &str = "2041-05-01T10:04:00Z";
+    const HOP: &str = "TX-sandbox-hop";
+    let upstream = matches!(
+        scenario,
+        FraudCase::UpstreamUnclear
+            | FraudCase::UpstreamUnavailable
+            | FraudCase::UpstreamNoRelease
+            | FraudCase::UpstreamReleaseNeedsStatement
+            | FraudCase::UpstreamMerchant
+            | FraudCase::UpstreamPrior
+            | FraudCase::UpstreamHonest
+    );
+    let permanent_review = upstream || scenario == FraudCase::SingleSignalUnclear;
     let posted = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -593,15 +621,35 @@ async fn varied_fraud_fixture(
                     (503, json!({}))
                 } else {
                     (200, json!({"ref":ROOT,"at":TRANSFER_AT,"amount":amount,"memo":"",
-                        "from_account":"DW-source","from_bank":"DOEL","to_account":"BC-target","to_bank":"BCB"}))
+                        "from_account":"DW-source","from_bank":"DOEL",
+                        "to_account":if upstream {"BC-intermediate"} else {"BC-target"},"to_bank":"BCB"}))
                 }
+            } else if upstream && path.ends_with("/transfers/TX-sandbox-hop") {
+                (200, json!({"ref":HOP,"at":OUT_AT,"amount":amount,"memo":"",
+                    "from_account":"BC-intermediate","from_bank":"BCB","to_account":"BC-target","to_bank":"BCB"}))
+            } else if upstream && path.ends_with("/accounts/BC-intermediate/transfers") {
+                (200, json!({"account_id":"BC-intermediate","transfers":[
+                    {"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
+                        "other_bank":"DOEL","other":"DW-source","dealt_before":false},
+                    {"ref":HOP,"at":OUT_AT,"dir":"OUT","amount":amount,
+                        "other_bank":"BCB","other":"BC-target"}
+                ]}))
+            } else if upstream && path.ends_with("/accounts/BC-intermediate") {
+                (200, json!({"account_id":"BC-intermediate","bank":"BCB","type":"PERSONAL",
+                    "opened":"2041-04-30","view":"FULL","customer_id":"sandbox-intermediate",
+                    "owner":"Synthetic","phone":"","balance":0,"monthly":[],"freezes":[]}))
             } else if path.ends_with("/transfers/TX-sandbox-cash") {
                 (200,                     json!({"ref":"TX-sandbox-cash","at":OUT_AT,"amount":cash,"memo":"",
                     "from_account":"BC-target","from_bank":"BCB","to_account":"CASH","to_bank":"CASH"}))
             } else if path.ends_with("/accounts/BC-target/transfers") {
                 let prior = matches!(scenario, FraudCase::PriorFriend | FraudCase::Repayment | FraudCase::NewSalary | FraudCase::PriorRapid | FraudCase::YearlyFee) || prior_discovered;
-                let mut history = vec![json!({"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
-                    "other_bank":"DOEL","other":"DW-source","dealt_before":prior})];
+                let mut history = if upstream {
+                    vec![json!({"ref":HOP,"at":OUT_AT,"dir":"IN","amount":amount,"other_bank":"BCB",
+                        "other":"BC-intermediate","dealt_before":scenario == FraudCase::UpstreamPrior})]
+                } else {
+                    vec![json!({"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
+                        "other_bank":"DOEL","other":"DW-source","dealt_before":prior})]
+                };
                 if prior {
                     history.push(json!({"ref":"TX-sandbox-old",
                         "at":if scenario == FraudCase::YearlyFee { "2040-05-01T08:00:00Z" } else { "2041-04-27T08:00:00Z" },
@@ -643,7 +691,7 @@ async fn varied_fraud_fixture(
                     }}))
             } else if path.ends_with("/accounts/BC-target") {
                 (200, json!({"account_id":"BC-target","bank":"BCB",
-                    "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop) {"MERCHANT"} else {"PERSONAL"},
+                    "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop|FraudCase::UpstreamMerchant) {"MERCHANT"} else {"PERSONAL"},
                     "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::MissingStory|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
                         "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
@@ -671,6 +719,7 @@ async fn varied_fraud_fixture(
     sqlx::query("INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready) VALUES(true,$1,$2,repeat('0',64),true)")
         .bind(&url).bind("fraud-sandbox").execute(&pool).await.unwrap();
     let rule = if dual_review
+        || permanent_review
         || matches!(scenario, FraudCase::PassThrough | FraudCase::MissingStory)
     {
         json!({"permanent":{"quote":"Trace required for a permanent freeze.","rule":{"evidence":["TRACE"],
@@ -685,7 +734,7 @@ async fn varied_fraud_fixture(
     let mut card = json!({"meta":{"id":"synthetic-fraud-policy","issuer":"BCB","title":"Synthetic policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":rule});
     card["extraction"]["kind"] = json!("MANUAL");
-    if scenario == FraudCase::DormantOutlier {
+    if scenario == FraudCase::DormantOutlier || permanent_review {
         card["extraction"]["ranges"] = json!({"quote":"Usual personal largest incoming payment: 98.",
             "rule":[{"account_type":"PERSONAL","largest_payment":98}]});
     }
@@ -714,8 +763,9 @@ async fn varied_fraud_fixture(
             | FraudCase::DecisionUnsureRelease
             | FraudCase::DecisionHonest
     ) {
-        card["extraction"]["release"] = json!({"quote":"Release requires the account check.",
-            "rule":{"evidence":["ACCOUNT_CHECK"],"conditions":[]}});
+        card["extraction"]["release"] = json!({"quote":"Check the explanation against account records before release.",
+                "rule":{"evidence":["ACCOUNT_CHECK"],
+                    "conditions":["Check the explanation against account records"]}});
     }
     sqlx::query("INSERT INTO rule_cards(scope,source_hash,issuer,document_id,card,cache_version) VALUES('',sha256('fraud'::bytea),'BCB','synthetic-fraud-policy',$1,1)")
         .bind(card).execute(&pool).await.unwrap();
@@ -723,7 +773,9 @@ async fn varied_fraud_fixture(
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
-    let start = || {
+    let judge_socket =
+        permanent_review.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let start = |ai_enabled| {
         let mut app = Command::new(env!("CARGO_BIN_EXE_golden-hour"));
         app.env(
             "DATABASE_URL",
@@ -734,15 +786,25 @@ async fn varied_fraud_fixture(
         .env("CITY_INSTANCE", "fraud-sandbox")
         .env("PORT", port.to_string())
         .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("AI_BENCHMARK_RUN")
+        .env_remove("OPENAI_BENCHMARK_API_KEY")
         .env_remove("META_API_KEY")
+        .env_remove("META_MODEL")
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("AI_DECISION_MODEL");
         if dual_review || scenario == FraudCase::DecisionPromote {
             app.env("AI_DECISION_MODEL", "google/gemini-decision-2");
         }
+        if ai_enabled {
+            let address = judge_socket.as_ref().unwrap().local_addr().unwrap();
+            app.env("OPENAI_BASE_URL", format!("https://{address}/v1"))
+                .env("AI_BENCHMARK_RUN", "synthetic-engine")
+                .env("OPENAI_BENCHMARK_API_KEY", "synthetic-local-only");
+        }
         Process(app.spawn().unwrap())
     };
-    let mut process = start();
+    let mut process = start(false);
     let client = reqwest::Client::new();
     let send = |body: Value| {
         client
@@ -813,6 +875,163 @@ async fn varied_fraud_fixture(
         .fetch_one(&pool)
     };
     let before = key().await.unwrap();
+    if permanent_review {
+        let current = |account: &'static str| {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT a FROM engine_cases, jsonb_array_elements(state->'assessments') a
+                 WHERE NOT dirty AND a->>'account'=$1",
+            )
+            .bind(account)
+            .fetch_optional(&pool)
+        };
+        if upstream {
+            assert_eq!(
+                current("BC-intermediate").await.unwrap().unwrap()["tier"],
+                "INVOLVED"
+            );
+        }
+        let suspect = tier == "SUSPECTED";
+        if suspect {
+            assert_eq!(
+                current("BC-target").await.unwrap().unwrap()["independent_signals"],
+                if upstream { 2 } else { 1 }
+            );
+        }
+        let freezes = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE'",
+            )
+            .fetch_one(&pool)
+        };
+        assert_eq!(freezes().await.unwrap(), 0);
+        drop(process);
+
+        // Reserve the current Sol job and complete it explicitly after the pending-state check.
+        let mut tx = lock_run(&pool).await;
+        if scenario != FraudCase::UpstreamNoRelease {
+            let evidence = if scenario == FraudCase::UpstreamReleaseNeedsStatement {
+                "STATEMENT"
+            } else {
+                "ACCOUNT_CHECK"
+            };
+            sqlx::query("UPDATE rule_cards SET card=jsonb_set(card,'{extraction,release}',$1)")
+                .bind(
+                    json!({"quote":"Check the explanation against account records before release.",
+                    "rule":{"evidence":[evidence],
+                        "conditions":["Check the explanation against account records"]}}),
+                )
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        if suspect {
+            sqlx::query(
+                "INSERT INTO engine_judgments(case_id,evidence_key,bank,requested_at)
+                SELECT id,$1,'BCB',$2 FROM engine_cases",
+            )
+            .bind(&before)
+            .bind(CITY_NOW)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE engine_cases SET dirty=true")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        process = start(true);
+        within(|| async {
+            current("BC-target")
+                .await
+                .unwrap()
+                .is_some_and(|row| row["model_checked"] == false && row["key"] == before)
+        })
+        .await;
+        assert_eq!(freezes().await.unwrap(), 0);
+
+        if suspect {
+            let (verdict, validation, outcome) = match scenario {
+                FraudCase::UpstreamHonest => ("honest", "VALIDATED", "HONEST"),
+                FraudCase::UpstreamUnavailable => (
+                    "unavailable",
+                    "WITHHELD_UNAVAILABLE",
+                    "WITHHELD_UNAVAILABLE",
+                ),
+                _ => ("unclear", "WITHHELD_UNCERTAIN", "WITHHELD_UNCERTAIN"),
+            };
+            let mut tx = lock_run(&pool).await;
+            sqlx::query("UPDATE engine_judgments SET result=$2 WHERE evidence_key=$1")
+                .bind(&before)
+                .bind(
+                    json!({"verdict":verdict,"validation":validation,"outcome":outcome,
+                    "citations":["current_trace","account_activity"],
+                    "reason":"Stand-in Sol judgment against verified bank records."}),
+                )
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE engine_cases SET dirty=true")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            within(|| async {
+                current("BC-target").await.unwrap().is_some_and(|row| {
+                    if verdict == "honest" {
+                        row["tier"] == "HONEST" && row["model_checked"] == false
+                    } else {
+                        row["tier"] == "SUSPECTED" && row["model_checked"] == true
+                    }
+                })
+            })
+            .await;
+        }
+        if matches!(
+            scenario,
+            FraudCase::UpstreamUnclear | FraudCase::UpstreamUnavailable
+        ) {
+            within(|| async {
+                posted.lock().unwrap().iter().any(|action| {
+                    action["type"] == "REQUEST_FREEZE"
+                        && action["account_id"] == "BC-target"
+                        && action["amount"] == 100
+                        && action["evidence"] == json!([HOP])
+                })
+            })
+            .await;
+            let freeze: Value = sqlx::query_scalar(
+                "SELECT request FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(freeze["temporary"], false);
+            assert_eq!(freeze["amount"], 100);
+            assert_eq!(freezes().await.unwrap(), 1);
+        } else {
+            assert_eq!(
+                assessment().await.unwrap().flatten().as_deref(),
+                Some(if scenario == FraudCase::UpstreamHonest {
+                    "HONEST"
+                } else {
+                    tier
+                })
+            );
+            assert_eq!(freezes().await.unwrap(), 0);
+            if scenario == FraudCase::UpstreamReleaseNeedsStatement {
+                within(|| async {
+                    posted.lock().unwrap().iter().any(|action| {
+                        action["type"] == "ASK_CALLER" && action["info"] == "HOW_IT_HAPPENED"
+                    })
+                })
+                .await;
+            }
+        }
+        drop(process);
+        server.abort();
+        return;
+    }
     if scenario == FraudCase::FastOutflow && variation == 0 {
         let nodes: Value = sqlx::query_scalar("SELECT record->'accounts' FROM case_records")
             .fetch_one(&pool)
@@ -1044,7 +1263,7 @@ async fn varied_fraud_fixture(
                 .execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
         }
-        process = start();
+        process = start(false);
         within(|| async { send(json!({"run_id":"sandbox-run","n":4,"kind":"CALLER_UPDATE","at":"2041-05-01T10:09:00Z",
             "message_id":"sandbox-message","info":"HOW_IT_HAPPENED","evidence_id":"ST-sandbox","text":"", "attachments":[]}))
             .await.is_ok_and(|r| r.status().is_success()) }).await;

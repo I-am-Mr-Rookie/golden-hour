@@ -436,6 +436,27 @@ impl Engine {
             &["Bank records verify the caller owns the transfer source."],
             &[&reference],
         )];
+        let earlier_deal = |case: &Case, row: &crate::trace::AccountTrace| {
+            histories.get(&row.key).is_some_and(|history| {
+                fraud::earlier_deal(case, &row.key.bank, &row.key.account, history)
+            })
+        };
+        let theft = case.intent == Intent::Theft;
+        let direct_theft_claim = |row: &crate::trace::AccountTrace| {
+            theft && transfer.to_bank == row.key.bank && transfer.to_account == row.key.account
+        };
+        let involved: HashSet<_> = report
+            .accounts
+            .iter()
+            .filter(|row| {
+                accounts.get(&row.key).is_some_and(|current| {
+                    !earlier_deal(case, row)
+                        && fraud::tier(row, current, source_sim, direct_theft_claim(row), false)
+                            == AssessmentTier::Involved
+                })
+            })
+            .map(|row| (row.key.bank.as_str(), row.key.account.as_str()))
+            .collect();
         for row in &report.accounts {
             let account = &row.key.account;
             let bank = &row.key.bank;
@@ -478,19 +499,27 @@ impl Engine {
                 continue;
             };
             let trace_ids = incoming(case, bank, account);
-            let mut tier = if histories
-                .get(&row.key)
-                .is_some_and(|history| fraud::earlier_deal(case, bank, account, history))
-            {
+            let has_earlier_deal = earlier_deal(case, row);
+            let upstream_involved = !has_earlier_deal
+                && risk.prior_relationship_days == 0
+                && !risk.prior_deal_hint
+                && !fraud::is_business(current)
+                && fraud::has_new_sender_coverage(current, risk)
+                && report.money.iter().any(|edge| {
+                    !edge.uncertain
+                        && edge.to_bank == *bank
+                        && edge.to.as_deref() == Some(account)
+                        && involved.contains(&(edge.from_bank.as_str(), edge.from.as_str()))
+                });
+            let mut tier = if has_earlier_deal {
                 AssessmentTier::Honest
             } else {
                 fraud::tier(
                     row,
                     current,
                     source_sim,
-                    case.intent == Intent::Theft
-                        && transfer.to_bank == *bank
-                        && transfer.to_account == *account,
+                    direct_theft_claim(row),
+                    upstream_involved,
                 )
             };
             let eligible_trace = !trace_ids.is_empty()
@@ -504,7 +533,8 @@ impl Engine {
                 tier = AssessmentTier::Uncertain;
             }
             let rules = active_rules.get(bank);
-            let independent_signals = fraud::independent_signals(risk, source_sim);
+            let independent_signals =
+                fraud::independent_signals(risk, source_sim, upstream_involved);
             let baseline_candidate =
                 matches!(tier, AssessmentTier::Suspected | AssessmentTier::Involved);
             let decision_candidate = self.decision_required
@@ -582,7 +612,7 @@ impl Engine {
                     "recent_receiver_sim_change":risk.sim_change_minutes.is_some_and(|mins| (0..4320).contains(&mins)),
                     "recent_caller_sim_change_before_transfer":source_sim,"reasons":risk.reasons,
                     "repeated_pass_through":risk.prior_pass_through,"dormant_outlier":risk.dormant_outlier,
-                    "prior_bank_corrections":corrections}),
+                    "prior_bank_corrections":corrections,"upstream_involved_source":upstream_involved}),
                 },
             ];
             let signals = judgments::activity_summary(&inputs[2].detail);
@@ -617,6 +647,14 @@ impl Engine {
                 || judgments::validated(sol, "honest")
                 || self.decision_required
                     && judgments::validated(judgments::completed(case, &key), "honest");
+            let model_checked = !model_veto
+                && (self.ai.is_none()
+                    || sol.is_some_and(|data| {
+                        matches!(
+                            data["validation"].as_str(),
+                            Some("VALIDATED" | "WITHHELD_UNCERTAIN" | "WITHHELD_UNAVAILABLE")
+                        )
+                    }));
             let model_uncertainty = judgments::uncertainty(sol)
                 .or_else(|| judgments::uncertainty(decision))
                 .map(str::to_owned);
@@ -699,7 +737,7 @@ impl Engine {
                     "A verified transfer and independent signal support suspicion; the model agrees."
                 }
                 AssessmentTier::Suspected => {
-                    "A verified transfer and independent signal support a temporary hold only."
+                    "A verified transfer and independent signals support suspicion."
                 }
                 AssessmentTier::Uncertain => "The available bank records do not support a hold.",
             };
@@ -709,6 +747,7 @@ impl Engine {
                 key: key.clone(),
                 tier,
                 model_involved,
+                model_checked,
                 // An uncertain baseline promoted by one model remains temporary-only.
                 decision_involved: decision_involved && baseline_candidate,
                 sol_asked,
@@ -827,6 +866,9 @@ impl Engine {
                     AssessmentTier::Uncertain => "UNSURE",
                 };
                 let mut why = vec![reason];
+                if upstream_involved {
+                    why.push(fraud::UPSTREAM_REASON);
+                }
                 if passed {
                     why.push("The verified trace shows the attributed money moved onward.");
                 }
@@ -963,10 +1005,7 @@ impl Engine {
                 continue;
             };
             let rules = self.policies.at(run, bank, clock.at).await?;
-            let Some(rule) = rules
-                .release
-                .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty())
-            else {
+            let Some(rule) = rules.release.filter(|_| !rules.blocked) else {
                 reviews.push(HoldReview::new(
                     row,
                     "HELD",
