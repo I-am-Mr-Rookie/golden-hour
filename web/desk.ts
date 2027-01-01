@@ -225,7 +225,7 @@ async function load(){
   }else if(page==='Documents'){
     const {documents}=await api<Documents>('/documents')
     view().innerHTML=`<article><div class="card"><h1>Bank documents</h1>${hint('Read only. Issued by the banks and the city.')}
-      ${documents.length>3?'<input type="search" id="doc-search" class="doc-search" placeholder="Filter by bank, ID, or title…">':''}
+      ${documents.length>3?'<input type="search" id="doc-search" class="doc-search" aria-label="Filter documents" placeholder="Filter by bank, ID, or title…">':''}
       <div id="doc-list">${documents.map(d=>`<details data-doc="${esc((d.issuer+' '+d.id+' '+d.title).toLowerCase())}"><summary><span class="pill subtle">${esc(d.issuer)}</span> <b>${esc(d.id)}</b> · ${esc(d.title)}</summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</div></div></article>`
   }else if(page==='Notices'){
     const {notices}=await api<{notices:Notice[]}>('/notices')
@@ -238,8 +238,8 @@ async function load(){
     if(page==='Failures'){
       const stepRows=queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · <span class="pill urgent">${esc(label(f.result))}</span><br><small>${esc([f.bank,shortTime(f.at)].filter(Boolean).join(' · '))}</small></div>${f.case_id?button('case',f.case_id,f.case_id,'soft-btn'):''}</section>`).join('')||hint('No failures recorded.')
       view().innerHTML=`<article class="case-article">
-        <div class="card section-card"><h1>Failed actions</h1>${hint('Actions that failed or were rejected during case handling.')}${stepRows}</div>
-        <div class="card section-card"><div class="top-meta"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div id="ev-fail-list">${hint('Check incoming city events that could not be processed.')}</div></div>
+        <div class="card section-card"><h1>Failed actions</h1>${hint('Failed or rejected case actions.')}${stepRows}</div>
+        <div class="card section-card"><div class="top-meta"><h2>Event delivery failures</h2>${button('evfail','Check event failures','','soft-btn')}</div><div id="ev-fail-list">${hint('Incoming city events that failed.')}</div></div>
       </article>`
     }else await inbox(selected)
   }
@@ -273,7 +273,7 @@ function renderOverview(all:RecordView[]){
     <div class="overview-head">
       <small>Live monitoring queue</small>
       <h1>Case desk overview</h1>
-      <p class="hint">Select a case on the left to inspect its conversation, money map, and decisions.</p>
+      <p class="hint">Pick a case on the left to review the full record.</p>
     </div>
     <div class="kpi-grid">
       <div class="kpi-card">
@@ -377,8 +377,8 @@ function summarySentence(c:RecordView){
   const closed=c.status==='CLOSED'||c.status==='RUN_ENDED'
   let next=''
   if(closed) next='The case is closed.'
-  else if(c.unsure) next='Waiting on confirmation before confirming or releasing the hold.'
-  else if(c.frozen>0) next='Review the hold and confirm next steps.'
+  else if(c.unsure) next='Waiting for confirmation before updating the hold.'
+  else if(c.frozen>0) next='Review the active hold.'
   else next='The case is open for review.'
 
   return `${happened} ${where} ${next}`
@@ -517,27 +517,33 @@ function renderNodeCard(node:VisualNode, evidenceIndex:Map<string,number>){
   const rm=roleInfo(node.role)
   const ev=renderEvidenceLinks(node.evidence, evidenceIndex)
   const whyHtml=node.why.length
-    ? `<p class="node-why"><b>${esc(rm.label)}:</b> ${esc(node.why.join(' · '))}${ev?' '+ev:''}</p>`
+    ? `<p class="acct-why">${esc(node.why.join(' · '))}</p>`
     : node.redacted
-      ? `<p class="node-why muted">${esc(rm.label)} · Other bank details hidden</p>`
+      ? `<p class="acct-why muted">Other bank details hidden.</p>`
       : ''
-  return `<div class="map-node">
-    <div class="node-circle ${rm.cls}">
-      <span class="node-role">${esc(rm.label)}</span>
-      <b class="node-bank">${esc(node.bank)}</b>
-      ${node.account?`<span class="node-acct">${esc(node.account)}</span>`:(node.role!=='CASH'?'<span class="node-acct muted">Private</span>':'')}
-      ${node.freezeLabel?`<span class="node-freeze">${esc(node.freezeLabel)}</span>`:''}
+  return `<div class="acct-card ${rm.cls}">
+    <div class="acct-head">
+      <span class="acct-role ${rm.cls}">${esc(rm.label)}</span>
+      ${node.freezeLabel?`<span class="acct-freeze">${esc(node.freezeLabel)}</span>`:''}
+    </div>
+    <div class="acct-id-row">
+      <b class="acct-bank">${esc(node.bank)}</b>
+      ${node.account?`<span class="acct-num">${esc(node.account)}</span>`:(node.role!=='CASH'?'<span class="acct-num muted">Private</span>':'')}
     </div>
     ${whyHtml}
+    ${ev?`<div class="acct-ev">${ev}</div>`:''}
   </div>`
 }
 
 function renderArrow(leg:MoneyLeg, index:number){
   return `<div class="map-arrow" id="source-${index}" tabindex="-1">
-    <span class="arrow-amt">${amount(leg.amount)}</span>
-    <span class="arrow-line" aria-hidden="true"><i></i></span>
-    <span class="arrow-meta">${esc(shortTime(leg.at))}</span>
-    ${leg.ref?`<span class="arrow-ref">${esc(leg.ref)}</span>`:''}
+    <span class="arrow-stem" aria-hidden="true"></span>
+    <span class="arrow-pill">
+      <b class="arrow-amt">${amount(leg.amount)}</b>
+      <span class="arrow-meta">${esc(shortTime(leg.at))}</span>
+      ${leg.ref?`<span class="arrow-ref">${esc(leg.ref)}</span>`:''}
+    </span>
+    <span class="arrow-head" aria-hidden="true"></span>
   </div>`
 }
 
@@ -587,7 +593,7 @@ function renderMoneyMap(c:RecordView, evidenceIndex:Map<string,number>){
 
   return `<section class="card section-card">
     <div class="sec-head"><span class="sec-icon sky">${SEC_ICONS.flow}</span><h2>Money map</h2>${remote?.length?`<span class="pill subtle">Other banks limited</span>`:''}</div>
-    ${remote?.length?hint('Other banks ('+esc(remote.join(', '))+'): role, amount, time, and status only.'):''}
+    ${remote?.length?hint('Other banks ('+esc(remote.join(', '))+'): details hidden.'):''}
     ${mapHtml}
     <h3 id="freezes" tabindex="-1" class="sub-head">Freezes</h3>
     ${freezesHtml}
