@@ -578,11 +578,7 @@ async fn project(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO case_records (run_id,id,record) VALUES ($1,$2,
-            CASE WHEN jsonb_array_length($3::jsonb->'steps') > 120 THEN jsonb_set($3,'{steps}',
-                (SELECT jsonb_agg(step ORDER BY n) FROM jsonb_array_elements($3->'steps') WITH ORDINALITY s(step,n)
-                 WHERE n > jsonb_array_length($3->'steps') - 120))
-            ELSE $3 END)
+        "INSERT INTO case_records (run_id,id,record) VALUES ($1,$2,$3::jsonb)
             ON CONFLICT (id) DO UPDATE SET record=excluded.record,updated_at=clock_timestamp()",
     )
     .bind(run)

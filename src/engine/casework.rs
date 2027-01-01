@@ -892,8 +892,17 @@ impl Engine {
             let detail = format!(
                 "{reason} Account {account}. Independent signals: {independent_signals}. {signals}{counter}"
             );
+            let step_key = if case.record["steps"].as_array().is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|step| step["key"] == key && step["result"] != verdict)
+            }) {
+                format!("{key}:{verdict}")
+            } else {
+                key.clone()
+            };
             case.step(
-                &key,
+                &step_key,
                 &now,
                 bank,
                 "JUDGE",
@@ -904,7 +913,7 @@ impl Engine {
             );
             if let Some(step) = case.record["steps"]
                 .as_array_mut()
-                .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
+                .and_then(|steps| steps.iter_mut().find(|step| step["key"] == step_key))
             {
                 step["subject_account"] = json!(account);
                 step["model_involved"] = json!(model_involved);
@@ -928,7 +937,7 @@ impl Engine {
                 .map(|edge| edge.ref_id.as_str())
                 .collect();
             case.cite(
-                &key,
+                &step_key,
                 &risk
                     .documents
                     .iter()

@@ -487,6 +487,19 @@ fn action_citations(case: &mut Case, key: &str, request: &Value) {
     // A cross-bank action can rely on testimony elsewhere in the case; portal
     // steps show only documents here, not another bank's evidence IDs.
     case.cite(key, &basis, &[], None);
+    let proof: Vec<_> = request["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !proof.is_empty()
+        && let Some(step) = case.record["steps"]
+            .as_array_mut()
+            .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
+    {
+        step["action_evidence"] = json!(proof);
+    }
 }
 
 fn rejection_reason(reason: Option<&str>) -> &'static str {

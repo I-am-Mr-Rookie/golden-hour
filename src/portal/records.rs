@@ -242,6 +242,13 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
             for key in ["documents", "evidence"] {
                 step.insert(key.into(), strings(entry, key));
             }
+            if scope.is_none()
+                && entry["action_evidence"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                step.insert("evidence".into(), strings(entry, "action_evidence"));
+            }
             Value::Object(step)
         })
         .collect();
