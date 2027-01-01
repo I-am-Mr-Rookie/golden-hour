@@ -10,6 +10,7 @@ use crate::{
     ai::{self, BudgetScope, Claim, Intent, Language},
     assistance,
     city::{Account, AccountView, CityRun, CloseCase, Error, ErrorCode, Outcome},
+    rules::Evidence,
     runtime::{Clock, parse_time},
     trace::{self, AccountKey, Lookup, TraceState},
 };
@@ -652,7 +653,7 @@ impl Engine {
                     || sol.is_some_and(|data| {
                         matches!(
                             data["validation"].as_str(),
-                            Some("VALIDATED" | "WITHHELD_UNCERTAIN" | "WITHHELD_UNAVAILABLE")
+                            Some("VALIDATED" | "WITHHELD_UNCERTAIN")
                         )
                     }));
             let model_uncertainty = judgments::uncertainty(sol)
@@ -1436,9 +1437,7 @@ impl Engine {
         let verified_error = related
             .as_ref()
             .is_some_and(|row| release_verified_error(row, &account));
-        let rule = rules
-            .release
-            .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty());
+        let rule = rules.release.filter(|_| !rules.blocked);
         let proof = if let Some(rule) = &rule {
             Some(
                 proof_for(
@@ -1507,6 +1506,14 @@ impl Engine {
                     "QUEUED",
                     "Verified records and bank rules support the request.",
                 )
+            }
+            assistance::ReleaseDecision::Refuse
+                if why == assistance::ReleaseReason::MissingBankAuthority
+                    && missing.is_some_and(|items| items.contains(&Evidence::Statement))
+                    && response("HOW_IT_HAPPENED").is_none() =>
+            {
+                ask(run, case, "HOW_IT_HAPPENED").await?;
+                ("VERIFY", "Waiting for the required statement.")
             }
             assistance::ReleaseDecision::Refuse => {
                 use assistance::ReleaseReason;

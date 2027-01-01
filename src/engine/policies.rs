@@ -987,7 +987,6 @@ impl Engine {
                         && proof.ids.iter().all(|id| evidence.contains(&id.as_str())));
                 }
                 if basis != Some(rule.basis.as_str())
-                    || !rule.rule.conditions.is_empty()
                     || !case.source_accounts.contains(&account.account_id)
                     || !case.record["steps"].as_array().is_some_and(|steps| {
                         steps

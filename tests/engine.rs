@@ -429,12 +429,14 @@ enum FraudCase {
     SalaryCashOut,
     UpstreamUnclear,
     UpstreamUnavailable,
+    UpstreamInterrupted,
     UpstreamNoRelease,
     UpstreamReleaseNeedsStatement,
     UpstreamMerchant,
     UpstreamPrior,
     UpstreamHonest,
     SingleSignalUnclear,
+    RegularSellerWithdrawal,
 }
 
 #[ignore = "requires disposable PostgreSQL"]
@@ -536,13 +538,15 @@ invented_cases! {
     unclear_decision_and_unclear_sol_do_not_freeze_permanently: DecisionBothUnclear, "SUSPECTED", None, 0;
     unclear_decision_and_honest_sol_veto_permanent_freeze: DecisionUnclearSolHonest, "SUSPECTED", None, 0;
     second_hop_can_be_frozen_after_unclear_sol: UpstreamUnclear, "SUSPECTED", None, 0;
-    second_hop_can_be_frozen_after_unavailable_sol: UpstreamUnavailable, "SUSPECTED", None, 0;
+    second_hop_is_not_frozen_when_sol_is_unavailable: UpstreamUnavailable, "SUSPECTED", None, 0;
+    second_hop_is_not_frozen_when_sol_is_interrupted: UpstreamInterrupted, "SUSPECTED", None, 0;
     second_hop_requires_a_release_rule: UpstreamNoRelease, "SUSPECTED", None, 0;
     second_hop_requests_missing_release_evidence: UpstreamReleaseNeedsStatement, "SUSPECTED", None, 0;
     second_hop_merchant_is_protected: UpstreamMerchant, "UNCERTAIN", None, 0;
     second_hop_with_earlier_dealings_is_protected: UpstreamPrior, "HONEST", None, 0;
     second_hop_validated_honest_sol_blocks_freeze: UpstreamHonest, "SUSPECTED", None, 0;
     permanent_only_single_signal_stays_unfrozen_after_unclear_sol: SingleSignalUnclear, "SUSPECTED", None, 0;
+    regular_seller_withdrawing_first_time_buyer_not_permanently_frozen: RegularSellerWithdrawal, "SUSPECTED", None, 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -565,13 +569,18 @@ async fn varied_fraud_fixture(
         scenario,
         FraudCase::UpstreamUnclear
             | FraudCase::UpstreamUnavailable
+            | FraudCase::UpstreamInterrupted
             | FraudCase::UpstreamNoRelease
             | FraudCase::UpstreamReleaseNeedsStatement
             | FraudCase::UpstreamMerchant
             | FraudCase::UpstreamPrior
             | FraudCase::UpstreamHonest
     );
-    let permanent_review = upstream || scenario == FraudCase::SingleSignalUnclear;
+    let permanent_review = upstream
+        || matches!(
+            scenario,
+            FraudCase::SingleSignalUnclear | FraudCase::RegularSellerWithdrawal
+        );
     let posted = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -673,7 +682,7 @@ async fn varied_fraud_fixture(
                     }
                 }
                 if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee
-                    | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage) {
+                    | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage | FraudCase::RegularSellerWithdrawal) {
                     history.push(
                         json!({"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":cash,
                         "other_bank":"CASH","other":"CASH"}));
@@ -697,6 +706,10 @@ async fn varied_fraud_fixture(
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
                             {"month":"2040-07","in":30,"out":20,"count":2},
                             {"month":"2040-08","in":45,"out":19,"count":3}
+                        ]) } else if scenario == FraudCase::RegularSellerWithdrawal { json!([
+                            {"month":"2041-02","in":500,"out":450,"count":6},
+                            {"month":"2041-03","in":520,"out":470,"count":7},
+                            {"month":"2041-04","in":490,"out":440,"count":6}
                         ]) } else if scenario == FraudCase::StudentFee { json!([
                             {"month":"2041-03","in":10,"out":9,"count":1},
                             {"month":"2041-04","in":20,"out":18,"count":2}
@@ -734,7 +747,10 @@ async fn varied_fraud_fixture(
     let mut card = json!({"meta":{"id":"synthetic-fraud-policy","issuer":"BCB","title":"Synthetic policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":rule});
     card["extraction"]["kind"] = json!("MANUAL");
-    if scenario == FraudCase::DormantOutlier || permanent_review {
+    if scenario == FraudCase::RegularSellerWithdrawal {
+        card["extraction"]["ranges"] = json!({"quote":"Usual personal monthly receipts: 1000; largest payment: 500.",
+            "rule":[{"account_type":"PERSONAL","monthly_received":1000,"largest_payment":500}]});
+    } else if scenario == FraudCase::DormantOutlier || permanent_review {
         card["extraction"]["ranges"] = json!({"quote":"Usual personal largest incoming payment: 98.",
             "rule":[{"account_type":"PERSONAL","largest_payment":98}]});
     }
@@ -958,39 +974,53 @@ async fn varied_fraud_fixture(
                     "WITHHELD_UNAVAILABLE",
                     "WITHHELD_UNAVAILABLE",
                 ),
+                FraudCase::UpstreamInterrupted => (
+                    "unavailable",
+                    "WITHHELD_INTERRUPTED",
+                    "WITHHELD_INTERRUPTED",
+                ),
                 _ => ("unclear", "WITHHELD_UNCERTAIN", "WITHHELD_UNCERTAIN"),
             };
             let mut tx = lock_run(&pool).await;
-            sqlx::query("UPDATE engine_judgments SET result=$2 WHERE evidence_key=$1")
-                .bind(&before)
-                .bind(
-                    json!({"verdict":verdict,"validation":validation,"outcome":outcome,
-                    "citations":["current_trace","account_activity"],
-                    "reason":"Stand-in Sol judgment against verified bank records."}),
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            if scenario == FraudCase::UpstreamInterrupted {
+                sqlx::query("UPDATE engine_judgments SET started_at=clock_timestamp()-interval '3 minutes' WHERE evidence_key=$1")
+                    .bind(&before).execute(&mut *tx).await.unwrap();
+            } else {
+                sqlx::query("UPDATE engine_judgments SET result=$2 WHERE evidence_key=$1")
+                    .bind(&before)
+                    .bind(
+                        json!({"verdict":verdict,"validation":validation,"outcome":outcome,
+                        "citations":["current_trace","account_activity"],
+                        "reason":"Stand-in Sol judgment against verified bank records."}),
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
             sqlx::query("UPDATE engine_cases SET dirty=true")
                 .execute(&mut *tx)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
             within(|| async {
-                current("BC-target").await.unwrap().is_some_and(|row| {
-                    if verdict == "honest" {
-                        row["tier"] == "HONEST" && row["model_checked"] == false
-                    } else {
-                        row["tier"] == "SUSPECTED" && row["model_checked"] == true
-                    }
-                })
-            })
-            .await;
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS (
+                    SELECT 1 FROM engine_cases, jsonb_array_elements(state->'record'->'steps') step
+                    WHERE NOT dirty AND step->>'key'=$1 AND step->'model_decision'->>'validation'=$2)")
+                    .bind(format!("model:{before}")).bind(validation)
+                    .fetch_one(&pool).await.unwrap()
+            }).await;
+            let row = current("BC-target").await.unwrap().unwrap();
+            assert_eq!(
+                row["tier"],
+                if verdict == "honest" {
+                    "HONEST"
+                } else {
+                    "SUSPECTED"
+                }
+            );
+            assert_eq!(row["model_checked"], validation == "WITHHELD_UNCERTAIN");
         }
-        if matches!(
-            scenario,
-            FraudCase::UpstreamUnclear | FraudCase::UpstreamUnavailable
-        ) {
+        if scenario == FraudCase::UpstreamUnclear {
             within(|| async {
                 posted.lock().unwrap().iter().any(|action| {
                     action["type"] == "REQUEST_FREEZE"
@@ -1692,6 +1722,341 @@ async fn varied_fraud_fixture(
                     .iter()
                     .any(|id| id == "ST-sandbox")
         }));
+    }
+    drop(process);
+    server.abort();
+}
+
+macro_rules! customer_release_cases {
+    ($($name:ident: $bank:literal, $evidence:literal, $caller:ident;)*) => {$(
+        #[ignore = "requires disposable PostgreSQL"]
+        #[sqlx::test(migrations = "./migrations")]
+        async fn $name(pool: PgPool) {
+            customer_release_fixture(pool, $bank, $evidence, ReleaseCaller::$caller).await;
+        }
+    )*};
+}
+
+customer_release_cases! {
+    customer_release_at_bcb_uses_trace: "BCB", "TRACE", Owner;
+    customer_release_at_doel_requires_statement: "DOEL", "STATEMENT", Owner;
+    customer_release_at_neon_requires_statement: "NEON", "STATEMENT", Owner;
+    customer_release_at_ohb_uses_trace: "OHB", "TRACE", Owner;
+    customer_release_refuses_correct_code_with_wrong_activity: "BCB", "TRACE", WrongActivity;
+    customer_release_refuses_code_and_one_fact_after_sim_change: "BCB", "TRACE", RecentSim;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseCaller {
+    Owner,
+    WrongActivity,
+    RecentSim,
+}
+
+async fn customer_release_fixture(pool: PgPool, bank: &str, required: &str, caller: ReleaseCaller) {
+    const NOW: &str = "2042-06-01T10:04:00Z";
+    const END: &str = "2042-06-01T11:00:00Z";
+    const ACCOUNT: &str = "release-fixture-account";
+    const HOLD: &str = "release-fixture-hold";
+    const POLICY: &str = "release-fixture-policy";
+    const TRACE: &str = "TX-release-fixture";
+    let bank = bank.to_owned();
+    let owner = "release-fixture-owner";
+    let customer = if caller == ReleaseCaller::Owner {
+        owner
+    } else {
+        "release-fixture-other-caller"
+    };
+    let sim_changed = (caller == ReleaseCaller::RecentSim).then_some("2042-05-31T10:04:00Z");
+    let freeze = json!({"freeze_id":HOLD,"account_id":ACCOUNT,"amount":80,
+        "kind":"PERMANENT","status":"ACTIVE","basis":POLICY});
+    let fixture = Router::new().fallback({
+        let bank = bank.clone();
+        move |request: Request| {
+            let (bank, freeze) = (bank.clone(), freeze.clone());
+            async move {
+                let path = request.uri().path();
+                let body = if path.ends_with("/actions") {
+                    let bytes = axum::body::to_bytes(request.into_body(), 5000).await.unwrap();
+                    let action: Value = serde_json::from_slice(&bytes).unwrap();
+                    let id = action["info"].as_str().or(action["type"].as_str()).unwrap();
+                    json!({"action_id":id,"ready_at":END})
+                } else if path.ends_with("/accounts/release-fixture-account") {
+                    json!({"account_id":ACCOUNT,"bank":bank,"type":"PERSONAL","opened":"2040-01-01",
+                        "view":"FULL","customer_id":owner,"owner":"Fixture owner","phone":"","balance":80,
+                        "monthly":[],"freezes":[freeze],"sim_changed":sim_changed})
+                } else if path.ends_with("/accounts/release-fixture-account/transfers") {
+                    json!({"account_id":ACCOUNT,"transfers":[{"ref":TRACE,"at":"2042-06-01T10:00:00Z",
+                        "dir":"IN","amount":80,"other_bank":bank,"other":"release-fixture-counterparty"}]})
+                } else if path.ends_with("/freezes/release-fixture-hold") {
+                    freeze
+                } else if path.ends_with("/release-fixture-run") {
+                    json!({"run_id":"release-fixture-run","status":"RUNNING","at":NOW,
+                        "ends_at":END,"messages":[],"cases":[]})
+                } else if path.ends_with("/close") {
+                    json!({"case_id":"release-city-case","outcome":"RELEASED"})
+                } else if path.ends_with("/inbox") {
+                    json!({"events":[]})
+                } else {
+                    return (axum::http::StatusCode::NOT_FOUND, Json(json!({})));
+                };
+                (axum::http::StatusCode::OK, Json(body))
+            }
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
+    sqlx::query(
+        "INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready)
+        VALUES(true,$1,'release-test',repeat('0',64),true)",
+    )
+    .bind(&url)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let card = json!({"meta":{"id":POLICY,"issuer":bank,"title":"Fixture policy",
+        "issued":"2040-01-01","effective":"2040-01-01"},
+        "extraction":{"kind":"MANUAL","release":{"quote":"Verify the mistaken hold against bank records.",
+            "rule":{"evidence":["ACCOUNT_CHECK",required],"conditions":["Verify the mistaken hold against bank records"]}}}});
+    sqlx::query(
+        "INSERT INTO rule_cards(scope,source_hash,issuer,document_id,card,cache_version)
+        VALUES('',sha256('release'::bytea),$1,$2,$3,1)",
+    )
+    .bind(&bank)
+    .bind(POLICY)
+    .bind(card)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed the Reader's release classification and the earlier verified correction.
+    let run: i64 = sqlx::query_scalar(
+        "INSERT INTO city_runs(city_url,city_instance,external_run_id,replay_cursor)
+         VALUES($1,'release-test','release-fixture-run',2) RETURNING id",
+    )
+    .bind(&url)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let started = json!({"run_id":"release-fixture-run","n":1,"kind":"RUN_STARTED","at":NOW,
+        "starts_at":NOW,"ends_at":END,"seconds_per_minute":9});
+    let origin = json!({"run_id":"release-fixture-run","n":2,"kind":"MESSAGE","at":NOW,
+        "id":"release-message","bank":bank,"customer":{"id":customer,"name":"Fixture caller","accounts":[ACCOUNT]},
+        "text":format!("Please release {HOLD}."),"attachments":[],"transfer_ref":null});
+    sqlx::query(
+        "INSERT INTO city_events(run_id,n,kind,payload,processed_at)
+        VALUES($1,1,'RUN_STARTED',$2,clock_timestamp()),($1,2,'MESSAGE',$3,clock_timestamp())",
+    )
+    .bind(run)
+    .bind(started)
+    .bind(origin)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let release = json!({"id":"release-case","city_case":"release-city-case","opened_n":2,
+        "bank":bank,"customer":customer,"message":"release-message","language":"en","intent":"release_request",
+        "source_accounts":[ACCOUNT],"evidence":[],"closed":false,
+        "record":{"id":"release-case","steps":[],"freezes":[],"callers":[],"banks":[bank],"status":"OPEN"}});
+    let mut original = release.clone();
+    original["id"] = json!("original-case");
+    original["city_case"] = json!("original-city-case");
+    original["intent"] = json!("other");
+    original["closed"] = json!(true);
+    original["assessments"] = json!([{"bank":bank,"account":ACCOUNT,"tier":"HONEST","key":"verified-error",
+        "model_involved":false}]);
+    original["record"] = json!({"id":"original-case","steps":[],"status":"CLOSED",
+        "freezes":[{"id":HOLD,"account":ACCOUNT,"bank":bank,"status":"ACTIVE","amount":80}],
+        "money":[{"ref":TRACE,"to_bank":bank,"to":ACCOUNT}]});
+    sqlx::query(
+        "INSERT INTO engine_cases(id,run_id,city_case,dirty,closed,state)
+        VALUES('original-case',$1,'original-city-case',false,true,$2),
+              ('release-case',$1,'release-city-case',true,false,$3)",
+    )
+    .bind(run)
+    .bind(original)
+    .bind(release)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO engine_callers(run_id,message_id,case_id)
+        VALUES($1,'release-message','release-case')",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let process = Process(
+        Command::new(env!("CARGO_BIN_EXE_golden-hour"))
+            .env(
+                "DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
+            .env("CITY_URL", &url)
+            .env("CITY_KEY", "synthetic-local-only")
+            .env("CITY_INSTANCE", "release-test")
+            .env("PORT", port.to_string())
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("AI_BENCHMARK_RUN")
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::Client::new();
+    let send = |n, kind, data: Value| {
+        let mut event = json!({"run_id":"release-fixture-run","n":n,"kind":kind,"at":NOW});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(data.as_object().unwrap().clone());
+        client
+            .post(format!("http://127.0.0.1:{port}/events"))
+            .bearer_auth("synthetic-local-only")
+            .json(&event)
+            .send()
+    };
+    let pending = |id: &'static str| {
+        let pool = &pool;
+        async move {
+            within(|| async {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM engine_actions
+                    WHERE case_id='release-case' AND city_action=$1 AND state='pending')",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            })
+            .await;
+        }
+    };
+    let releases = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_actions
+        WHERE request->>'type'='RELEASE_FREEZE'",
+        )
+        .fetch_one(&pool)
+    };
+    let answer = |n, info, evidence_id, text| {
+        send(
+            n,
+            "CALLER_UPDATE",
+            json!({
+                "message_id":"release-message","info":info,"evidence_id":evidence_id,"text":text,"attachments":[]
+            }),
+        )
+    };
+
+    if caller == ReleaseCaller::Owner {
+        let receipt_n = if required == "STATEMENT" {
+            pending("HOW_IT_HAPPENED").await;
+            assert_eq!(releases().await.unwrap(), 0);
+            assert!(
+                answer(
+                    3,
+                    "HOW_IT_HAPPENED",
+                    "ST-release-fixture",
+                    "The records show a mistaken hold."
+                )
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+            );
+            4
+        } else {
+            3
+        };
+        pending("RELEASE_FREEZE").await;
+        let request: Value = sqlx::query_scalar(
+            "SELECT request FROM engine_actions WHERE city_action='RELEASE_FREEZE'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(request["freeze_id"], HOLD);
+        assert_eq!(request["basis"], POLICY);
+        assert_eq!(
+            request["evidence"],
+            if required == "STATEMENT" {
+                json!(["ST-release-fixture", TRACE, ACCOUNT])
+            } else {
+                json!([TRACE, ACCOUNT])
+            }
+        );
+        assert!(
+            send(
+                receipt_n,
+                "ACTION_RESULT",
+                json!({"action_id":"RELEASE_FREEZE",
+            "result":{"status":"ACCEPTED"}})
+            )
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+        );
+        within(|| async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT closed AND state->'record'->>'outcome'='RELEASED'
+                FROM engine_cases WHERE id='release-case'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(releases().await.unwrap(), 1);
+    } else {
+        pending("SEND_CODE").await;
+        assert!(
+            send(
+                3,
+                "ACTION_RESULT",
+                json!({"action_id":"SEND_CODE",
+            "result":{"phone":"01700000000","code":"123456"}})
+            )
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+        );
+        pending("ONE_TIME_CODE").await;
+        assert!(
+            answer(4, "ONE_TIME_CODE", "code-evidence", "123456")
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        pending("RECENT_ACTIVITY").await;
+        assert_eq!(releases().await.unwrap(), 0);
+        // A recent SIM change requires a second fact even when the transfer reference matches.
+        let activity = if caller == ReleaseCaller::RecentSim {
+            TRACE
+        } else {
+            "TX-unrelated"
+        };
+        assert!(
+            answer(5, "RECENT_ACTIVITY", "activity-evidence", activity)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        within(|| async {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM engine_cases,
+                jsonb_array_elements(state->'record'->'steps') step WHERE id='release-case' AND NOT dirty
+                AND step->>'kind'='RELEASE' AND step->>'result'='HELD'
+                AND step->>'reason'='Independent ownership verification did not pass.')")
+                .fetch_one(&pool).await.unwrap()
+        }).await;
+        assert_eq!(releases().await.unwrap(), 0);
     }
     drop(process);
     server.abort();
