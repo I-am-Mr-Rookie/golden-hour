@@ -1205,7 +1205,35 @@ impl Engine {
         let request = if let Some(saved) = saved {
             saved
         } else {
-            let mut reply = ai::caller_receipt(case.language);
+            let owner_verified = case.root.is_some() || matches!(outcome, Outcome::Released);
+            let mut reply = if owner_verified {
+                match (case.language, outcome) {
+                    (Language::En, Outcome::Recovered) => "The full traced amount was permanently frozen.",
+                    (Language::En, Outcome::Partial) => "Part of the traced amount was permanently frozen.",
+                    (Language::En, Outcome::Lost) => "No permanent freeze was placed in time.",
+                    (Language::En, Outcome::Rejected) => "We could not verify the report as theft. No freeze was placed.",
+                    (Language::En, Outcome::Released) => "The freeze on the funds was lifted.",
+                    (Language::En, Outcome::ReleaseRefused) => "The freeze is still in place. The information available did not support lifting it.",
+                    (Language::En, Outcome::Duplicate) => "This transfer is already being handled in another case.",
+                    (Language::Bn, Outcome::Recovered) => "লেনদেনে শনাক্ত করা পুরো টাকা স্থায়ীভাবে আটকে রাখা হয়েছে।",
+                    (Language::Bn, Outcome::Partial) => "লেনদেনে শনাক্ত করা টাকার কিছু অংশ স্থায়ীভাবে আটকে রাখা হয়েছে।",
+                    (Language::Bn, Outcome::Lost) => "সময়ের মধ্যে কোনো টাকা স্থায়ীভাবে আটকে রাখা যায়নি।",
+                    (Language::Bn, Outcome::Rejected) => "ঘটনাটি চুরি হিসেবে যাচাই করা যায়নি। কোনো টাকা আটকে রাখা হয়নি।",
+                    (Language::Bn, Outcome::Released) => "টাকার ওপর থেকে স্থগিতাদেশ তুলে নেওয়া হয়েছে।",
+                    (Language::Bn, Outcome::ReleaseRefused) => "টাকা আটকে আছে। পাওয়া তথ্য দিয়ে স্থগিতাদেশ তুলে নেওয়া যায়নি।",
+                    (Language::Bn, Outcome::Duplicate) => "এই লেনদেনটি নিয়ে অন্য একটি কেসে কাজ চলছে।",
+                    (Language::Banglish, Outcome::Recovered) => "Khuje paoa puro taka sthayibhabe freeze kora hoyeche.",
+                    (Language::Banglish, Outcome::Partial) => "Khuje paoa takar kichu ongsho sthayibhabe freeze kora hoyeche.",
+                    (Language::Banglish, Outcome::Lost) => "Shomoyer moddhe kono taka sthayibhabe freeze kora jayni.",
+                    (Language::Banglish, Outcome::Rejected) => "Ghotonati churi hisebe jachai kora jayni. Kono taka freeze kora hoyni.",
+                    (Language::Banglish, Outcome::Released) => "Takar upor je freeze chhilo, sheta tule neoa hoyeche.",
+                    (Language::Banglish, Outcome::ReleaseRefused) => "Taka ekhono freeze kora ache. Paoa tottho diye freeze tule neoa jayni.",
+                    (Language::Banglish, Outcome::Duplicate) => "Ei transfer niye onno ekti case-e kaj cholche.",
+                }
+                .to_owned()
+            } else {
+                ai::caller_receipt(case.language)
+            };
             let bank_report = match outcome {
                 Outcome::Recovered => {
                     "The bank confirmed a permanent freeze for the full traced loss."
@@ -1226,7 +1254,6 @@ impl Engine {
                     caller: &case.customer,
                     run: &scope,
                 };
-                let owner_verified = case.root.is_some() || matches!(outcome, Outcome::Released);
                 let facts = json!({"status":outcome,"summary":bank_report});
                 let (owner, bank) = tokio::join!(
                     ai.write(
