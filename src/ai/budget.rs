@@ -5,6 +5,7 @@ use super::{AiError, BudgetScope, Usage};
 const DAY_SECONDS: i64 = 86_400;
 const PRE_MAX: i64 = 15_000_000;
 const JUDGING_MAX: i64 = 25_000_000;
+const CALLER_MAX: i64 = 750_000;
 const RUN_MAX: i64 = 1_500_000;
 const META_MAX: i64 = 40_000_000;
 pub(super) const DECISION_MAX: i64 = 1_500_000;
@@ -21,22 +22,18 @@ pub(super) struct Caps {
 }
 
 impl Caps {
-    #[cfg(test)]
-    pub(super) fn caller_limit(self) -> i64 {
-        self.caller
-    }
-
     pub(super) fn from_env() -> Result<Self, AiError> {
         let caps = Self {
             pre: setting("AI_DAILY_MICROUSD", PRE_MAX)?,
             judge: setting("AI_JUDGING_MICROUSD", JUDGING_MAX)?,
             judge_at: setting("AI_JUDGING_START_UNIX", JUDGING_START)?,
-            caller: setting("AI_CALLER_DAILY_MICROUSD", 750_000)?,
+            caller: setting("AI_CALLER_DAILY_MICROUSD", CALLER_MAX)?,
             run: setting("AI_RUN_MICROUSD", RUN_MAX)?,
             meta: setting("META_TOTAL_MICROUSD", META_MAX)?,
         };
         if caps.pre > PRE_MAX
             || caps.judge > JUDGING_MAX
+            || caps.caller > CALLER_MAX
             || caps.run > RUN_MAX
             || caps.meta > META_MAX
         {
