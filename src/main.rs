@@ -98,13 +98,25 @@ async fn run_server(city: city::CityClient, state: State, port: u16) -> Result<(
     let readiness_city = city.clone();
     let startup_city = city.clone();
     tokio::spawn(async move {
-        if let Err(reason) =
-            hydrate::reuse_configured_catalog(&startup_city, &startup_city.pool).await
-        {
-            eprintln!("Golden Hour: catalog reuse unavailable: {reason}");
+        let pool = &startup_city.pool;
+        let mut retry_reuse = true;
+        let mut delays = [2, 5].into_iter();
+        while !matches!(hydrate::ready(&startup_city, pool).await, Ok(true)) {
+            if retry_reuse {
+                match hydrate::reuse_configured_catalog(&startup_city, pool).await {
+                    Ok(true) => continue,
+                    Ok(false) => retry_reuse = false,
+                    Err(reason) => {
+                        eprintln!("Golden Hour: catalog reuse unavailable: {reason}");
+                        retry_reuse = reason
+                            != "snapshot differs from the approved catalog; no endpoint switch";
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(delays.next().unwrap_or(15))).await;
         }
+        replay::worker(startup_city).await;
     });
-    tokio::spawn(replay::worker(city.clone()));
     tokio::spawn(runtime::worker(city, engine::Engine::new(pool.clone(), ai)));
     let ready = move || {
         let city = readiness_city.clone();
