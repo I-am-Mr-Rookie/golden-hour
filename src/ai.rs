@@ -120,7 +120,7 @@ pub enum Language {
 }
 
 impl Language {
-    fn guess(text: &str) -> Self {
+    pub(crate) fn guess(text: &str) -> Self {
         if text
             .chars()
             .any(|ch| ('\u{0980}'..='\u{09ff}').contains(&ch))

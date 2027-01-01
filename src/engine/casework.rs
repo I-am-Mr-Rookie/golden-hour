@@ -69,7 +69,7 @@ impl Engine {
             reads = Some(read_claim(ai, budget, text, pdf.as_deref()).await);
         }
         let offline = Claim {
-            language: language(text),
+            language: Language::guess(text),
             ..Claim::default()
         };
         let claim = reads
@@ -1979,14 +1979,6 @@ fn convert<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, Error> {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
         .map_err(|_| Error::InvalidResponse)
-}
-
-fn language(text: &str) -> Language {
-    if text.chars().any(|c| ('\u{0980}'..='\u{09ff}').contains(&c)) {
-        Language::Bn
-    } else {
-        Language::En
-    }
 }
 
 fn known_account(token: &str) -> bool {
