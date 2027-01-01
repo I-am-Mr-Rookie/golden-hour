@@ -202,6 +202,27 @@ async fn synthetic_provider_routes(pool: PgPool) {
         if matches!(primary_reply, Reply::NoCredit) {
             assert_eq!(recorded.1, 0);
         }
+        if reason.is_some() {
+            let provider_cost: i64 = sqlx::query_scalar(
+                "SELECT sum((usage->>'cost_microusd')::bigint)::bigint
+                 FROM (SELECT usage FROM ai_provider_calls ORDER BY id DESC LIMIT 2) AS attempts",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let spend: i64 = sqlx::query_scalar(
+                "SELECT micros FROM ai_spend WHERE kind = 'caller' AND subject = $1",
+            )
+            .bind(&run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(provider_cost, spend, "ledger total for {run}");
+            assert_eq!(usage.cost_microusd, spend, "case cost for {run}");
+            if matches!(backup_reply, Reply::Healthy) {
+                assert_eq!(usage.estimated, retained, "case estimate flag for {run}");
+            }
+        }
     }
 
     let (primary, primary_hits) = endpoint(Reply::Slow).await;

@@ -429,6 +429,7 @@ impl AiClient {
         } else {
             request.input_bound(model)
         };
+        let primary_usage = primary.error.usage.clone();
         let hold = self
             .hold(scope, Wallet::Meta, model, input, request.output, 0)
             .await
@@ -437,21 +438,37 @@ impl AiClient {
                 err.usage = primary.error.usage;
                 err
             })?;
-        self.attempt(
-            provider,
-            body,
-            Reservation {
-                model,
-                hold,
-                input,
-                output: request.output,
-                routed_down: tier == ModelTier::Strong,
-            },
-            Some(cause.label()),
-            generation_timeout,
-        )
-        .await
-        .map_err(|err| *err.error)
+        let mut result = self
+            .attempt(
+                provider,
+                body,
+                Reservation {
+                    model,
+                    hold,
+                    input,
+                    output: request.output,
+                    routed_down: tier == ModelTier::Strong,
+                },
+                Some(cause.label()),
+                generation_timeout,
+            )
+            .await
+            .map_err(|err| *err.error);
+        let usage = match &mut result {
+            Ok(answer) => &mut answer.usage,
+            Err(AiError {
+                usage: Some(usage), ..
+            }) => usage,
+            Err(err) => {
+                err.usage = primary_usage;
+                return result;
+            }
+        };
+        if let Some(primary) = primary_usage.filter(|usage| usage.cost_microusd != 0) {
+            usage.cost_microusd = usage.cost_microusd.saturating_add(primary.cost_microusd);
+            usage.estimated |= primary.estimated;
+        }
+        result
     }
 
     async fn primary_attempt<T: DeserializeOwned>(
