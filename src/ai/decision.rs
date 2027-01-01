@@ -86,6 +86,7 @@ pub(super) struct Tokens {
     pub(super) prompt_tokens: i64,
     #[serde(alias = "output_tokens")]
     pub(super) completion_tokens: i64,
+    pub(super) cost: Option<f64>,
 }
 
 pub(super) fn parse(answers: &Value, evidence: &[Evidence]) -> Result<Option<Verdict>, AiError> {

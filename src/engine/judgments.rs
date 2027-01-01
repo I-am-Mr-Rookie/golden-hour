@@ -4,7 +4,7 @@ use crate::{
         AiResult, BudgetScope, Claim, Disposition, Evidence, JUDGE_INVALID_CITATIONS,
         JUDGE_VALIDATED, Verdict,
     },
-    city::{CityRun, Error},
+    city::{Account, CityRun, Error},
     runtime::Clock,
 };
 use serde_json::{Value, json};
@@ -12,6 +12,26 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub(super) struct Jobs(Arc<Semaphore>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Judge {
+    Legacy,
+    Decision,
+    Sol,
+}
+
+pub(super) fn completed<'a>(case: &'a Case, key: &str) -> Option<&'a Value> {
+    case.record["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|step| step["key"].as_str().and_then(|s| s.strip_prefix("model:")) == Some(key))
+        .map(|step| &step["model_decision"])
+}
+
+pub(super) fn validated(result: Option<&Value>, verdict: &str) -> bool {
+    result.is_some_and(|data| data["validation"] == "VALIDATED" && data["verdict"] == verdict)
+}
 
 impl Default for Jobs {
     fn default() -> Self {
@@ -24,12 +44,16 @@ impl Engine {
         &self,
         run: &CityRun,
         case: &Case,
-        bank: &str,
-        key: &str,
+        account: &Account,
+        (key, judge): (&str, Judge),
         (claim, inputs): (Claim, Vec<Evidence>),
         clock: &Clock,
     ) -> Result<(), Error> {
-        let Some(ai) = self.ai.clone().filter(|_| !clock.closing()) else {
+        let Some(ai) = self.ai.clone().filter(|ai| {
+            !clock.closing()
+                && !super::fraud::permanent_active(case, account)
+                && (judge != Judge::Decision || ai.decision_enabled())
+        }) else {
             return Ok(());
         };
         let Ok(slot) = self.judgments.0.clone().try_acquire_owned() else {
@@ -45,7 +69,7 @@ impl Engine {
         )
         .bind(&case.id)
         .bind(key)
-        .bind(bank)
+        .bind(&account.bank)
         .bind(&requested)
         .execute(pool)
         .await?;
@@ -59,22 +83,27 @@ impl Engine {
         let scope = run.id.to_string();
         tokio::spawn(async move {
             let _slot = slot;
-            let result = ai
-                .judge(
-                    BudgetScope {
-                        caller: &caller,
-                        run: &scope,
-                    },
-                    &claim,
-                    &inputs,
-                )
-                .await;
+            let scope = BudgetScope {
+                caller: &caller,
+                run: &scope,
+            };
+            let result = match judge {
+                Judge::Decision => ai.decision_judge(scope, &claim, &inputs).await,
+                Judge::Legacy | Judge::Sol => Some(ai.judge_sol(scope, &claim, &inputs).await),
+            };
+            let data = result.map_or_else(
+                || {
+                    json!({"validation":"WITHHELD_UNAVAILABLE","outcome":"WITHHELD_UNAVAILABLE",
+                    "reason":"Decision model is not configured."})
+                },
+                |result| model_data(result, judge),
+            );
             if sqlx::query(
                 "UPDATE engine_judgments SET result=$3 WHERE case_id=$1 AND evidence_key=$2",
             )
             .bind(&case_id)
             .bind(&key)
-            .bind(model_data(result))
+            .bind(data)
             .execute(&pool)
             .await
             .is_err()
@@ -158,20 +187,42 @@ impl Engine {
     }
 }
 
-fn model_data(result: AiResult<Verdict>) -> Value {
+fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
     let verdict = &result.value;
     let cites_bank = ["current_trace", "account_activity"]
         .iter()
         .all(|id| verdict.evidence_ids.iter().any(|cited| cited == id));
     let has_verdict = matches!(result.reason, JUDGE_VALIDATED | JUDGE_INVALID_CITATIONS);
+    let verified_sol = result.usage.as_ref().is_some_and(|usage| {
+        usage.provider == "openai"
+            && !usage.routed_down
+            && (usage.model == "gpt-6.2-sol" || usage.model.starts_with("gpt-6.2-sol-"))
+    });
+    let provider_unavailable = judge == Judge::Decision
+        && matches!(
+            result.reason,
+            "AI spend limit reached"
+                | "AI budget unavailable"
+                | "AI budget reservation timed out"
+                | "AI provider declined the request"
+                | "AI provider quota or rate limit"
+                | "AI provider unavailable"
+                | "AI timed out"
+                | "AI connection failed"
+                | "AI transport failed"
+        );
     let decision = if result.reason == JUDGE_INVALID_CITATIONS {
         "WITHHELD_INVALID_CITATIONS"
+    } else if judge == Judge::Decision && result.reason == "Decision model was unsure" {
+        "WITHHELD_UNCERTAIN"
     } else if !has_verdict {
         "WITHHELD_UNAVAILABLE"
     } else if result.uncertain {
         "WITHHELD_UNCERTAIN"
     } else if !cites_bank {
         "WITHHELD_MISSING_BANK_CITATIONS"
+    } else if judge == Judge::Sol && verdict.disposition == Disposition::Involved && !verified_sol {
+        "WITHHELD_NOT_SOL"
     } else {
         "VALIDATED"
     };
@@ -186,14 +237,22 @@ fn model_data(result: AiResult<Verdict>) -> Value {
     };
     json!({"verdict":has_verdict.then_some(verdict.disposition),
         "confidence":has_verdict.then_some(verdict.confidence),
-        "citations":verdict.evidence_ids,"reason":if result.reason == JUDGE_VALIDATED { verdict.reason.as_str() } else { result.reason },
-        "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage})
+        "citations":verdict.evidence_ids,"reason":if decision == "WITHHELD_NOT_SOL" {
+            "The second opinion did not come from Sol; no permanent action is authorized."
+        } else if result.reason == JUDGE_VALIDATED { verdict.reason.as_str() } else { result.reason },
+        "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage,
+        "sol_asked":judge == Judge::Sol && verified_sol,"provider_unavailable":provider_unavailable})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ai::AiClient, city::CityClient, intake::Source, runtime::parse_time};
+    use crate::{
+        ai::AiClient,
+        city::{AccountView, CityClient, Freeze},
+        intake::Source,
+        runtime::parse_time,
+    };
     use axum::{Json, Router, routing::post};
     use serde_json::Value;
     use sqlx::PgPool;
@@ -212,7 +271,9 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let (provider_gate, provider_calls) = (gate.clone(), calls.clone());
-        let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let app = Router::new()
+            .route("/api/v1/decisions", post(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .route("/v1/responses", post(move |Json(body): Json<Value>| {
             let gate = provider_gate.clone();
             let calls = provider_calls.clone();
             async move {
@@ -290,16 +351,34 @@ mod tests {
                 ],
             )
         };
+        let mut account: Account = serde_json::from_value(json!({"account_id":"synthetic-target",
+            "bank":"SYN","type":"PERSONAL","opened":"2030-01-01","monthly":[],"view":"FULL",
+            "customer_id":"synthetic-recipient","owner":"","phone":"","balance":100,"freezes":[]}))
+        .unwrap();
         for (index, (key, expected)) in [("first", "WITHHELD_UNCERTAIN"), ("revised", "INVOLVED")]
             .into_iter()
             .enumerate()
         {
             engine
-                .start_judgment(&run, &case, "SYN", key, inputs(index), &clock)
+                .start_judgment(
+                    &run,
+                    &case,
+                    &account,
+                    (key, Judge::Legacy),
+                    inputs(index),
+                    &clock,
+                )
                 .await
                 .unwrap();
             engine
-                .start_judgment(&run, &case, "SYN", key, inputs(index), &clock)
+                .start_judgment(
+                    &run,
+                    &case,
+                    &account,
+                    (key, Judge::Legacy),
+                    inputs(index),
+                    &clock,
+                )
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -332,11 +411,50 @@ mod tests {
             assert_eq!(case.record["steps"][index]["result"], expected);
             assert!(case.record["steps"][index]["usage"]["input_tokens"].is_number());
         }
-        let restarted = Engine::new(city.pool.clone(), Some(ai));
+        let restarted = Engine::new(city.pool.clone(), Some(ai.clone()));
         restarted
-            .start_judgment(&run, &case, "SYN", "revised", inputs(1), &clock)
+            .start_judgment(
+                &run,
+                &case,
+                &account,
+                ("revised", Judge::Legacy),
+                inputs(1),
+                &clock,
+            )
             .await
             .unwrap();
+
+        let AccountView::Full { freezes, .. } = &mut account.view else {
+            unreachable!()
+        };
+        freezes.push(Freeze {
+            freeze_id: "synthetic-final".into(),
+            account_id: account.account_id.clone(),
+            amount: 90,
+            kind: "PERMANENT".into(),
+            basis: None,
+            status: "ACTIVE".into(),
+        });
+        let mut decision_ai = ai;
+        decision_ai.configure_synthetic_decision(&city.source.city_url);
+        let switched = Engine::new(city.pool.clone(), Some(decision_ai));
+        for (engine, judge) in [
+            (&restarted, Judge::Legacy),
+            (&switched, Judge::Decision),
+            (&switched, Judge::Sol),
+        ] {
+            engine
+                .start_judgment(
+                    &run,
+                    &case,
+                    &account,
+                    ("new-facts-after-freeze", judge),
+                    inputs(2),
+                    &clock,
+                )
+                .await
+                .unwrap();
+        }
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM engine_judgments")
                 .fetch_one(&city.pool)
@@ -345,6 +463,53 @@ mod tests {
             2
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let AccountView::Full { freezes, .. } = &mut account.view else {
+            unreachable!()
+        };
+        freezes.clear();
+        let digest = "synthetic-fallback";
+        let decision_key = format!("decision:{digest}");
+        let sol_key = format!("sol:{digest}");
+        for (key, judge) in [
+            (decision_key.as_str(), Judge::Decision),
+            (sol_key.as_str(), Judge::Sol),
+        ] {
+            gate.add_permits(1);
+            switched
+                .start_judgment(&run, &case, &account, (key, judge), inputs(3), &clock)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while completed(&case, key).is_none() {
+                    switched
+                        .collect_judgments(&run, &mut case, &clock)
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let decision = completed(&case, &decision_key).unwrap();
+        assert_eq!(decision["provider_unavailable"], true);
+        assert_eq!(decision["validation"], "WITHHELD_UNAVAILABLE");
+        let sol = completed(&case, &sol_key).unwrap();
+        assert_eq!(sol["sol_asked"], true);
+        let assessment = crate::engine::Assessment {
+            bank: account.bank.clone(),
+            account: account.account_id.clone(),
+            key: digest.into(),
+            tier: crate::engine::AssessmentTier::Suspected,
+            model_involved: validated(Some(sol), "involved"),
+            decision_involved: validated(Some(decision), "involved"),
+            sol_asked: sol["sol_asked"] == true,
+            decision_fallback: decision["provider_unavailable"] == true && sol["sol_asked"] == true,
+            independent_signals: 1,
+        };
+        assert!(super::super::fraud::can_confirm(&assessment, false, true));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(!case.record.to_string().contains("synthetic-private-claim"));
         provider.abort();
     }

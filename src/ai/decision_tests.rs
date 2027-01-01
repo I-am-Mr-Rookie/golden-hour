@@ -87,7 +87,7 @@ fn form(verdict: &str, confidence: f64, cite: f64) -> Value {
             "reason": {"choice": if verdict == "honest" {"ordinary_activity"} else {"trace_and_independent_signals"}},
             "ev_trace": {"noul": cite}, "ev_history": {"noul": 0.49},
         },
-        "usage": {"prompt_tokens": 101, "completion_tokens": 400, "cost": 0.05},
+        "usage": {"prompt_tokens": 101, "completion_tokens": 400, "cost": 0.0000101},
     })
 }
 
@@ -310,6 +310,9 @@ async fn decision_cannot_spend_past_the_run_limit(pool: PgPool) {
 async fn decision_timeout_or_error_falls_back_without_retry(pool: PgPool) {
     for (status, delay) in [
         (StatusCode::OK, Duration::from_secs(8)),
+        (StatusCode::UNAUTHORIZED, Duration::ZERO),
+        (StatusCode::PAYMENT_REQUIRED, Duration::ZERO),
+        (StatusCode::TOO_MANY_REQUESTS, Duration::ZERO),
         (StatusCode::SERVICE_UNAVAILABLE, Duration::ZERO),
     ] {
         let (mut ai, base, hits) = endpoints(
@@ -339,7 +342,58 @@ async fn decision_timeout_or_error_falls_back_without_retry(pool: PgPool) {
     }
     let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_provider_calls WHERE outcome = 'failed' AND usage->>'provider' = 'openrouter'")
         .fetch_one(&pool).await.unwrap();
-    assert_eq!(failed, 2);
+    assert_eq!(failed, 5);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "needs isolated PostgreSQL"]
+async fn decision_total_cap_across_callers_falls_back_to_sol(pool: PgPool) {
+    let (mut ai, base, hits) = endpoints(
+        pool.clone(),
+        (StatusCode::OK, form("honest", 0.9, 0.9)),
+        Duration::ZERO,
+        assessment(0.9, &["trace"]),
+    )
+    .await;
+    ai.configure_synthetic_decision(&base);
+    let first = ai.judge(SCOPE, &Claim::default(), &evidence()).await;
+    assert_eq!(first.value.disposition, Disposition::Honest);
+    let initial: i64 =
+        sqlx::query_scalar("SELECT micros FROM ai_spend WHERE kind='decision_total'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(initial, 11);
+    sqlx::query("UPDATE ai_spend SET micros=1500000 WHERE kind='decision_total'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scope = BudgetScope {
+        caller: "another-caller",
+        run: "another-run",
+    };
+    let denied = ai
+        .decision_judge(scope, &Claim::default(), &evidence())
+        .await
+        .unwrap();
+    assert_eq!(denied.reason, "AI spend limit reached");
+    assert!(denied.usage.is_none());
+    let fallback = ai.judge(scope, &Claim::default(), &evidence()).await;
+    assert_eq!(fallback.value.disposition, Disposition::Involved);
+    assert_eq!(fallback.usage.unwrap().model, "gpt-6.2-sol");
+    assert_eq!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.0)
+            .collect::<Vec<_>>(),
+        ["decision", "sol"]
+    );
+    let total: i64 = sqlx::query_scalar("SELECT micros FROM ai_spend WHERE kind='decision_total'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total, 1_500_000);
 }
 
 #[sqlx::test(migrations = "./migrations")]

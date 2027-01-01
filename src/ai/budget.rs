@@ -7,6 +7,7 @@ const PRE_MAX: i64 = 15_000_000;
 const JUDGING_MAX: i64 = 25_000_000;
 const RUN_MAX: i64 = 1_500_000;
 const META_MAX: i64 = 40_000_000;
+pub(super) const DECISION_MAX: i64 = 1_500_000;
 const JUDGING_START: i64 = 1_798_797_600;
 
 #[derive(Clone, Copy)]
@@ -68,6 +69,7 @@ struct Bucket<'a> {
 pub(super) enum Wallet {
     OpenAi,
     Meta,
+    OpenRouter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +112,7 @@ fn buckets(caps: Caps, scope: BudgetScope<'_>, at: i64) -> [Bucket<'_>; 4] {
 }
 
 pub(super) struct Hold<'a> {
-    buckets: [Option<Bucket<'a>>; 4],
+    buckets: [Option<Bucket<'a>>; 5],
     pub(super) micros: i64,
 }
 
@@ -141,7 +143,20 @@ async fn reserve_at<'a>(
 ) -> Result<Result<Hold<'a>, Denied>, AiError> {
     let [phase, day, caller, run] = buckets(caps, scope, now);
     let buckets = match wallet {
-        Wallet::OpenAi => [Some(phase), Some(day), Some(caller), Some(run)],
+        Wallet::OpenAi => [Some(phase), Some(day), Some(caller), Some(run), None],
+        Wallet::OpenRouter => [
+            Some(phase),
+            Some(day),
+            Some(caller),
+            Some(run),
+            Some(Bucket {
+                kind: "decision_total",
+                window: 0,
+                subject: "",
+                // Reserve the final microdollar as a terminal marker for an unexpected provider overage.
+                limit: DECISION_MAX - 1,
+            }),
+        ],
         Wallet::Meta => [
             Some(Bucket {
                 kind: "meta_total",
@@ -151,6 +166,7 @@ async fn reserve_at<'a>(
             }),
             None,
             Some(caller),
+            None,
             None,
         ],
     };
@@ -222,13 +238,16 @@ impl Hold<'_> {
         let mut tx = pool.begin().await.map_err(settle_error)?;
         for bucket in self.buckets.into_iter().flatten().filter(|_| delta != 0) {
             let row = sqlx::query(
-                "UPDATE ai_spend SET micros = micros + $4
+                "UPDATE ai_spend SET micros = CASE
+                    WHEN kind = 'decision_total' AND ($4 > 0 OR micros = $5) THEN $5
+                    ELSE micros + $4 END
                  WHERE kind = $1 AND bucket = $2 AND subject = $3",
             )
             .bind(bucket.kind)
             .bind(bucket.window)
             .bind(bucket.subject)
             .bind(delta)
+            .bind(DECISION_MAX)
             .execute(&mut *tx)
             .await
             .map_err(settle_error)?;

@@ -223,10 +223,10 @@ impl AiClient {
         if size > MAX_TEXT {
             return Err(AiError::new("AI input or schema invalid"));
         }
-        // Use the same paid primary wallet, including its phase, day, caller and run caps.
+        // The decision wallet has its own cumulative cap as well as the shared caller and run limits.
         let input = size as i64 + 2048;
         let hold = self
-            .hold(scope, Wallet::OpenAi, model, input, 0, 0)
+            .hold(scope, Wallet::OpenRouter, model, input, 0, 0)
             .await?
             .map_err(|_| AiError::new("AI spend limit reached"))?;
         let started = Instant::now();
@@ -257,9 +257,19 @@ impl AiClient {
                 let reported = envelope.get_mut("usage").ok_or_else(invalid)?.take();
                 let tokens: decision::Tokens =
                     serde_json::from_value(reported).map_err(|_| invalid())?;
-                let cost = model
+                let computed = model
                     .cost(tokens.prompt_tokens, tokens.completion_tokens, 0)
-                    .ok_or_else(|| AiError::new("AI did not return valid usage"))?;
+                    .ok_or_else(invalid)?;
+                let cost = match tokens.cost {
+                    None => computed,
+                    Some(cost) => {
+                        let micros = (cost * 1_000_000.0).ceil();
+                        if !(0.0..i64::MAX as f64).contains(&micros) || cost < 0.0 {
+                            return Err(invalid());
+                        }
+                        computed.max(micros as i64)
+                    }
+                };
                 usage.input_tokens = tokens.prompt_tokens;
                 usage.output_tokens = tokens.completion_tokens;
                 usage.cost_microusd = cost;
@@ -303,6 +313,7 @@ impl AiClient {
                 "openai_judging": self.caps.judge,
                 "caller_daily": self.caps.caller,
                 "meta_total": self.caps.meta,
+                "decision_total": self.decision.as_ref().map(|_| budget::DECISION_MAX),
             },
             "judging_start_unix": self.caps.judge_at,
         })

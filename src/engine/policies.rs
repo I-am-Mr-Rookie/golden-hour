@@ -331,6 +331,7 @@ impl Engine {
             return Ok(());
         }
         let mut selected = None;
+        let mut decision_hold = None;
         for (rule, temporary) in [
             (rules.permanent.as_ref(), false),
             (rules.temporary.as_ref(), true),
@@ -338,7 +339,22 @@ impl Engine {
             let Some(rule) = rule else {
                 continue;
             };
-            if !fraud::can_freeze(assessment, temporary, rules.temporary.is_some(), true) {
+            if !fraud::can_freeze(
+                assessment,
+                temporary,
+                rules.temporary.is_some(),
+                true,
+                self.decision_required,
+            ) {
+                if assessment.requires_decision(self.decision_required) && !temporary {
+                    decision_hold = Some(
+                        if !assessment.decision_involved || assessment.independent_signals == 0 {
+                            "A permanent freeze needs a sure decision-model verdict and an independent bank signal."
+                        } else {
+                            "A permanent freeze needs a Sol review of the same evidence."
+                        },
+                    );
+                }
                 continue;
             }
             let renewal = temporary && !own_holds.is_empty();
@@ -352,8 +368,16 @@ impl Engine {
             let Some(amount) = rule.rule.next_amount(available, accepted > 0) else {
                 continue;
             };
-            let unsure = !temporary && rules.temporary.is_some() && !assessment.model_involved;
+            let unsure = !temporary
+                && (assessment.requires_decision(self.decision_required)
+                    || rules.temporary.is_some())
+                && !assessment.model_involved;
             if unsure && !can_undo(run, case, account, trace_ids, amount, rules).await? {
+                if assessment.requires_decision(self.decision_required) {
+                    decision_hold = Some(
+                        "Sol did not corroborate involvement and no enforceable release path is available.",
+                    );
+                }
                 continue;
             }
             let required = rule.rule.requirements(amount);
@@ -389,6 +413,7 @@ impl Engine {
             break;
         }
         if let Some((basis, amount, evidence, temporary, minutes, renewal, unsure)) = selected {
+            let needs_decision = assessment.requires_decision(self.decision_required);
             let channel = rules.channel.as_ref().map(|r| r.rule.name.as_str());
             // The key is the bank-affecting intent, not the observation time.
             let observed = if temporary {
@@ -425,7 +450,9 @@ impl Engine {
                 "GUARD",
                 "The guard queued a freeze",
                 "QUEUED",
-                if unsure {
+                if unsure && needs_decision {
+                    UNSURE_SOL_ESCALATION
+                } else if unsure {
                     UNSURE_ESCALATION
                 } else {
                     "Current trace, balance and required evidence support the requested amount."
@@ -438,7 +465,9 @@ impl Engine {
                 && !assessment.model_involved
                 && rules.temporary.is_none()
                 && rules.permanent.is_some();
-            let reason = if model_limited {
+            let reason = if let Some(reason) = decision_hold {
+                reason
+            } else if model_limited {
                 let model_key = format!("model:{assessment_key}");
                 let judgment = case.record["steps"]
                     .as_array()
@@ -545,12 +574,18 @@ impl Engine {
             if renewable {
                 reviews.push((id, bank, "WATCHING", "Replacement can be checked once after expiry; existing held funds cannot be locked twice."));
             }
-            let Some(assessment) = assessment.filter(|a| fraud::can_confirm(a, true)) else {
+            let Some(assessment) =
+                assessment.filter(|a| fraud::can_confirm(a, true, self.decision_required))
+            else {
                 reviews.push((
                     id,
                     bank,
                     "HELD",
-                    "Confirmation needs at least one independent signal with verified corroboration, or two signals with a safe undo path.",
+                    if self.decision_required {
+                        "Confirmation needs a sure decision-model verdict, an independent bank signal and a Sol review of the same evidence."
+                    } else {
+                        "Confirmation needs at least one independent signal with verified corroboration, or two signals with a safe undo path."
+                    },
                 ));
                 continue;
             };
@@ -629,7 +664,9 @@ impl Engine {
             );
             queue(run, case, bank, &purpose, json!({"type":"CONFIRM_FREEZE","freeze_id":id,
                 "account_id":account.account_id,"basis":rule.basis,"evidence":proof.ids,"amount":amount,"assessment":assessment.key})).await?;
-            let reason = if unsure {
+            let reason = if unsure && assessment.requires_decision(self.decision_required) {
+                UNSURE_SOL_ESCALATION
+            } else if unsure {
                 UNSURE_ESCALATION
             } else if real.kind == "TEMPORARY"
                 && fraud::credible_expiry(
@@ -644,9 +681,9 @@ impl Engine {
             };
             reviews.push((id, bank, "QUEUED", reason));
         }
-        let unsure = reviews
-            .iter()
-            .any(|(_, _, result, reason)| *result == "QUEUED" && *reason == UNSURE_ESCALATION);
+        let unsure = reviews.iter().any(|(_, _, result, reason)| {
+            *result == "QUEUED" && matches!(*reason, UNSURE_ESCALATION | UNSURE_SOL_ESCALATION)
+        });
         let reviews = reviews
             .into_iter()
             .map(|(id, bank, result, reason)| (id.to_owned(), bank.to_owned(), result, reason))
@@ -756,11 +793,17 @@ impl Engine {
                     return Ok(false);
                 };
                 let reversible = !temporary
-                    && rules.temporary.is_some()
+                    && (assessment.requires_decision(self.decision_required)
+                        || rules.temporary.is_some())
                     && !assessment.model_involved
                     && can_undo(run, case, &account, &trace, amount, &rules).await?;
-                if !fraud::can_freeze(assessment, temporary, rules.temporary.is_some(), reversible)
-                {
+                if !fraud::can_freeze(
+                    assessment,
+                    temporary,
+                    rules.temporary.is_some(),
+                    reversible,
+                    self.decision_required,
+                ) {
                     return Ok(false);
                 }
                 if temporary
@@ -845,7 +888,7 @@ impl Engine {
                 };
                 let reversible = !assessment.model_involved
                     && can_undo(run, case, &account, &trace, amount, &rules).await?;
-                if !fraud::can_confirm(assessment, reversible) {
+                if !fraud::can_confirm(assessment, reversible, self.decision_required) {
                     return Ok(false);
                 }
                 let Some(rule) = rules.confirm else {
@@ -955,8 +998,11 @@ impl Engine {
                 assessment.filter(|_| matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE"))
             {
                 let veto: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM engine_judgments
-                    WHERE case_id=$1 AND evidence_key=$2 AND result->>'validation'='VALIDATED' AND result->>'verdict'='honest')")
-                    .bind(&case.id).bind(&assessment.key).fetch_one(&run.city.pool).await?;
+                    WHERE case_id=$1
+                      AND (evidence_key=$2 OR ($3 AND evidence_key IN ('decision:'||$2, 'sol:'||$2)))
+                      AND result->>'validation'='VALIDATED' AND result->>'verdict'='honest')")
+                    .bind(&case.id).bind(&assessment.key).bind(self.decision_required)
+                    .fetch_one(&run.city.pool).await?;
                 if veto {
                     return Ok(false);
                 }
@@ -969,6 +1015,7 @@ impl Engine {
 }
 
 const UNSURE_ESCALATION: &str = "Unsure: two independent signals and an enforceable release rule support this reversible request.";
+const UNSURE_SOL_ESCALATION: &str = "Unsure: Sol did not corroborate involvement. The decision model and a bank signal support a request that the bank's release rule can undo.";
 
 async fn can_undo(
     run: &CityRun,

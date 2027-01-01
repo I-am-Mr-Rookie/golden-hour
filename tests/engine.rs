@@ -396,6 +396,14 @@ enum FraudCase {
     TransientWatch,
     MissingStory,
     MalformedAction,
+    DecisionPromote,
+    DecisionOff,
+    DecisionDual,
+    DecisionUnsureRelease,
+    DecisionUnsureNoRelease,
+    DecisionHonest,
+    DecisionOutage,
+    DecisionUnclear,
     TwoSignals,
     StudentFee,
     NoRelease,
@@ -507,6 +515,14 @@ invented_cases! {
     missing_story_requests_amount_and_time_without_blocking_second_case: MissingStory, "SUSPECTED", None, 0;
     malformed_action_does_not_stop_the_next_queued_action: MalformedAction, "UNCERTAIN", None, 0;
     transient_lookup_retries_and_only_success_consumes_watch_expiry: TransientWatch, "SUSPECTED", None, 0;
+    decision_model_promotes_uncertain_only_to_a_temporary_hold: DecisionPromote, "UNCERTAIN", None, 0;
+    decision_model_result_is_ignored_when_switch_is_unset: DecisionOff, "UNCERTAIN", None, 0;
+    permanent_decision_without_undo_requires_both_models: DecisionDual, "SUSPECTED", None, 0;
+    unsure_sol_allows_permanent_only_when_release_is_available: DecisionUnsureRelease, "SUSPECTED", None, 0;
+    unsure_sol_without_release_does_not_permanently_freeze: DecisionUnsureNoRelease, "SUSPECTED", None, 0;
+    honest_sol_vetoes_permanent_even_when_release_is_available: DecisionHonest, "SUSPECTED", None, 0;
+    unavailable_decision_model_preserves_sol_only_permanent_path: DecisionOutage, "SUSPECTED", None, 0;
+    an_unclear_decision_is_not_a_provider_outage: DecisionUnclear, "SUSPECTED", None, 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -529,6 +545,15 @@ async fn varied_fraud_fixture(
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cases_opened = Arc::new(AtomicUsize::new(0));
     let lookup = Arc::new(AtomicUsize::new(0));
+    let dual_review = matches!(
+        scenario,
+        FraudCase::DecisionDual
+            | FraudCase::DecisionUnsureRelease
+            | FraudCase::DecisionUnsureNoRelease
+            | FraudCase::DecisionHonest
+            | FraudCase::DecisionOutage
+            | FraudCase::DecisionUnclear
+    );
     let captures = (
         posted.clone(),
         cleared.clone(),
@@ -606,6 +631,7 @@ async fn varied_fraud_fixture(
                 (200, json!({"account_id":"DW-source","bank":"DOEL","type":"PERSONAL","opened":"2038-01-01",
                     "view":"FULL","customer_id":"sandbox-caller","owner":"Synthetic","phone":"","balance":100,"monthly":[],"freezes":[],
                     "sim_changed":match scenario {
+                        _ if dual_review => Some("2041-05-01T09:00:00Z"),
                         FraudCase::CallerSimSwap | FraudCase::SimShop | FraudCase::Renewable | FraudCase::NoRenewal => Some("2041-05-01T09:00:00Z"),
                         FraudCase::FalseEarlySim => Some("2041-03-01T09:00:00Z"), _ => None,
                     }}))
@@ -638,7 +664,9 @@ async fn varied_fraud_fixture(
     let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
     sqlx::query("INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready) VALUES(true,$1,$2,repeat('0',64),true)")
         .bind(&url).bind("fraud-sandbox").execute(&pool).await.unwrap();
-    let rule = if matches!(scenario, FraudCase::PassThrough | FraudCase::MissingStory) {
+    let rule = if dual_review
+        || matches!(scenario, FraudCase::PassThrough | FraudCase::MissingStory)
+    {
         json!({"permanent":{"quote":"Trace required for a permanent freeze.","rule":{"evidence":["TRACE"],
             "additional":[],"split":"ONE_PER_CASE_ACCOUNT"}}})
     } else if scenario == FraudCase::Statement {
@@ -674,7 +702,11 @@ async fn varied_fraud_fixture(
     }
     if matches!(
         scenario,
-        FraudCase::FastOutflow | FraudCase::TwoSignals | FraudCase::StudentFee
+        FraudCase::FastOutflow
+            | FraudCase::TwoSignals
+            | FraudCase::StudentFee
+            | FraudCase::DecisionUnsureRelease
+            | FraudCase::DecisionHonest
     ) {
         card["extraction"]["release"] = json!({"quote":"Release requires the account check.",
             "rule":{"evidence":["ACCOUNT_CHECK"],"conditions":[]}});
@@ -686,21 +718,23 @@ async fn varied_fraud_fixture(
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let start = || {
-        Process(
-            Command::new(env!("CARGO_BIN_EXE_golden-hour"))
-                .env(
-                    "DATABASE_URL",
-                    pool.connect_options().to_url_lossy().as_str(),
-                )
-                .env("CITY_URL", &url)
-                .env("CITY_KEY", "synthetic-local-only")
-                .env("CITY_INSTANCE", "fraud-sandbox")
-                .env("PORT", port.to_string())
-                .env_remove("OPENAI_API_KEY")
-                .env_remove("META_API_KEY")
-                .spawn()
-                .unwrap(),
+        let mut app = Command::new(env!("CARGO_BIN_EXE_golden-hour"));
+        app.env(
+            "DATABASE_URL",
+            pool.connect_options().to_url_lossy().as_str(),
         )
+        .env("CITY_URL", &url)
+        .env("CITY_KEY", "synthetic-local-only")
+        .env("CITY_INSTANCE", "fraud-sandbox")
+        .env("PORT", port.to_string())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("META_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("AI_DECISION_MODEL");
+        if dual_review || scenario == FraudCase::DecisionPromote {
+            app.env("AI_DECISION_MODEL", "google/gemini-decision-2");
+        }
+        Process(app.spawn().unwrap())
     };
     let mut process = start();
     let client = reqwest::Client::new();
@@ -1171,6 +1205,121 @@ async fn varied_fraud_fixture(
                     .any(|a| a["info"] == "TRANSACTION_ID" && a["message_id"] == "sandbox-second")
         })
         .await;
+    }
+    if dual_review
+        || matches!(
+            scenario,
+            FraudCase::DecisionPromote | FraudCase::DecisionOff
+        )
+    {
+        // Inject only the sanitized output that a loopback judge would persist.
+        let emit = |requested: String, verdict: &'static str, sol_asked: bool| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = lock_run(&pool).await;
+                let unavailable = verdict == "unavailable";
+                sqlx::query("INSERT INTO engine_judgments(case_id,evidence_key,bank,requested_at,result)
+                    SELECT id,$1,'BCB',$2,$3 FROM engine_cases")
+                    .bind(requested).bind(CITY_NOW)
+                    .bind(json!({"validation":if unavailable {"WITHHELD_UNAVAILABLE"} else {"VALIDATED"},
+                        "verdict":verdict,"confidence":0.99,
+                        "outcome":verdict.to_ascii_uppercase(),"reason":"Stand-in judgment against verified records.",
+                        "citations":["current_trace","account_activity"],"sol_asked":sol_asked,
+                        "provider_unavailable":unavailable}))
+                    .execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE engine_cases SET dirty=true")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        let assessed_after = |job: String| {
+            let pool = pool.clone();
+            async move {
+                within(|| {
+                    let job = job.clone();
+                    let pool = pool.clone();
+                    async move {
+                        sqlx::query_scalar::<_,bool>("SELECT NOT dirty AND EXISTS (SELECT 1
+                            FROM jsonb_array_elements(state->'record'->'steps') step WHERE step->>'key'=$1) FROM engine_cases")
+                            .bind(job).fetch_one(&pool).await.unwrap_or(false)
+                    }
+                }).await;
+            }
+        };
+        let decision = format!("decision:{before}");
+        let decision_verdict = match scenario {
+            FraudCase::DecisionOutage => "unavailable",
+            FraudCase::DecisionUnclear => "unclear",
+            _ => "involved",
+        };
+        emit(decision.clone(), decision_verdict, false).await;
+        assessed_after(format!("model:{decision}")).await;
+        if dual_review {
+            assert!(
+                !posted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["type"] == "REQUEST_FREEZE")
+            );
+            let sol = format!("sol:{before}");
+            let verdict = match scenario {
+                FraudCase::DecisionDual
+                | FraudCase::DecisionOutage
+                | FraudCase::DecisionUnclear => "involved",
+                FraudCase::DecisionHonest => "honest",
+                _ => "unclear",
+            };
+            emit(sol.clone(), verdict, true).await;
+            assessed_after(format!("model:{sol}")).await;
+        }
+        if let Some(tier) = match scenario {
+            FraudCase::DecisionOff => Some("UNCERTAIN"),
+            FraudCase::DecisionHonest => Some("HONEST"),
+            FraudCase::DecisionUnsureNoRelease | FraudCase::DecisionUnclear => Some("SUSPECTED"),
+            _ => None,
+        } {
+            assert_eq!(assessment().await.unwrap().flatten().as_deref(), Some(tier));
+            let queued_freezes: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(queued_freezes, 0);
+        } else {
+            within(|| async {
+                posted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["type"] == "REQUEST_FREEZE" && a["amount"] == 100)
+            })
+            .await;
+            let temporary: bool = sqlx::query_scalar("SELECT (request->>'temporary')::boolean FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(temporary, scenario == FraudCase::DecisionPromote);
+            if temporary {
+                assert_eq!(
+                    assessment().await.unwrap().flatten().as_deref(),
+                    Some("SUSPECTED")
+                );
+            }
+            if scenario == FraudCase::DecisionUnsureRelease {
+                let marked: bool = sqlx::query_scalar(
+                    "SELECT state->'record'->>'unsure'='true'
+                    AND EXISTS (SELECT 1 FROM jsonb_array_elements(state->'record'->'steps') s
+                        WHERE s->>'result'='QUEUED' AND s->>'reason' LIKE 'Unsure: Sol%')
+                    FROM engine_cases",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(marked);
+            }
+        }
     }
     if scenario == FraudCase::MalformedAction {
         let mut tx = lock_run(&pool).await;
