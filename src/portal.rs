@@ -6,7 +6,7 @@ mod records;
 use std::{env, sync::Arc};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Path, Request, State,
         rejection::{JsonRejection, PathRejection},
@@ -23,6 +23,16 @@ pub use auth::bootstrap;
 #[cfg(test)]
 pub(crate) use auth::seed_user;
 pub use records::store_documents;
+
+/// Sanitized configuration status from the AI client, never provider responses.
+#[derive(Clone)]
+pub struct AiStatus(Arc<Value>);
+
+impl AiStatus {
+    pub fn new(status: Value) -> Self {
+        Self(Arc::new(status))
+    }
+}
 
 pub fn router(pool: PgPool) -> Router {
     router_for_origin(pool, env::var("PORTAL_ORIGIN").ok())
@@ -43,6 +53,7 @@ pub(crate) fn router_for_origin(pool: PgPool, origin: Option<String>) -> Router 
         .route("/me", get(auth::me))
         .route("/logout", post(auth::logout))
         .route("/banks", get(auth::banks))
+        .route("/ai/status", get(ai_status))
         .route("/banks/{id}", patch(auth::change_status))
         .route("/event-failures", get(auth::event_failures))
         .route("/cases", get(records::cases))
@@ -66,6 +77,19 @@ pub(crate) fn router_for_origin(pool: PgPool, origin: Option<String>) -> Router 
         .layer(middleware::from_fn_with_state(origins, protect))
         .with_state(pool);
     Router::new().nest("/api", api)
+}
+
+async fn ai_status(
+    session: auth::Session,
+    status: Option<Extension<AiStatus>>,
+) -> Result<Response, Error> {
+    session.user.admin()?;
+    let Extension(AiStatus(status)) = status.ok_or(Error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AI_STATUS_UNAVAILABLE",
+        "AI configuration status is not available.",
+    ))?;
+    Ok(Json(status.as_ref()).into_response())
 }
 
 fn configured_origin(origin: &str) -> bool {

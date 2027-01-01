@@ -41,7 +41,7 @@ impl User {
         self.scope()?.ok_or(Error::FORBIDDEN)
     }
 
-    fn admin(&self) -> Result<(), Error> {
+    pub(super) fn admin(&self) -> Result<(), Error> {
         if self.scope()?.is_some() {
             return Err(Error::FORBIDDEN);
         }

@@ -65,6 +65,19 @@ async fn serve() -> Result<(), &'static str> {
         return hydrate::run(&city, &pool).await;
     }
     portal::bootstrap(&pool).await?;
+    let (ai, ai_status) = match ai::AiClient::from_env(pool.clone()) {
+        Ok(ai) => {
+            let status = ai.status();
+            (Some(ai), status)
+        }
+        Err(error) => {
+            eprintln!("Golden Hour: AI unavailable: {}", error.reason);
+            (
+                None,
+                serde_json::json!({"enabled":false,"reason":error.reason}),
+            )
+        }
+    };
     let state = State {
         pool: pool.clone(),
         source,
@@ -83,7 +96,7 @@ async fn serve() -> Result<(), &'static str> {
         }
     });
     tokio::spawn(replay::worker(city.clone()));
-    tokio::spawn(runtime::worker(city, engine::Engine::new(pool.clone())));
+    tokio::spawn(runtime::worker(city, engine::Engine::new(pool.clone(), ai)));
     let ready = move || {
         let city = readiness_city.clone();
         async move {
@@ -95,7 +108,7 @@ async fn serve() -> Result<(), &'static str> {
         }
     };
     let app = intake::router(state)
-        .merge(portal::router(pool))
+        .merge(portal::router(pool).layer(axum::Extension(portal::AiStatus::new(ai_status))))
         .route("/readyz", axum::routing::get(ready));
     axum::serve(listener, app)
         .await

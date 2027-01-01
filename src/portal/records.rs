@@ -170,6 +170,9 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
                     "cost_usd",
                 ],
             );
+            if let Some(count) = entry.get("repeat_count").filter(|value| value.is_u64()) {
+                step.insert("repeat_count".into(), count.clone());
+            }
             for key in ["documents", "evidence"] {
                 step.insert(
                     key.into(),

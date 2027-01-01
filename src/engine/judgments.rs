@@ -230,13 +230,13 @@ mod tests {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let provider = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        let mut engine = Engine::new(pool.clone());
-        engine.ai = Some(Arc::new(AiClient::synthetic(
+        let ai = AiClient::synthetic(
             pool.clone(),
             format!("{url}/v1/responses").parse().unwrap(),
             reqwest::header::HeaderValue::from_static("Bearer synthetic"),
             None,
-        )));
+        );
+        let engine = Engine::new(pool.clone(), Some(ai.clone()));
         let city = CityClient::new(
             pool,
             Source {
@@ -332,8 +332,7 @@ mod tests {
             assert_eq!(case.record["steps"][index]["result"], expected);
             assert!(case.record["steps"][index]["usage"]["input_tokens"].is_number());
         }
-        let mut restarted = Engine::new(city.pool.clone());
-        restarted.ai = engine.ai.clone();
+        let restarted = Engine::new(city.pool.clone(), Some(ai));
         restarted
             .start_judgment(&run, &case, "SYN", "revised", inputs(1), &clock)
             .await

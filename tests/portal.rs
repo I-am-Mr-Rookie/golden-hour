@@ -114,6 +114,7 @@ async fn unauthenticated_reads_and_cross_origin_writes_are_denied_before_storage
     for path in [
         "/api/me",
         "/api/banks",
+        "/api/ai/status",
         "/api/cases",
         "/api/cases/sample",
         "/api/notices",
@@ -210,9 +211,36 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     portal::seed_user(&pool, &two_email, &password, Some("OHB"))
         .await
         .unwrap();
-    let app = portal::router_for_origin(pool.clone(), Some(ORIGIN.into()));
+    let configured = json!({
+        "enabled": true,
+        "primary": {"provider": "openai", "small_model": "fixture-small", "strong_model": null, "mode": "official"},
+        "backup": {"provider": "meta", "model": "fixture-backup"}
+    });
+    let unwired = portal::router_for_origin(pool.clone(), Some(ORIGIN.into()));
+    let app = unwired
+        .clone()
+        .layer(axum::Extension(portal::AiStatus::new(configured.clone())));
     let admin = Client::sign_in(&app, "/api/login", creds(&admin_email)).await;
+    assert_eq!(
+        admin.payload("GET", "/api/ai/status", Value::Null).await,
+        configured
+    );
+    let missing = Client {
+        app: &unwired,
+        session: admin.session.clone(),
+    };
+    missing
+        .status(
+            Code::SERVICE_UNAVAILABLE,
+            "GET",
+            "/api/ai/status",
+            Value::Null,
+        )
+        .await;
     let other = Client::sign_in(&app, "/api/login", creds(&two_email)).await;
+    other
+        .status(Code::FORBIDDEN, "GET", "/api/ai/status", Value::Null)
+        .await;
     let anonymous = Client::new(&app);
     let signup = |i| {
         anonymous.request(
@@ -235,7 +263,7 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     .await;
     let me = first.payload("GET", "/api/me", Value::Null).await;
     assert_eq!(me["status"], "pending");
-    for path in ["/api/cases", "/api/documents"] {
+    for path in ["/api/cases", "/api/documents", "/api/ai/status"] {
         first
             .status(Code::FORBIDDEN, "GET", path, Value::Null)
             .await;
@@ -310,7 +338,7 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
         "id":shared,"run":"temporary-fixture","status":"OPEN","stolen":42,"frozen":12,
         "banks":["DOEL","OHB"],"llm_cost_usd":0.5,"linked":[own,hidden],
         "callers":[{"bank":"DOEL","name":"Synthetic reporter"},{"bank":"OHB","name":tag}],
-        "steps":[{"bank":"DOEL","title":"Own step","input_tokens":5,"output_tokens":2,"cached_tokens":1,"estimated":true,"cost_usd":0.1,"evidence":["synthetic-evidence",{"private":tag}]},{"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED","title":tag,"reason":tag,"cost_usd":0.4}],
+        "steps":[{"bank":"DOEL","title":"Own step","input_tokens":5,"output_tokens":2,"cached_tokens":1,"estimated":true,"cost_usd":0.1,"repeat_count":3,"evidence":["synthetic-evidence",{"private":tag}]},{"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED","title":tag,"reason":tag,"cost_usd":0.4,"repeat_count":tag}],
         "money":[{"from_bank":"DOEL","to_bank":"OHB","from":"own-endpoint","to":tag,"amount":42,"at":"08:00","ref":tag}],
         "freezes":[{"bank":"OHB","account":tag,"id":tag,"amount":12,"status":"ACTIVE","basis":tag}],
         "unrecognized":tag
@@ -337,6 +365,9 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     assert_eq!(details["steps"][0]["output_tokens"], 2);
     assert_eq!(details["steps"][0]["cached_tokens"], 1);
     assert_eq!(details["steps"][0]["estimated"], true);
+    assert_eq!(details["steps"][0]["repeat_count"], 3);
+    let admin_details = admin.payload("GET", &case, Value::Null).await;
+    assert!(admin_details["steps"][1].get("repeat_count").is_none());
     assert_eq!(
         details["steps"][0]["evidence"],
         json!(["synthetic-evidence"])

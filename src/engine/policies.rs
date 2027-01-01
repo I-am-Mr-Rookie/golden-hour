@@ -554,7 +554,7 @@ impl Engine {
                 ));
                 continue;
             };
-            let Some(rule) = rules.confirm.filter(|_| !rules.blocked) else {
+            let Some(rule) = rules.confirm.as_ref().filter(|_| !rules.blocked) else {
                 reviews.push((
                     id,
                     bank,
@@ -767,8 +767,8 @@ impl Engine {
                 {
                     return Ok(false);
                 }
-                if let Some(previous) = request["renewal_of"].as_str() {
-                    if !temporary
+                if let Some(previous) = request["renewal_of"].as_str()
+                    && (!temporary
                         || !rule.rule.renewable
                         || !case.record["freezes"]
                             .as_array()
@@ -779,10 +779,9 @@ impl Engine {
                                     && row["bank"] == bank
                                     && row["account"] == account_id
                                     && row["status"] == "LAPSED"
-                            })
-                    {
-                        return Ok(false);
-                    }
+                            }))
+                {
+                    return Ok(false);
                 }
                 let history = history.ok_or(Error::InvalidResponse)?;
                 if history.account_id != account.account_id

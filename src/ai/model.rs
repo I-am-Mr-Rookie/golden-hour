@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use super::budget::{self, Caps, positive};
+use super::budget::{self, Caps, Denied, Wallet, positive};
 use super::transport::{Provider, RetryCause, http};
 use super::{AiError, BudgetScope, Metered, ModelTier, Usage, env_text};
 
@@ -161,6 +161,27 @@ impl AiClient {
         })
     }
 
+    pub fn status(&self) -> Value {
+        json!({
+            "enabled": true,
+            "primary": {
+                "provider": "openai",
+                "mode": if self.primary.benchmark.is_some() { "benchmark" } else { "official" },
+                "small_model": self.small.id,
+                "strong_model": self.strong.as_ref().map(|model| &model.id),
+            },
+            "backup": self.backup.as_ref().map(|(_, model)| json!({"provider":"meta","model":model.id})),
+            "limits_microusd": {
+                "openai_run": self.caps.run,
+                "openai_pre": self.caps.pre,
+                "openai_judging": self.caps.judge,
+                "caller_daily": self.caps.caller,
+                "meta_total": self.caps.meta,
+            },
+            "judging_start_unix": self.caps.judge_at,
+        })
+    }
+
     pub async fn structured<T: DeserializeOwned>(
         &self,
         scope: BudgetScope<'_>,
@@ -248,55 +269,11 @@ impl AiClient {
         tier: ModelTier,
         request: &Request,
     ) -> Result<Metered<T>, AiError> {
-        let mut chosen = None;
-        if tier == ModelTier::Strong
-            && let Some(model) = &self.strong
-        {
-            chosen = self
-                .hold(
-                    scope,
-                    model,
-                    request.input_bound(model),
-                    request.output,
-                    STRONG_HEADROOM,
-                )
-                .await?
-                .map(|(hold, input)| (model, hold, input));
-        }
-        let routing_down = tier == ModelTier::Strong && chosen.is_none();
-        let (model, hold, input) = match chosen {
-            Some(chosen) => chosen,
-            None => {
-                let (hold, input) = self
-                    .hold(
-                        scope,
-                        &self.small,
-                        request.input_bound(&self.small),
-                        request.output,
-                        0,
-                    )
-                    .await?
-                    .ok_or_else(|| AiError::new("AI spend limit reached"))?;
-                (&self.small, hold, input)
-            }
-        };
         let generation_timeout = request.document.then_some(DOCUMENT_ATTEMPT_TIMEOUT);
-        let primary = self
-            .attempt(
-                &self.primary,
-                request.body(model, tier == ModelTier::Strong && !routing_down),
-                Reservation {
-                    model,
-                    hold,
-                    input,
-                    output: request.output,
-                    routed_down: routing_down,
-                },
-                None,
-                generation_timeout,
-            )
-            .await;
-        let primary = match primary {
+        let primary = match self
+            .primary_attempt(scope, tier, request, generation_timeout)
+            .await
+        {
             Ok(answer) => return Ok(answer),
             Err(err) => err,
         };
@@ -315,10 +292,10 @@ impl AiClient {
         } else {
             request.input_bound(model)
         };
-        let (hold, input) = self
-            .hold(scope, model, input, request.output, 0)
+        let hold = self
+            .hold(scope, Wallet::Meta, model, input, request.output, 0)
             .await
-            .and_then(|reserved| reserved.ok_or_else(|| AiError::new("AI spend limit reached")))
+            .and_then(|reserved| reserved.map_err(|_| AiError::new("AI spend limit reached")))
             .map_err(|mut err| {
                 err.usage = primary.error.usage;
                 err
@@ -331,13 +308,68 @@ impl AiClient {
                 hold,
                 input,
                 output: request.output,
-                routed_down: routing_down,
+                routed_down: tier == ModelTier::Strong,
             },
             Some(cause.label()),
             generation_timeout,
         )
         .await
         .map_err(|err| *err.error)
+    }
+
+    async fn primary_attempt<T: DeserializeOwned>(
+        &self,
+        scope: BudgetScope<'_>,
+        tier: ModelTier,
+        request: &Request,
+        generation_timeout: Option<Duration>,
+    ) -> Result<Metered<T>, AttemptError> {
+        let mut chosen = None;
+        if tier == ModelTier::Strong
+            && let Some(model) = &self.strong
+        {
+            chosen = self
+                .hold(
+                    scope,
+                    Wallet::OpenAi,
+                    model,
+                    request.input_bound(model),
+                    request.output,
+                    STRONG_HEADROOM,
+                )
+                .await?
+                .ok()
+                .map(|hold| (model, hold, request.input_bound(model)));
+        }
+        let routing_down = tier == ModelTier::Strong && chosen.is_none();
+        let (model, hold, input) = match chosen {
+            Some(chosen) => chosen,
+            None => {
+                let input = request.input_bound(&self.small);
+                let hold = self
+                    .hold(scope, Wallet::OpenAi, &self.small, input, request.output, 0)
+                    .await?
+                    .map_err(|denial| AttemptError {
+                        error: Box::new(AiError::new("AI spend limit reached")),
+                        fallback: (denial == Denied::Provider).then_some(RetryCause::OpenAiCap),
+                    })?;
+                (&self.small, hold, input)
+            }
+        };
+        self.attempt(
+            &self.primary,
+            request.body(model, tier == ModelTier::Strong && !routing_down),
+            Reservation {
+                model,
+                hold,
+                input,
+                output: request.output,
+                routed_down: routing_down,
+            },
+            None,
+            generation_timeout,
+        )
+        .await
     }
 
     async fn count_pdf(
@@ -444,21 +476,21 @@ impl AiClient {
     async fn hold<'a>(
         &self,
         scope: BudgetScope<'a>,
+        wallet: Wallet,
         model: &Model,
         input: i64,
         output: i64,
         headroom: i64,
-    ) -> Result<Option<(budget::Hold<'a>, i64)>, AiError> {
+    ) -> Result<Result<budget::Hold<'a>, Denied>, AiError> {
         let cost = model
             .cost(input, output, 0)
             .ok_or_else(|| AiError::new("Invalid AI reservation cost"))?;
         tokio::time::timeout(
             BUDGET_TIMEOUT,
-            budget::reserve(&self.pool, self.caps, scope, cost, headroom),
+            budget::reserve(&self.pool, self.caps, scope, wallet, cost, headroom),
         )
         .await
         .map_err(|_| AiError::new("AI budget reservation timed out"))?
-        .map(|hold| hold.map(|hold| (hold, input)))
     }
 }
 

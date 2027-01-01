@@ -22,8 +22,8 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub(crate) fn new(pool: PgPool) -> Self {
-        let ai = AiClient::from_env(pool.clone()).ok().map(Arc::new);
+    pub(crate) fn new(pool: PgPool, ai: Option<AiClient>) -> Self {
+        let ai = ai.map(Arc::new);
         Self {
             ai,
             policies: policies::Policies::new(pool),
