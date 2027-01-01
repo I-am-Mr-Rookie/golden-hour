@@ -5,7 +5,6 @@ Golden Hour helps Byte City bank officers trace stolen transfers, protect uninvo
 - Desk: [golden-hour.rookiecoders.tech](https://golden-hour.rookiecoders.tech)
 - City event callback: `https://web-production-870a95f1.up.railway.app/events`
 - Deployed version: the tip of `main`. Judge access is provided separately.
-- Rejected alternative: we ran an optional Gemini decision model live on `test-1` and `test-2`. It froze no honest account, but both known thefts stayed missed and the cost did not fall, so it is switched off.
 
 ## Architecture
 
@@ -20,8 +19,8 @@ One Rust/Axum service accepts City webhooks, runs background replay and case pro
 1. **Intake.** Authenticate `POST /events`; journal valid events before acknowledgment. Deduplicate by source, run and sequence number. Replay requests fill gaps using the last contiguous cursor.
 2. **Luna reader.** Read caller text and permitted attachments as untrusted evidence. Check extracted references against the inputs; a claim is not proof.
 3. **Link and verify.** Check ownership, locate the claimed transfer in bank records and connect related cases that share a verified receiving account.
-4. **Trace and score.** Attribute funds in a run-scoped FIFO ledger across splits, merges and cash-out. Use independent signals such as rapid pass-through and prior dealings; ordinary activity can weigh against a hold.
-5. **Judge ambiguity.** GPT-6.2 Sol reviews eligible unclear cases and cites observed evidence. With `AI_DECISION_MODEL` set, OpenRouter Gemini Decision 2 can also assess eligible cases; its promotion is limited to a temporary hold, and a validated Sol honest finding vetoes it. Unavailable or inconclusive reviews are not permission to act.
+4. **Trace and score.** Attribute funds in a run-scoped FIFO ledger across splits, merges and cash-out. Use independent signals such as rapid pass-through, an unusually large first-time credit, or money arriving straight from an account already rated involved. Shops and earlier dealings weigh against a hold.
+5. **Judge ambiguity.** GPT-6.2 Sol reviews eligible unclear cases and cites observed evidence. With `AI_DECISION_MODEL` set, OpenRouter Gemini Decision 2 can also assess eligible cases; its promotion is limited to a temporary hold, and a validated Sol honest finding vetoes it. An unavailable review is never permission for a permanent freeze of an unclear account. If Sol completes its review but stays unsure, a permanent freeze needs two independent signals and a bank release rule. An honest answer from Sol blocks that path at any confidence.
 6. **Resolve rules.** Pick the approved card by bank, effective date and precedence. The background `RULE_CHANGE` queue checks live documents and holds affected decisions while a change is unresolved.
 7. **Guard the money.** Rust checks rule authority, evidence, recoverable funds and available balance. Confirmation and release have their own proof requirements. Models cannot issue commands.
 8. **Execute once per intent.** Persist the intent and idempotency key before sending the City write. Reuse that key on retry and reconcile ambiguous results rather than issuing a new action.
@@ -29,6 +28,27 @@ One Rust/Axum service accepts City webhooks, runs background replay and case pro
 10. **Answer safely.** Ground Bangla or English answers in permitted bank notices and verified facts. A non-owner gets a generic response; there is no disclosure of another customer's case.
 11. **Keep AI failures bounded.** OpenAI is primary. Configured Meta Muse backup is eligible for supported provider failures or a provider-specific cap, not missing evidence, invalid output or an exhausted overall budget. Unavailable AI never bypasses the Rust guard.
 12. **Project the case.** The desk shows the decision, evidence, money map and result. An approved bank sees its own case details and only redacted cross-bank legs; an administrator can inspect the broader record.
+
+### Choices and what we rejected
+
+| We chose | Instead of | Why |
+|---|---|---|
+| AI reads and gives an opinion, code moves money | An AI agent that calls the bank API itself | A caller can lie or hide instructions in a message. One wrong sentence must not move money. |
+| Code settles clear accounts, GPT-6.2 Sol judges only unclear ones | Asking a strong model about every account | Lower cost, and the same input gives the same answer in clear cases. |
+| GPT-6.2 Sol as the judge | Claude Sonnet 5.6 | On 12 invented thefts Sol found 11 and Sonnet 8. Neither accused any of 28 honest accounts. |
+| Strict acceptance of Sol's answers | Also accepting its less certain answers | The looser filter accused 5 of 16 honest sellers in fresh invented cases. |
+| No fast decision model in front of Sol | Gemini Decision 2, tried live on `test-1` and `test-2` | It froze no honest account, but both known thefts stayed missed and the cost did not fall. |
+| No model of our own | A [tree model trained on invented cases](experiments/own-model/README.md) | Good on known tricks, but it flagged 27.6% of honest accounts on new ones. |
+| One Rust service and one PostgreSQL database | Separate services with a queue | One place for the event log, the action keys and the records, so a restart continues from one saved state. |
+| A bank sees its own customers, and only redacted legs at other banks | Full shared cases | An officer needs to know that money moved on, not who the other bank's customer is. The server filters this. |
+
+These are small tests on cases we invented. They guided our choices, they are not accuracy claims.
+
+### Known limits
+
+- **One warning sign is not enough.** Without a validated `involved` finding from Sol, such an account stays unsure and is not frozen for good. In `test-4` this cost one victim 130,000 Tk. We accept that to protect honest people.
+- **A freeze on two signals is not lifted automatically.** Our first assessment of that account was not honest, so bank staff must release it under the bank's release rule.
+- **We do not compare a recipient's wording with the records.** Where a release rule asks for a statement, we require it and check ownership and records separately.
 
 ## Stop, restart and recover
 
