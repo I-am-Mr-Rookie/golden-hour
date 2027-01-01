@@ -1,12 +1,17 @@
 use std::env;
+#[path = "security.rs"]
+mod security;
+use axum::response::Response;
+pub(super) use security::*;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
-    Json,
-    extract::{FromRequestParts, State, rejection::JsonRejection},
+    Extension, Json,
+    extract::{ConnectInfo, FromRequestParts, State, rejection::JsonRejection},
     http::{HeaderMap, header, request::Parts},
     response::IntoResponse,
 };
+use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,6 +28,9 @@ static HASH_SLOTS: Semaphore = Semaphore::const_new(2);
 pub(super) struct User {
     #[serde(skip)]
     id: i64,
+    #[serde(skip)]
+    #[sqlx(default)]
+    recent: bool,
     role: String,
     pub(super) bank: Option<String>,
     status: String,
@@ -30,6 +38,16 @@ pub(super) struct User {
 }
 
 impl User {
+    pub(super) fn fresh(&self) -> Result<(), Error> {
+        if !self.recent {
+            return Err(Error(
+                axum::http::StatusCode::FORBIDDEN,
+                "REAUTH_REQUIRED",
+                "Sign out and sign in again to continue.",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn scope(&self) -> Result<Option<&str>, Error> {
         if self.status != "approved" {
             return Err(Error::FORBIDDEN);
@@ -52,6 +70,7 @@ impl User {
 pub(super) struct Session {
     pub(super) tx: Transaction<'static, Postgres>,
     pub(super) user: User,
+    token: [u8; 32],
 }
 
 impl FromRequestParts<PgPool> for Session {
@@ -62,16 +81,20 @@ impl FromRequestParts<PgPool> for Session {
         let mut tx = pool.begin().await?;
         // A status change waits for already authorized reads and writes to finish.
         let user = sqlx::query_as(
-            "SELECT u.id, u.role, u.bank, u.status, u.email FROM portal_users u
+            "SELECT u.id, u.role, u.bank, u.status, u.email, s.created_at > now() - interval '5 minutes' AS recent FROM portal_users u
              JOIN portal_sessions s ON s.user_id = u.id
-             WHERE s.token_hash = $1 AND s.expires_at > now() AND u.status <> 'suspended'
+             WHERE s.token_hash = $1 AND s.expires_at > now() AND s.last_active > now() - interval '15 minutes' AND u.status <> 'suspended'
              FOR SHARE OF u",
         )
         .bind(hash.as_slice())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::LOGIN)?;
-        Ok(Self { tx, user })
+        Ok(Self {
+            tx,
+            user,
+            token: hash,
+        })
     }
 }
 
@@ -173,7 +196,10 @@ fn email(value: &str) -> Result<String, Error> {
 }
 
 fn valid_password(value: &str) -> Result<(), Error> {
-    if !(12..=128).contains(&value.len()) || value.trim().is_empty() {
+    if !(12..=128).contains(&value.len())
+        || value.trim().is_empty()
+        || passwords::analyzer::is_common_password(value.to_lowercase())
+    {
         return Err(Error::INPUT);
     }
     Ok(())
@@ -234,32 +260,43 @@ fn cookie(token: &str, age: i64) -> String {
 async fn issue(
     mut tx: Transaction<'static, Postgres>,
     user: User,
-) -> Result<impl IntoResponse, Error> {
+    headers: &HeaderMap,
+) -> Result<Response, Error> {
+    if let Some(previous) = session_hash(headers) {
+        sqlx::query("DELETE FROM portal_sessions WHERE token_hash = $1")
+            .bind(previous.as_slice())
+            .execute(&mut *tx)
+            .await?;
+    }
+    let token = secret()?;
+    let digest = Sha256::digest(token.as_bytes());
+    sqlx::query("DELETE FROM portal_sessions WHERE expires_at <= now() OR last_active <= now() - interval '15 minutes'")
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO portal_sessions (token_hash, user_id, expires_at, browser) VALUES ($1, $2, now() + $3 * interval '1 second', $4)")
+        .bind(digest.as_slice()).bind(user.id).bind(SESSION_AGE as f64).bind(browser(headers)).execute(&mut *tx).await?;
+    audit(&mut tx, user.id, "Signed in", Some(browser(headers))).await?;
+    tx.commit().await?;
+    Ok((
+        [(header::SET_COOKIE, cookie(&token, SESSION_AGE))],
+        Json(user),
+    )
+        .into_response())
+}
+
+fn secret() -> Result<String, Error> {
     let mut token = String::with_capacity(64);
     let hex = b"0123456789abcdef";
     for byte in random::<32>()? {
         token.push(hex[(byte >> 4) as usize] as char);
         token.push(hex[(byte & 15) as usize] as char);
     }
-    let digest = Sha256::digest(token.as_bytes());
-    sqlx::query("DELETE FROM portal_sessions WHERE expires_at <= now()")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO portal_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + $3 * interval '1 second')")
-        .bind(digest.as_slice())
-        .bind(user.id)
-        .bind(SESSION_AGE as f64)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok((
-        [(header::SET_COOKIE, cookie(&token, SESSION_AGE))],
-        Json(user),
-    ))
+    Ok(token)
 }
 
 pub(super) async fn signup(
     State(pool): State<PgPool>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     payload: Result<Json<Signup>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
     let Signup {
@@ -267,6 +304,7 @@ pub(super) async fn signup(
         email: address,
         password,
     } = input(payload)?;
+    limit(&pool, peer).await?;
     if !bank(&code) {
         return Err(Error::INPUT);
     }
@@ -283,11 +321,12 @@ pub(super) async fn signup(
     .bind(code)
     .fetch_one(&mut *tx)
     .await?;
-    issue(tx, user).await
+    issue(tx, user, &headers).await
 }
 
 pub(super) async fn login(
     State(pool): State<PgPool>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     payload: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
@@ -295,6 +334,7 @@ pub(super) async fn login(
         email: address,
         password,
     } = input(payload)?;
+    limit(&pool, peer).await?;
     let address = email(&address)?;
     if password.is_empty() || password.len() > 128 {
         return Err(Error::LOGIN);
@@ -325,7 +365,14 @@ pub(super) async fn login(
             .map_err(|_| Error::LOGIN)?;
         Ok(hash)
     })
-    .await?;
+    .await;
+    let hash = match hash {
+        Ok(hash) => hash,
+        Err(err) => {
+            sqlx::query("INSERT INTO portal_auth_events(user_id,event,browser) VALUES ((SELECT id FROM portal_users WHERE email=$1),'Failed sign-in',$2)").bind(&address).bind(browser(&headers)).execute(&pool).await?;
+            return Err(err);
+        }
+    };
     let mut tx = pool.begin().await?;
     let user: User = sqlx::query_as(
         "SELECT id, role, bank, status, email FROM portal_users WHERE email = $1 AND password_hash = $2 FOR SHARE",
@@ -338,14 +385,11 @@ pub(super) async fn login(
     if user.status == "suspended" {
         return Err(Error::FORBIDDEN);
     }
-    // Replace just this browser's old session in the same transaction as issuance.
-    if let Some(previous) = session_hash(&headers) {
-        sqlx::query("DELETE FROM portal_sessions WHERE token_hash = $1")
-            .bind(previous.as_slice())
-            .execute(&mut *tx)
-            .await?;
+    if let Some(challenge) = begin_login(&mut tx, &headers, user.id).await? {
+        tx.commit().await?;
+        return Ok(challenge.into_response());
     }
-    issue(tx, user).await
+    issue(tx, user, &headers).await
 }
 
 pub(super) async fn me(session: Session) -> Json<User> {
@@ -357,10 +401,13 @@ pub(super) async fn logout(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     if let Some(hash) = session_hash(&headers) {
-        sqlx::query("DELETE FROM portal_sessions WHERE token_hash = $1")
-            .bind(hash.as_slice())
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "WITH removed AS (DELETE FROM portal_sessions WHERE token_hash = $1 RETURNING user_id)
+            INSERT INTO portal_auth_events(user_id,event) SELECT user_id,'Signed out' FROM removed",
+        )
+        .bind(hash.as_slice())
+        .execute(&pool)
+        .await?;
     }
     Ok(([(header::SET_COOKIE, cookie("", 0))], ok()))
 }
@@ -394,6 +441,7 @@ pub(super) async fn change_status(
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Api<Value> {
     session.user.admin()?;
+    session.user.fresh()?;
     let id = numeric_id(path)?;
     let StatusChange { status } = input(payload)?;
     if !matches!(status.as_str(), "approved" | "suspended") {
@@ -408,7 +456,22 @@ pub(super) async fn change_status(
     .fetch_optional(&mut *session.tx)
     .await?
     .ok_or(Error::MISSING)?;
+    audit(
+        &mut session.tx,
+        id,
+        if status == "suspended" {
+            "Access suspended"
+        } else {
+            "Access approved"
+        },
+        None,
+    )
+    .await?;
     if status == "suspended" {
+        sqlx::query("DELETE FROM portal_challenges WHERE user_id=$1")
+            .bind(id)
+            .execute(&mut *session.tx)
+            .await?;
         sqlx::query("DELETE FROM portal_sessions WHERE user_id = $1")
             .bind(id)
             .execute(&mut *session.tx)

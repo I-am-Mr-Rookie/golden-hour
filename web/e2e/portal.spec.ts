@@ -49,8 +49,9 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
     req.pipe(upstream);
   }).listen(0, "127.0.0.1");
   await once(proxy, "listening");
-  const base =
-    "https://127.0.0.1:" + (proxy.address() as { port: number }).port;
+  const port = (proxy.address() as { port: number }).port;
+  const base = "https://127.0.0.1:" + port;
+  const local = "https://localhost:" + port;
   let child: ReturnType<typeof spawn> | undefined;
   try {
     const binding = docker("port", container, "5432/tcp");
@@ -86,7 +87,7 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
         CITY_INSTANCE: "browser",
         PORT: String(backend),
         DATABASE_URL: "postgres://postgres@" + binding + "/postgres",
-        PORTAL_ORIGIN: base,
+        PORTAL_ORIGIN: base + "," + local,
         ADMIN_EMAIL: "admin@portal.test",
         ADMIN_PASSWORD: pass,
         BCB_EMAIL: "officer@portal.test",
@@ -191,6 +192,87 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
     );
     await page.reload();
     await expect(entry).toBeVisible();
+
+    // Passkey MFA enrollment, sign-in, password recovery preserving MFA, reauth, and inactivity timeout on localhost.
+    await page.setViewportSize({ width: 1366, height: 900 });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2",
+        transport: "internal",
+        hasResidentKey: true,
+        hasUserVerification: true,
+        isUserVerified: true,
+        automaticPresenceSimulation: true,
+      },
+    });
+    await page.goto(local + "/login");
+    await login("admin@portal.test", pass);
+    await expect(page.getByText("Super admin")).toBeVisible();
+    await page.getByText("Account security").click();
+    await page.getByRole("button", { name: "Enable passkey" }).click();
+    await expect(page.getByText("Password and passkey required.")).toBeVisible();
+
+    // Generate single-use recovery code before signing out.
+    await page
+      .getByRole("button", { name: "Generate code and invalidate previous code" })
+      .click();
+    const recoveryCode = (await page.locator(".security code").textContent())!.trim();
+    expect(recoveryCode).toHaveLength(64);
+
+    // Sign out and sign back in: password + passkey second factor succeeds.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(entry).toBeVisible();
+    await login("admin@portal.test", pass);
+    await expect(page.getByText("Super admin")).toBeVisible();
+
+    // Aged session triggers REAUTH_REQUIRED on sensitive actions while staying signed in.
+    docker(
+      "exec",
+      container,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "postgres",
+      "-c",
+      "UPDATE portal_sessions SET created_at = now() - interval '6 minutes'",
+    );
+    await page.getByText("Account security").click();
+    await page
+      .getByRole("button", { name: "Generate code and invalidate previous code" })
+      .click();
+    await expect(page.getByRole("alert")).toContainText(
+      "sign out and sign in again",
+    );
+
+    // 15-minute inactivity timeout logs the user out on reload.
+    docker(
+      "exec",
+      container,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "postgres",
+      "-c",
+      "UPDATE portal_sessions SET last_active = now() - interval '16 minutes'",
+    );
+    await page.reload();
+    await expect(entry).toBeVisible();
+
+    // Password recovery rotates the password while still requiring the enrolled passkey.
+    const nextPass = randomUUID();
+    await page.getByRole("button", { name: "Use recovery code" }).click();
+    await page.getByLabel("Work email").fill("admin@portal.test");
+    await page.getByLabel("Recovery code").fill(recoveryCode);
+    await page.getByLabel("New password", { exact: true }).fill(nextPass);
+    await page.getByRole("button", { name: "Reset password" }).click();
+    await expect(page.getByText("Password changed. Sign in again.")).toBeVisible();
+    await login("admin@portal.test", nextPass);
+    await expect(page.getByText("Super admin")).toBeVisible();
+
     expect(errors).toEqual([]);
     await context.close();
   } finally {

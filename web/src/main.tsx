@@ -11,9 +11,11 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "./style.css";
+import { Security } from "./features/Security";
 import { City } from "./features/City";
 import {
   banks,
+  request,
   currentAccount,
   signIn,
   signOut,
@@ -31,6 +33,8 @@ function message(error: unknown) {
 }
 
 function Login({ enter }: { enter: (account: Account) => void }) {
+  const [recover, reset] = useState(false);
+  const [done, setDone] = useState(false);
   const [show, toggle] = useState(false);
   const [error, report] = useState("");
   const [busy, setBusy] = useState(false);
@@ -43,7 +47,17 @@ function Login({ enter }: { enter: (account: Account) => void }) {
     setBusy(true);
     report("");
     try {
-      enter(await signIn(email.value, password.value));
+      if (recover) {
+        await request("recover", {
+          email: email.value,
+          code: new FormData(form).get("code"),
+          password: password.value,
+        });
+        reset(false);
+        setDone(true);
+        toggle(false);
+        password.value = "";
+      } else enter(await signIn(email.value, password.value));
     } catch (e) {
       report(message(e));
       password.value = "";
@@ -55,8 +69,14 @@ function Login({ enter }: { enter: (account: Account) => void }) {
   return (
     <form className="entry" method="post" onSubmit={submit} aria-busy={busy}>
       <small>SECURE PORTAL</small>
-      <h1>Welcome back</h1>
-      <p>Sign in with your Golden Hour account.</p>
+      <h1>{recover ? "Reset password" : "Welcome back"}</h1>
+      <p>
+        {recover
+          ? "Use your single-use code. An enrolled passkey will still be required."
+          : done
+            ? "Password changed. Sign in again."
+            : "Sign in with your Golden Hour account."}
+      </p>
       <label htmlFor="email">Work email</label>
       <input
         id="email"
@@ -70,14 +90,28 @@ function Login({ enter }: { enter: (account: Account) => void }) {
         maxLength={254}
         readOnly={busy}
       />
-      <label htmlFor="password">Password</label>
+      {recover && (
+        <>
+          <label htmlFor="code">Recovery code</label>
+          <input
+            id="code"
+            name="code"
+            type="password"
+            autoComplete="off"
+            required
+            minLength={64}
+            maxLength={64}
+          />
+        </>
+      )}
+      <label htmlFor="password">{recover ? "New password" : "Password"}</label>
       <div className="pass">
         <input
           id="password"
           name="password"
           type={show ? "text" : "password"}
           placeholder="Enter password"
-          autoComplete="current-password"
+          autoComplete={recover ? "new-password" : "current-password"}
           required
           maxLength={128}
           readOnly={busy}
@@ -97,7 +131,21 @@ function Login({ enter }: { enter: (account: Account) => void }) {
         </div>
       )}
       <button disabled={busy} className="primary" type="submit">
-        {busy ? "Signing in…" : "Sign in"} <ArrowRight size={18} />
+        {busy ? "Please wait…" : recover ? "Reset password" : "Sign in"}{" "}
+        <ArrowRight size={18} />
+      </button>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={(e) => {
+          e.currentTarget.form?.reset();
+          toggle(false);
+          report("");
+          reset(!recover);
+          setDone(false);
+        }}
+      >
+        {recover ? "Back to sign in" : "Use recovery code"}
       </button>
       <footer>
         <LockKeyhole size={14} /> Authorized personnel only
@@ -159,11 +207,24 @@ function Session() {
   }, []);
   useEffect(() => {
     if (!account || leaving) return;
+    let last = 0;
+    function activity(event: Event) {
+      if (!event.isTrusted || document.hidden || Date.now() - last < 15000)
+        return;
+      last = Date.now();
+      void request("activity").catch(() => void refresh());
+    }
+    window.addEventListener("pointerdown", activity);
+    window.addEventListener("keydown", activity);
     const timer = setInterval(() => {
       if (!document.hidden) void refresh();
     }, 15000);
-    return () => clearInterval(timer);
-  }, [account, leaving]);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pointerdown", activity);
+      window.removeEventListener("keydown", activity);
+    };
+  }, [account?.email, leaving]);
 
   async function logout() {
     setLeaving(true);
@@ -205,6 +266,7 @@ function Session() {
           ? "Super admin"
           : "Fraud officer · " + banks[account.bank]}
       </strong>
+      {!pending && <Security key={account.email} />}
       {pending && <p>Your bank access is awaiting approval.</p>}
       {error && (
         <div className="problem" role="alert">

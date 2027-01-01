@@ -274,6 +274,7 @@ pub(super) async fn correct(
     payload: Result<Json<Correction>, JsonRejection>,
 ) -> Api<Value> {
     let bank = session.user.officer()?;
+    session.user.fresh()?;
     let id = route_id(path)?;
     let Correction { reason } = input(payload)?;
     let reason = text(&reason, 2000)?;
@@ -316,6 +317,7 @@ pub(super) async fn add_notice(
     payload: Result<Json<Notice>, JsonRejection>,
 ) -> Api<Value> {
     let bank = session.user.officer()?;
+    session.user.fresh()?;
     let Notice { title, body } = input(payload)?;
     let notice = sqlx::query_scalar::<_, Value>(
         "INSERT INTO notices (bank, title, body) VALUES ($1, $2, $3)
@@ -336,6 +338,7 @@ pub(super) async fn replace_notice(
     payload: Result<Json<Notice>, JsonRejection>,
 ) -> Api<Value> {
     let bank = session.user.officer()?;
+    session.user.fresh()?;
     let id = numeric_id(path)?;
     let Notice { title, body } = input(payload)?;
     let notice = sqlx::query_scalar::<_, Value>(
@@ -355,6 +358,7 @@ pub(super) async fn replace_notice(
 
 pub(super) async fn delete_notice(mut session: Session, path: RouteId) -> Api<Value> {
     let bank = session.user.officer()?;
+    session.user.fresh()?;
     let id = numeric_id(path)?;
     let result = sqlx::query("DELETE FROM notices WHERE id = $1 AND bank = $2")
         .bind(id)

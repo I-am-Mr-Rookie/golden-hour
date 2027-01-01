@@ -97,7 +97,10 @@ async fn serve() -> Result<(), &'static str> {
     let app = intake::router(state)
         .merge(portal::router(pool))
         .route("/readyz", axum::routing::get(ready));
-    axum::serve(listener, app)
-        .await
-        .map_err(|_| "HTTP server stopped")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|_| "HTTP server stopped")
 }

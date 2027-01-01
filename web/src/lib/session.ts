@@ -11,14 +11,25 @@ export const banks: Record<string, string> = {
   SKY: "Skyline Bank",
 };
 
-async function request(
-  path: "me" | "login" | "logout",
-  body?: { email: string; password: string },
+export async function request(
+  path:
+    | "me"
+    | "login"
+    | "logout"
+    | "security"
+    | "recover"
+    | "recovery-code"
+    | "activity"
+    | "revoke"
+    | "passkey/start"
+    | "passkey/finish"
+    | "passkey/login",
+  body?: object,
   signal?: AbortSignal,
 ) {
   const timeout = AbortSignal.timeout(15000);
   const response = await fetch("/api/" + path, {
-    method: path === "me" ? "GET" : "POST",
+    method: path === "me" || path === "security" ? "GET" : "POST",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     credentials: "same-origin",
     mode: "same-origin",
@@ -29,8 +40,22 @@ async function request(
   });
   if (path === "me" && response.status === 401) return null;
   if (!response.ok) {
+    if (
+      response.status === 403 &&
+      path !== "login" &&
+      (await response.json().catch(() => null))?.error === "REAUTH_REQUIRED"
+    )
+      throw new Error(
+        "For security, sign out and sign in again before continuing.",
+      );
+    if (path === "recover" && [400, 401].includes(response.status))
+      throw new Error(
+        "Check your email and code. Choose an uncommon password of 12–128 bytes.",
+      );
     if (response.status === 429)
       throw new Error("Sign-in is busy. Please wait a moment and try again.");
+    if (path === "passkey/login" && [400, 401, 403].includes(response.status))
+      throw new Error("Unable to verify your passkey. Please try again.");
     if (path === "login" && [400, 401, 403].includes(response.status))
       throw new Error(
         "Unable to sign in. Check your details and account access, or try again in a minute.",
@@ -61,13 +86,43 @@ export async function currentAccount(
 }
 
 export async function signIn(email: string, password: string) {
-  await request("login", { email: email.trim(), password });
+  const result = await (await request("login", {
+    email: email.trim(),
+    password,
+  }))!.json();
+  if (result.options) await passkey(result);
   const account = await currentAccount();
   if (!account)
     throw new Error(
       "Could not start a session. Open the HTTPS site and allow its cookies.",
     );
   return account;
+}
+export async function passkey(login?: {
+  id: string;
+  options: { publicKey: PublicKeyCredentialRequestOptionsJSON };
+}) {
+  if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON)
+    throw new Error("Use a browser that supports passkeys.");
+  const { id, options } =
+    login ?? (await (await request("passkey/start"))!.json());
+  const credential = login
+    ? await navigator.credentials.get({
+        publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(
+          options.publicKey,
+        ),
+      })
+    : await navigator.credentials.create({
+        publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(
+          options.publicKey,
+        ),
+      });
+  if (!(credential instanceof PublicKeyCredential))
+    throw new Error("Passkey verification cancelled.");
+  await request(login ? "passkey/login" : "passkey/finish", {
+    id,
+    credential: credential.toJSON(),
+  });
 }
 export async function signOut() {
   await request("logout");
