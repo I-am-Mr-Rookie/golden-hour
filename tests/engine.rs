@@ -381,6 +381,9 @@ enum FraudCase {
     Statement,
     ExpiredWatch,
     TwoSignals,
+    StudentFee,
+    NoRelease,
+    OneSignalConfirmed,
     NewSalary,
     Repayment,
     PurchaseDispute,
@@ -482,6 +485,9 @@ invented_cases! {
     pooled_gift_is_not_two_separate_pass_throughs: GiftPool, "UNCERTAIN", None, 25;
     yearly_fee_from_known_payer_is_not_a_novel_credit: YearlyFee, "HONEST", None, 50;
     one_salary_cashed_out_same_evening_is_not_repeated_pass_through: SalaryCashOut, "UNCERTAIN", None, 45;
+    student_fee_judged_ordinary_releases_and_never_confirms: StudentFee, "INVOLVED", Some(30), 0;
+    two_signals_without_release_route_do_not_confirm: NoRelease, "INVOLVED", Some(30), 0;
+    one_signal_and_validated_involvement_confirm: OneSignalConfirmed, "SUSPECTED", Some(30), 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -555,8 +561,8 @@ async fn varied_fraud_fixture(
                         ]);
                     }
                 }
-                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TwoSignals
-                    | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage) {
+                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TwoSignals | FraudCase::StudentFee
+                    | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage) {
                     history.push(
                         json!({"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":cash,
                         "other_bank":"CASH","other":"CASH"}));
@@ -574,11 +580,14 @@ async fn varied_fraud_fixture(
             } else if path.ends_with("/accounts/BC-target") {
                 (200, json!({"account_id":"BC-target","bank":"BCB",
                     "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop) {"MERCHANT"} else {"PERSONAL"},
-                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::TwoSignals|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
+                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
                         "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
                             {"month":"2040-07","in":30,"out":20,"count":2},
                             {"month":"2040-08","in":45,"out":19,"count":3}
+                        ]) } else if scenario == FraudCase::StudentFee { json!([
+                            {"month":"2041-03","in":10,"out":9,"count":1},
+                            {"month":"2041-04","in":20,"out":18,"count":2}
                         ]) } else { json!([]) },
                         "freezes":if prior_discovered || active.load(Ordering::SeqCst) { vec![hold] } else { vec![] }}),)
             } else if path.ends_with("/freezes/sandbox-hold") {
@@ -619,12 +628,22 @@ async fn varied_fraud_fixture(
         card["extraction"]["temporary"]["rule"]["renewable"] =
             json!(scenario == FraudCase::Renewable);
     }
-    if scenario == FraudCase::TwoSignals {
+    let reviews = matches!(
+        scenario,
+        FraudCase::TwoSignals
+            | FraudCase::StudentFee
+            | FraudCase::NoRelease
+            | FraudCase::OneSignalConfirmed
+    );
+    if reviews {
         card["extraction"]["confirm"] = json!({"quote":"Confirm with trace and signed statement before expiry.",
             "rule":{"evidence":["TRACE","STATEMENT"],"additional":[],"before_expiry":true}});
         card["extraction"]["temporary"]["rule"]["minutes"] = json!(30);
     }
-    if scenario == FraudCase::FastOutflow {
+    if matches!(
+        scenario,
+        FraudCase::FastOutflow | FraudCase::TwoSignals | FraudCase::StudentFee
+    ) {
         card["extraction"]["release"] = json!({"quote":"Release requires the account check.",
             "rule":{"evidence":["ACCOUNT_CHECK"],"conditions":[]}});
     }
@@ -820,7 +839,7 @@ async fn varied_fraud_fixture(
                 .any(|action| action["type"] == "REQUEST_FREEZE")
         );
     }
-    if scenario == FraudCase::TwoSignals {
+    if reviews {
         let receipt_at = "2041-05-01T10:04:00Z";
         let action_id = || {
             sqlx::query_scalar::<_, String>("SELECT city_action FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE' AND state='pending'")
@@ -856,18 +875,94 @@ async fn varied_fraud_fixture(
                 .any(|a| a["type"] == "CONFIRM_FREEZE")
         );
         drop(process);
+        if matches!(
+            scenario,
+            FraudCase::StudentFee | FraudCase::OneSignalConfirmed
+        ) {
+            let decision = if scenario == FraudCase::StudentFee {
+                "honest"
+            } else {
+                "involved"
+            };
+            let mut tx = lock_run(&pool).await;
+            let assessment: Value =
+                sqlx::query_scalar("SELECT state->'assessments'->0 FROM engine_cases")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                assessment["independent_signals"],
+                if scenario == FraudCase::StudentFee {
+                    2
+                } else {
+                    1
+                }
+            );
+            sqlx::query("INSERT INTO engine_judgments(case_id,evidence_key,bank,requested_at,result)
+                SELECT id,$1,'BCB',$2,$3 FROM engine_cases")
+                .bind(assessment["key"].as_str().unwrap()).bind(CITY_NOW)
+                .bind(json!({"validation":"VALIDATED","verdict":decision,"confidence":0.97,"outcome":decision.to_ascii_uppercase(),
+                    "reason":"Synthetic judge used current account records.","citations":["current_trace","account_activity"]}))
+                .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
         process = start();
         within(|| async { send(json!({"run_id":"sandbox-run","n":4,"kind":"CALLER_UPDATE","at":"2041-05-01T10:09:00Z",
             "message_id":"sandbox-message","info":"HOW_IT_HAPPENED","evidence_id":"ST-sandbox","text":"", "attachments":[]}))
             .await.is_ok_and(|r| r.status().is_success()) }).await;
-        within(|| async {
-            posted
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|a| a["type"] == "CONFIRM_FREEZE" && a["freeze_id"] == "sandbox-hold")
-        })
-        .await;
+        match scenario {
+            FraudCase::StudentFee => {
+                within(|| async {
+                    posted
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["type"] == "RELEASE_FREEZE" && a["freeze_id"] == "sandbox-hold")
+                })
+                .await;
+                assert!(
+                    !posted
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["type"] == "CONFIRM_FREEZE")
+                );
+            }
+            FraudCase::NoRelease => {
+                within(|| async {
+                    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM case_records, jsonb_array_elements(record->'steps') AS step
+                        WHERE step->>'kind'='HOLD_REVIEW' AND step->>'result'='HELD' AND step->>'reason' LIKE '%no enforceable undo path%')")
+                        .fetch_one(&pool).await.unwrap()
+                }).await;
+                assert!(
+                    !posted
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["type"] == "CONFIRM_FREEZE")
+                );
+            }
+            _ => {
+                within(|| async {
+                    posted
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["type"] == "CONFIRM_FREEZE" && a["freeze_id"] == "sandbox-hold")
+                })
+                .await;
+                if scenario == FraudCase::TwoSignals {
+                    assert!(
+                        sqlx::query_scalar::<_, bool>(
+                            "SELECT (record->>'unsure')::boolean FROM case_records"
+                        )
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                    );
+                }
+            }
+        }
     }
     if scenario == FraudCase::FastOutflow {
         let action_id = || {

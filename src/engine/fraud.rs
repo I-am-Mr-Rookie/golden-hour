@@ -85,20 +85,21 @@ pub(super) fn can_freeze(
     assessment: &Assessment,
     temporary: bool,
     has_temporary_rule: bool,
+    reversible: bool,
 ) -> bool {
+    if !temporary && has_temporary_rule {
+        return can_confirm(assessment, reversible);
+    }
     match assessment.tier {
         AssessmentTier::Involved => true,
-        AssessmentTier::Suspected => {
-            temporary
-                || assessment.model_involved
-                    && (!has_temporary_rule || assessment.independent_signals >= 2)
-        }
+        AssessmentTier::Suspected => temporary || assessment.model_involved,
         AssessmentTier::Uncertain | AssessmentTier::Honest => false,
     }
 }
 
-pub(super) fn can_confirm(assessment: &Assessment) -> bool {
-    assessment.independent_signals >= 2
+pub(super) fn can_confirm(assessment: &Assessment, reversible: bool) -> bool {
+    (assessment.model_involved && assessment.independent_signals >= 1
+        || reversible && assessment.independent_signals >= 2)
         && matches!(
             assessment.tier,
             AssessmentTier::Involved | AssessmentTier::Suspected
@@ -242,7 +243,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temporary_suspicion_never_falls_through_to_permanent() {
+    fn escalation_requires_a_current_judgment_or_a_safe_undo_path() {
         let mut assessment = Assessment {
             bank: "SYN".into(),
             account: "A".into(),
@@ -252,18 +253,23 @@ mod tests {
             independent_signals: 1,
         };
         assert_eq!(assessment.tier, AssessmentTier::Suspected);
-        assert!(can_freeze(&assessment, true, true));
-        assert!(!can_freeze(&assessment, false, false));
+        assert!(can_freeze(&assessment, true, true, false));
+        assert!(!can_freeze(&assessment, false, false, false));
+        assert!(!can_confirm(&assessment, true));
         assessment.model_involved = true;
-        assert!(!can_freeze(&assessment, false, true));
-        assert!(can_freeze(&assessment, false, false));
-        assert!(!can_confirm(&assessment));
+        assert!(can_freeze(&assessment, false, true, false));
+        assert!(can_freeze(&assessment, false, false, false));
+        assert!(can_confirm(&assessment, false));
         assessment.independent_signals = 2;
-        assert!(can_confirm(&assessment));
-        assert!(can_freeze(&assessment, false, true));
+        assessment.model_involved = false;
+        assert!(can_confirm(&assessment, true));
+        assert!(can_freeze(&assessment, false, true, true));
+        assert!(!can_confirm(&assessment, false));
+        assert!(!can_freeze(&assessment, false, true, false));
         assessment.tier = AssessmentTier::Honest;
-        assert!(!can_confirm(&assessment));
-        assert!(!can_freeze(&assessment, true, true));
+        assert!(!can_confirm(&assessment, true));
+        assert!(!can_freeze(&assessment, false, true, true));
+        assert!(!can_freeze(&assessment, true, true, true));
     }
 
     #[test]

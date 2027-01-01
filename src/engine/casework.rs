@@ -582,7 +582,7 @@ impl Engine {
                 decision["validation"] == "VALIDATED" && decision["verdict"] == "honest"
             });
             if model_veto {
-                tier = AssessmentTier::Uncertain;
+                tier = AssessmentTier::Honest;
                 case.step(&format!("veto:{key}"), &now, bank, "GUARD", "Freeze withheld", "HELD",
                     "The judge cited current bank records consistent with ordinary activity; no new freeze is authorized.", None);
             } else if judge_needed && completed.is_none() && !clock.closing() {
@@ -608,6 +608,9 @@ impl Engine {
             }
             let verdict = tier.label();
             let reason = match tier {
+                AssessmentTier::Honest if model_veto => {
+                    "The validated judge cited current bank records consistent with ordinary activity."
+                }
                 AssessmentTier::Honest => {
                     "Bank records show earlier dealings or protected business activity."
                 }
@@ -810,7 +813,11 @@ impl Engine {
                     id,
                     bank,
                     "HELD",
-                    "Verified ordinary activity; no enforceable release authority was found.",
+                    if row["kind"] == "TEMPORARY" {
+                        "Verified ordinary activity; no enforceable release authority was found, so the hold will not be extended."
+                    } else {
+                        "Verified ordinary activity; no enforceable release authority was found."
+                    },
                 ));
                 continue;
             };
