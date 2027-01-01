@@ -387,6 +387,8 @@ async fn late_replay_uses_independent_city_clocks_and_restart_does_not_act_after
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FraudCase {
     FastOutflow,
+    ZeroRetained,
+    HeldPassThrough,
     VagueBanglish,
     OrdinaryShop,
     PriorFriend,
@@ -538,6 +540,8 @@ invented_cases! {
     unclear_decision_uses_sol_for_permanent_freeze: DecisionUnclear, "SUSPECTED", None, 0;
     unclear_decision_and_unclear_sol_do_not_freeze_permanently: DecisionBothUnclear, "SUSPECTED", None, 0;
     unclear_decision_and_honest_sol_veto_permanent_freeze: DecisionUnclearSolHonest, "SUSPECTED", None, 0;
+    zero_retained_pass_through_skips_judgment: ZeroRetained, "SUSPECTED", None, 0;
+    zero_retained_account_with_temporary_hold_is_judged_and_confirmed: HeldPassThrough, "SUSPECTED", Some(30), 0;
     second_hop_can_be_frozen_after_unclear_sol: UpstreamUnclear, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_unavailable: UpstreamUnavailable, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_interrupted: UpstreamInterrupted, "SUSPECTED", None, 0;
@@ -613,8 +617,9 @@ async fn varied_fraud_fixture(
             let prior_discovered = cleared.load(Ordering::SeqCst);
             let amount = 100 + variation;
             let hold = json!({"freeze_id":"sandbox-hold","account_id":"BC-target","amount":expected.unwrap_or_default(),
-                "kind":"TEMPORARY","status":"ACTIVE","basis":"synthetic-fraud-policy"});
-            let cash = if matches!(scenario, FraudCase::ExpiredWatch | FraudCase::TransientWatch) { amount } else { 70 };
+                "kind":"TEMPORARY","status":if scenario == FraudCase::HeldPassThrough {"UNDER_REVIEW"} else {"ACTIVE"},"basis":"synthetic-fraud-policy"});
+            let cash = if matches!(scenario, FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::ZeroRetained)
+                || scenario == FraudCase::HeldPassThrough && active.load(Ordering::SeqCst) { amount } else { 70 };
             let path = request.uri().path().to_owned();
             let (status, body) = if path.ends_with("/cases") {
                 let n = cases_opened.fetch_add(1, Ordering::SeqCst);
@@ -684,7 +689,8 @@ async fn varied_fraud_fixture(
                         ]);
                     }
                 }
-                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee
+                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ZeroRetained | FraudCase::HeldPassThrough
+                    | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee
                     | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage | FraudCase::RegularSellerWithdrawal) {
                     history.push(
                         json!({"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":cash,
@@ -768,6 +774,7 @@ async fn varied_fraud_fixture(
             | FraudCase::StudentFee
             | FraudCase::NoRelease
             | FraudCase::OneSignalConfirmed
+            | FraudCase::HeldPassThrough
     );
     if reviews {
         card["extraction"]["confirm"] = json!({"quote":"Confirm with trace and signed statement before expiry.",
@@ -793,7 +800,8 @@ async fn varied_fraud_fixture(
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let judge_socket =
-        permanent_review.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        (permanent_review || matches!(scenario, FraudCase::ZeroRetained | FraudCase::HeldPassThrough))
+            .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     let start = |ai_enabled| {
         let mut app = Command::new(env!("CARGO_BIN_EXE_golden-hour"));
         app.env(
@@ -894,6 +902,26 @@ async fn varied_fraud_fixture(
         .fetch_one(&pool)
     };
     let before = key().await.unwrap();
+    if scenario == FraudCase::ZeroRetained {
+        drop(process);
+        sqlx::query("UPDATE engine_cases SET dirty=true")
+            .execute(&pool)
+            .await
+            .unwrap();
+        process = start(true);
+        within(|| async { assessment().await.unwrap().flatten().as_deref() == Some(tier) }).await;
+        let (cash_out, judgments): (i64, i64) = sqlx::query_as(
+            "SELECT (state->'record'->>'cash_out')::bigint,
+                (SELECT count(*) FROM engine_judgments WHERE evidence_key=$1)
+             FROM engine_cases",
+        )
+        .bind(&before)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cash_out, 100);
+        assert_eq!(judgments, 0);
+    }
     if permanent_review {
         let current = |account: &'static str| {
             sqlx::query_scalar::<_, Value>(
@@ -1297,10 +1325,33 @@ async fn varied_fraud_fixture(
                 .execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
         }
-        process = start(false);
+        process = start(scenario == FraudCase::HeldPassThrough);
         within(|| async { send(json!({"run_id":"sandbox-run","n":4,"kind":"CALLER_UPDATE","at":"2041-05-01T10:09:00Z",
             "message_id":"sandbox-message","info":"HOW_IT_HAPPENED","evidence_id":"ST-sandbox","text":"", "attachments":[]}))
             .await.is_ok_and(|r| r.status().is_success()) }).await;
+        if scenario == FraudCase::HeldPassThrough {
+            let judgment = || {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT j.evidence_key FROM engine_judgments j JOIN engine_cases c ON c.id=j.case_id
+                     WHERE j.evidence_key LIKE 'judge:%:BCB:BC-target:%'
+                       AND (c.state->'record'->>'cash_out')::bigint=100 AND NOT c.dirty",
+                )
+                .fetch_optional(&pool)
+            };
+            within(|| async { judgment().await.unwrap().is_some() }).await;
+            let key = judgment().await.unwrap().unwrap();
+            drop(process);
+            let mut tx = lock_run(&pool).await;
+            sqlx::query("UPDATE engine_judgments SET result=$2 WHERE evidence_key=$1")
+                .bind(&key)
+                .bind(json!({"validation":"VALIDATED","verdict":"involved","confidence":0.97,"outcome":"INVOLVED",
+                    "reason":"Synthetic judge used current account records.","citations":["current_trace","account_activity"]}))
+                .execute(&mut *tx).await.unwrap();
+            sqlx::query("UPDATE engine_cases SET dirty=true")
+                .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            process = start(false);
+        }
         match scenario {
             FraudCase::StudentFee => {
                 within(|| async {

@@ -546,6 +546,7 @@ impl Engine {
                 && !fraud::is_business(current)
                 && risk.new_sender_count > 0;
             let judge_needed = !fraud::permanent_active(case, current)
+                && (row.retained > 0 || fraud::active_hold(current, "TEMPORARY"))
                 && self.ai.as_ref().is_some_and(|ai| {
                     if self.decision_required {
                         decision_candidate && ai.decision_enabled()
