@@ -305,7 +305,25 @@ export function Dashboard({
   const fullyFrozenCount = data.cases.filter((c) => c.outcome === "RECOVERED").length;
   const partialCount = data.cases.filter((c) => c.outcome === "PARTIAL").length;
   const otherCount = Math.max(0, data.cases.length - openCount - fullyFrozenCount - partialCount);
-  const recentCases = data.cases.slice(0, 6);
+  const recentCases = [...data.cases]
+    .sort((a, b) => {
+      const aOpenUrgent =
+        (a.status ?? "OPEN") === "OPEN" && Boolean(a.urgent) ? 1 : 0;
+      const bOpenUrgent =
+        (b.status ?? "OPEN") === "OPEN" && Boolean(b.urgent) ? 1 : 0;
+      if (aOpenUrgent !== bOpenUrgent) return bOpenUrgent - aOpenUrgent;
+      const aStolen =
+        typeof a.stolen === "number" && Number.isFinite(a.stolen) ? a.stolen : 0;
+      const bStolen =
+        typeof b.stolen === "number" && Number.isFinite(b.stolen) ? b.stolen : 0;
+      if (aStolen !== bStolen) return bStolen - aStolen;
+      const aFrozen =
+        typeof a.frozen === "number" && Number.isFinite(a.frozen) ? a.frozen : 0;
+      const bFrozen =
+        typeof b.frozen === "number" && Number.isFinite(b.frozen) ? b.frozen : 0;
+      return bFrozen - aFrozen;
+    })
+    .slice(0, 6);
 
   const caseNeedle = caseQuery.trim().toLowerCase();
   const visibleCases = data.cases.filter((c) => {

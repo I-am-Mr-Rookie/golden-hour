@@ -33,35 +33,59 @@ export function AreaChart({
   values: (number | null | undefined)[];
   labels: string[];
 }) {
-  const pts = (values.length >= 2 ? values : [values[0], values[0]]).map(
-    (value) => (typeof value === "number" && Number.isFinite(value) ? value : 0),
+  const pts = values.map((value) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0,
   );
+  const count = pts.length;
   const max = Math.max(...pts, 1);
   const w = 520;
   const h = 160;
-  const padY = 16;
-  const coords = pts.map((v, i) => ({
-    x: (i / (pts.length - 1)) * (w - 8) + 4,
-    y: h - padY - (v / max) * (h - padY * 2),
-  }));
-  const line = coords
-    .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    .join(" ");
-  const area = `${line} L${coords[coords.length - 1].x.toFixed(1)},${h} L${coords[0].x.toFixed(1)},${h} Z`;
+  const padTop = 18;
+  const padBottom = 8;
+  const chartH = h - padTop - padBottom;
+  const slotW = count > 0 ? w / count : w;
+  const barW = Math.min(48, Math.max(16, slotW * 0.56));
+
   return (
     <div className="area-wrap">
-      <svg className="area-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="tr-area" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#e53e1f" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="#e53e1f" stopOpacity="0.01" />
-          </linearGradient>
-        </defs>
-        <path d={area} fill="url(#tr-area)" />
-        <path d={line} fill="none" stroke="#d9381e" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+      <svg className="area-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" role="img" aria-label="Frozen amounts for top cases">
+        {pts.map((v, i) => {
+          const barH = v > 0 ? Math.max(4, (v / max) * chartH) : 2;
+          const x = i * slotW + (slotW - barW) / 2;
+          const y = h - padBottom - barH;
+          const lbl = labels[i] ?? `Case ${i + 1}`;
+          return (
+            <g key={i}>
+              <title>{`${lbl}: ${formatMoney(v)}`}</title>
+              <rect
+                x={x}
+                y={padTop}
+                width={barW}
+                height={chartH}
+                rx={6}
+                fill="#f4f4f5"
+              />
+              <rect
+                x={x}
+                y={y}
+                width={barW}
+                height={barH}
+                rx={6}
+                fill={v > 0 ? "#d9381e" : "#e4e4e7"}
+              />
+            </g>
+          );
+        })}
       </svg>
       {labels.length > 0 && (
-        <div className="area-labels">
+        <div
+          className="area-labels"
+          style={{
+            display: "grid",
+            gridTemplateColumns: `repeat(${labels.length}, minmax(0, 1fr))`,
+            textAlign: "center",
+          }}
+        >
           {labels.map((l, i) => (
             <span key={i} title={l}>{l}</span>
           ))}
