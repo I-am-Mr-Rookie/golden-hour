@@ -374,23 +374,13 @@ impl Engine {
                     || rules.temporary.is_some()
                     || assessment.tier == AssessmentTier::Suspected)
                 && !assessment.model_involved;
-            if unsure {
-                let release = release_proof(run, case, account, trace_ids, amount, rules).await?;
-                if !release
-                    .as_ref()
-                    .is_some_and(|proof| proof.missing.is_empty())
-                {
-                    if let Some(proof) = release {
-                        ask_for_missing(run, case, account, amount, trace_ids, &proof.missing)
-                            .await?;
-                    }
-                    if assessment.requires_decision(self.decision_required) {
-                        decision_hold = Some(
-                            "Sol did not corroborate involvement and no enforceable release path is available.",
-                        );
-                    }
-                    continue;
+            if unsure && !can_undo(rules) {
+                if assessment.requires_decision(self.decision_required) {
+                    decision_hold = Some(
+                        "Sol did not corroborate involvement and no enforceable release path is available.",
+                    );
                 }
+                continue;
             }
             let required = rule.rule.requirements(amount);
             let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
@@ -654,7 +644,7 @@ impl Engine {
             let amount = row["amount"].as_i64().ok_or(Error::InvalidResponse)?;
             let trace = incoming(case, bank, &account.account_id);
             let unsure = !assessment.model_involved;
-            if unsure && !can_undo(run, case, &account, &trace, amount, &rules).await? {
+            if unsure && !can_undo(&rules) {
                 reviews.push(HoldReview::new(row, "HELD", "The judge has not corroborated involvement and the bank provides no enforceable undo path.")?.basis(&rule.basis));
                 continue;
             }
@@ -828,7 +818,7 @@ impl Engine {
                         || rules.temporary.is_some()
                         || assessment.tier == AssessmentTier::Suspected)
                     && !assessment.model_involved
-                    && can_undo(run, case, &account, &trace, amount, &rules).await?;
+                    && can_undo(&rules);
                 if !fraud::can_freeze(
                     assessment,
                     temporary,
@@ -919,7 +909,7 @@ impl Engine {
                     return Ok(false);
                 };
                 let reversible = !assessment.model_involved
-                    && can_undo(run, case, &account, &trace, amount, &rules).await?;
+                    && can_undo(&rules);
                 if !fraud::can_confirm(assessment, reversible, self.decision_required) {
                     return Ok(false);
                 }
@@ -1047,33 +1037,8 @@ impl Engine {
 const UNSURE_ESCALATION: &str = "Unsure: two independent signals and an enforceable release rule support this reversible request.";
 const UNSURE_SOL_ESCALATION: &str = "Unsure: Sol did not corroborate involvement. The decision model and a bank signal support a request that the bank's release rule can undo.";
 
-async fn can_undo(
-    run: &CityRun,
-    case: &Case,
-    account: &Account,
-    trace: &[String],
-    amount: i64,
-    rules: &EffectiveRules,
-) -> Result<bool, Error> {
-    Ok(release_proof(run, case, account, trace, amount, rules)
-        .await?
-        .is_some_and(|proof| proof.missing.is_empty()))
-}
-
-async fn release_proof(
-    run: &CityRun,
-    case: &Case,
-    account: &Account,
-    trace: &[String],
-    amount: i64,
-    rules: &EffectiveRules,
-) -> Result<Option<Proof>, Error> {
-    let Some(release) = rules.release.as_ref().filter(|_| !rules.blocked) else {
-        return Ok(None);
-    };
-    Ok(Some(
-        proof_for(run, case, account, trace, amount, &release.rule.evidence).await?,
-    ))
+fn can_undo(rules: &EffectiveRules) -> bool {
+    rules.release.is_some() && !rules.blocked
 }
 
 fn proof_contains<S: AsRef<str>>(

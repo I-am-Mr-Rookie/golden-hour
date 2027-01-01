@@ -649,6 +649,7 @@ impl Engine {
                 || self.decision_required
                     && judgments::validated(judgments::completed(case, &key), "honest");
             let model_checked = !model_veto
+                && !sol.is_some_and(|data| data["verdict"] == "honest")
                 && (self.ai.is_none()
                     || sol.is_some_and(|data| {
                         matches!(

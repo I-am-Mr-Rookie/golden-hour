@@ -435,6 +435,7 @@ enum FraudCase {
     UpstreamMerchant,
     UpstreamPrior,
     UpstreamHonest,
+    UpstreamHonestUncertain,
     SingleSignalUnclear,
     RegularSellerWithdrawal,
 }
@@ -541,10 +542,11 @@ invented_cases! {
     second_hop_is_not_frozen_when_sol_is_unavailable: UpstreamUnavailable, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_interrupted: UpstreamInterrupted, "SUSPECTED", None, 0;
     second_hop_requires_a_release_rule: UpstreamNoRelease, "SUSPECTED", None, 0;
-    second_hop_requests_missing_release_evidence: UpstreamReleaseNeedsStatement, "SUSPECTED", None, 0;
+    second_hop_does_not_wait_for_release_statement: UpstreamReleaseNeedsStatement, "SUSPECTED", None, 0;
     second_hop_merchant_is_protected: UpstreamMerchant, "UNCERTAIN", None, 0;
     second_hop_with_earlier_dealings_is_protected: UpstreamPrior, "HONEST", None, 0;
     second_hop_validated_honest_sol_blocks_freeze: UpstreamHonest, "SUSPECTED", None, 0;
+    second_hop_uncertain_honest_sol_blocks_freeze: UpstreamHonestUncertain, "SUSPECTED", None, 0;
     permanent_only_single_signal_stays_unfrozen_after_unclear_sol: SingleSignalUnclear, "SUSPECTED", None, 0;
     regular_seller_withdrawing_first_time_buyer_not_permanently_frozen: RegularSellerWithdrawal, "SUSPECTED", None, 0;
 }
@@ -575,6 +577,7 @@ async fn varied_fraud_fixture(
             | FraudCase::UpstreamMerchant
             | FraudCase::UpstreamPrior
             | FraudCase::UpstreamHonest
+            | FraudCase::UpstreamHonestUncertain
     );
     let permanent_review = upstream
         || matches!(
@@ -969,6 +972,9 @@ async fn varied_fraud_fixture(
         if suspect {
             let (verdict, validation, outcome) = match scenario {
                 FraudCase::UpstreamHonest => ("honest", "VALIDATED", "HONEST"),
+                FraudCase::UpstreamHonestUncertain => {
+                    ("honest", "WITHHELD_UNCERTAIN", "WITHHELD_UNCERTAIN")
+                }
                 FraudCase::UpstreamUnavailable => (
                     "unavailable",
                     "WITHHELD_UNAVAILABLE",
@@ -1012,15 +1018,21 @@ async fn varied_fraud_fixture(
             let row = current("BC-target").await.unwrap().unwrap();
             assert_eq!(
                 row["tier"],
-                if verdict == "honest" {
+                if scenario == FraudCase::UpstreamHonest {
                     "HONEST"
                 } else {
                     "SUSPECTED"
                 }
             );
-            assert_eq!(row["model_checked"], validation == "WITHHELD_UNCERTAIN");
+            assert_eq!(
+                row["model_checked"],
+                validation == "WITHHELD_UNCERTAIN" && verdict != "honest"
+            );
         }
-        if scenario == FraudCase::UpstreamUnclear {
+        if matches!(
+            scenario,
+            FraudCase::UpstreamUnclear | FraudCase::UpstreamReleaseNeedsStatement
+        ) {
             within(|| async {
                 posted.lock().unwrap().iter().any(|action| {
                     action["type"] == "REQUEST_FREEZE"
@@ -1049,14 +1061,6 @@ async fn varied_fraud_fixture(
                 })
             );
             assert_eq!(freezes().await.unwrap(), 0);
-            if scenario == FraudCase::UpstreamReleaseNeedsStatement {
-                within(|| async {
-                    posted.lock().unwrap().iter().any(|action| {
-                        action["type"] == "ASK_CALLER" && action["info"] == "HOW_IT_HAPPENED"
-                    })
-                })
-                .await;
-            }
         }
         drop(process);
         server.abort();
