@@ -380,6 +380,9 @@ enum FraudCase {
     CallerSimSwap,
     Statement,
     ExpiredWatch,
+    TransientWatch,
+    MissingStory,
+    MalformedAction,
     TwoSignals,
     StudentFee,
     NoRelease,
@@ -488,6 +491,9 @@ invented_cases! {
     student_fee_judged_ordinary_releases_and_never_confirms: StudentFee, "INVOLVED", Some(30), 0;
     two_signals_without_release_route_do_not_confirm: NoRelease, "INVOLVED", Some(30), 0;
     one_signal_and_validated_involvement_confirm: OneSignalConfirmed, "SUSPECTED", Some(30), 0;
+    missing_story_requests_amount_and_time_without_blocking_second_case: MissingStory, "SUSPECTED", None, 0;
+    malformed_action_does_not_stop_the_next_queued_action: MalformedAction, "UNCERTAIN", None, 0;
+    transient_lookup_retries_and_only_success_consumes_watch_expiry: TransientWatch, "SUSPECTED", None, 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -508,18 +514,27 @@ async fn varied_fraud_fixture(
     let posted = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let captures = (posted.clone(), cleared.clone(), active.clone());
+    let cases_opened = Arc::new(AtomicUsize::new(0));
+    let lookup = Arc::new(AtomicUsize::new(0));
+    let captures = (
+        posted.clone(),
+        cleared.clone(),
+        active.clone(),
+        cases_opened,
+        lookup.clone(),
+    );
     let fixture = Router::new().fallback(move |request: Request| {
-        let (posted, cleared, active) = captures.clone();
+        let (posted, cleared, active, cases_opened, lookup) = captures.clone();
         async move {
             let prior_discovered = cleared.load(Ordering::SeqCst);
             let amount = 100 + variation;
             let hold = json!({"freeze_id":"sandbox-hold","account_id":"BC-target","amount":expected.unwrap_or_default(),
                 "kind":"TEMPORARY","status":"ACTIVE","basis":"synthetic-fraud-policy"});
-            let cash = if scenario == FraudCase::ExpiredWatch { amount } else { 70 };
+            let cash = if matches!(scenario, FraudCase::ExpiredWatch | FraudCase::TransientWatch) { amount } else { 70 };
             let path = request.uri().path().to_owned();
             let (status, body) = if path.ends_with("/cases") {
-                (200, json!({"case_id":"sandbox-case"}))
+                let n = cases_opened.fetch_add(1, Ordering::SeqCst);
+                (200, json!({"case_id":format!("sandbox-case-{n}")}))
             } else if path.ends_with("/actions") {
                 let bytes = axum::body::to_bytes(request.into_body(), 5000).await.unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -530,8 +545,12 @@ async fn varied_fraud_fixture(
             } else if path.ends_with("/inbox") {
                 (200, json!({"events":[]}))
             } else if path.ends_with(&format!("/transfers/{ROOT}")) {
-                (200, json!({"ref":ROOT,"at":TRANSFER_AT,"amount":amount,"memo":"",
-                    "from_account":"DW-source","from_bank":"DOEL","to_account":"BC-target","to_bank":"BCB"}))
+                if scenario == FraudCase::TransientWatch && lookup.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    (503, json!({}))
+                } else {
+                    (200, json!({"ref":ROOT,"at":TRANSFER_AT,"amount":amount,"memo":"",
+                        "from_account":"DW-source","from_bank":"DOEL","to_account":"BC-target","to_bank":"BCB"}))
+                }
             } else if path.ends_with("/transfers/TX-sandbox-cash") {
                 (200,                     json!({"ref":"TX-sandbox-cash","at":OUT_AT,"amount":cash,"memo":"",
                     "from_account":"BC-target","from_bank":"BCB","to_account":"CASH","to_bank":"CASH"}))
@@ -561,7 +580,7 @@ async fn varied_fraud_fixture(
                         ]);
                     }
                 }
-                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TwoSignals | FraudCase::StudentFee
+                if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee
                     | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage) {
                     history.push(
                         json!({"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":cash,
@@ -580,7 +599,7 @@ async fn varied_fraud_fixture(
             } else if path.ends_with("/accounts/BC-target") {
                 (200, json!({"account_id":"BC-target","bank":"BCB",
                     "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop) {"MERCHANT"} else {"PERSONAL"},
-                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
+                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::MissingStory|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
                         "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
                             {"month":"2040-07","in":30,"out":20,"count":2},
@@ -593,7 +612,7 @@ async fn varied_fraud_fixture(
             } else if path.ends_with("/freezes/sandbox-hold") {
                 (200, hold)
             } else if path.ends_with("/sandbox-run") {
-                (200, json!({"run_id":"sandbox-run","status":"RUNNING","at":CITY_NOW,
+                (200, json!({"run_id":"sandbox-run","status":"RUNNING","at":if lookup.load(Ordering::SeqCst) == 3 { "2041-05-01T10:07:00Z" } else { CITY_NOW },
                     "ends_at":"2041-05-01T11:00:00Z","messages":[],"cases":[]}))
             } else {
                 (404, json!({"code":"NOT_FOUND"}))
@@ -606,7 +625,7 @@ async fn varied_fraud_fixture(
     let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
     sqlx::query("INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready) VALUES(true,$1,$2,repeat('0',64),true)")
         .bind(&url).bind("fraud-sandbox").execute(&pool).await.unwrap();
-    let rule = if scenario == FraudCase::PassThrough {
+    let rule = if matches!(scenario, FraudCase::PassThrough | FraudCase::MissingStory) {
         json!({"permanent":{"quote":"Trace required for a permanent freeze.","rule":{"evidence":["TRACE"],
             "additional":[],"split":"ONE_PER_CASE_ACCOUNT"}}})
     } else if scenario == FraudCase::Statement {
@@ -680,9 +699,10 @@ async fn varied_fraud_fixture(
             .send()
     };
     within(|| async { send(json!({"run_id":"sandbox-run","n":1,"kind":"RUN_STARTED","at":"2041-05-01T10:00:00Z",
-        "starts_at":"2041-05-01T10:00:00Z","ends_at":"2041-05-01T11:00:00Z","seconds_per_minute":9}))
+        "starts_at":"2041-05-01T10:00:00Z","ends_at":"2041-05-01T11:00:00Z","seconds_per_minute":if scenario == FraudCase::TransientWatch {60} else {9}}))
         .await.is_ok_and(|result|result.status().is_success()) }).await;
     let text = match (scenario, variation) {
+        (FraudCase::MissingStory, _) => "",
         (FraudCase::VagueBanglish | FraudCase::RapidCrossLanguage, 0 | 40)
         | (FraudCase::CallerSimSwap, 50) => "Bhai amar taka nai, ki hoilo?",
         (FraudCase::RapidCrossLanguage | FraudCase::CallerSimSwap, _) if variation != 0 => {
@@ -1087,10 +1107,88 @@ async fn varied_fraud_fixture(
             }
         );
     }
-    if scenario == FraudCase::ExpiredWatch {
+    if scenario == FraudCase::MissingStory {
+        assert!(send(json!({"run_id":"sandbox-run","n":3,"kind":"MESSAGE","at":CITY_NOW,"id":"sandbox-second",
+            "bank":"DOEL","customer":{"id":"sandbox-other","name":"Synthetic","accounts":[]},
+            "text":"I cannot find the transaction reference.","attachments":[],"transfer_ref":null}))
+            .await.unwrap().status().is_success());
+        within(|| async {
+            let sent = posted.lock().unwrap();
+            sent.iter()
+                .any(|a| a["info"] == "AMOUNT_AND_TIME" && a["message_id"] == "sandbox-message")
+                && sent
+                    .iter()
+                    .any(|a| a["info"] == "TRANSACTION_ID" && a["message_id"] == "sandbox-second")
+        })
+        .await;
+    }
+    if scenario == FraudCase::MalformedAction {
+        let mut tx = lock_run(&pool).await;
+        for (purpose, action) in [
+            ("poison", json!({"type":"ASK_CALLER","info":"INVALID"})),
+            (
+                "missing-type",
+                json!({"info":"TRANSACTION_ID","message_id":"sandbox-message"}),
+            ),
+            (
+                "recipient",
+                json!({"type":"ASK_CALLER","info":"RECIPIENT","message_id":"sandbox-message"}),
+            ),
+            (
+                "source",
+                json!({"type":"ASK_CALLER","info":"SOURCE_OF_MONEY","message_id":"sandbox-message"}),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO engine_actions(case_id,purpose,bank,request)
+                SELECT id,$1,'DOEL',$2 FROM engine_cases",
+            )
+            .bind(purpose)
+            .bind(action)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        within(|| async {
+            let sent = posted.lock().unwrap();
+            sent.iter().any(|a| a["info"] == "RECIPIENT")
+                && sent.iter().any(|a| a["info"] == "SOURCE_OF_MONEY")
+        })
+        .await;
+        let aborted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_actions
+            WHERE purpose IN ('poison','missing-type') AND state='done' AND city_action IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(aborted, 2);
+    }
+    if matches!(
+        scenario,
+        FraudCase::ExpiredWatch | FraudCase::TransientWatch
+    ) {
+        if scenario == FraudCase::TransientWatch {
+            lookup.store(1, Ordering::SeqCst);
+        }
         sqlx::query("INSERT INTO engine_actions(case_id,purpose,bank,request,state,summary)
             SELECT id,'expired-fixture','BCB','{\"type\":\"WATCH_ACCOUNT\",\"account_id\":\"BC-target\"}','done',
             '{\"ends_at\":\"2041-05-01T10:03:00Z\"}' FROM engine_cases").execute(&pool).await.unwrap();
+        if scenario == FraudCase::TransientWatch {
+            within(|| async {
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM case_records,
+                    jsonb_array_elements(record->'steps') step WHERE step->>'key'='investigation-unavailable')")
+                    .fetch_one(&pool).await.unwrap()
+            }).await;
+            let (scheduled, consumed): (bool, bool) = sqlx::query_as("SELECT
+                COALESCE((c.state->>'next_judge_review')::timestamptz >= '2041-05-01T10:05:00Z'::timestamptz,false),
+                a.summary ? 'expiry_checked' FROM engine_cases c JOIN engine_actions a ON c.id=a.case_id
+                WHERE a.purpose='expired-fixture'").fetch_one(&pool).await.unwrap();
+            assert!(!consumed, "failed lookup must not consume the watch expiry");
+            assert!(scheduled, "failed lookup must schedule a City-time retry");
+            lookup.store(3, Ordering::SeqCst);
+        }
         within(|| async {
             sqlx::query_scalar::<_, bool>(
                 "SELECT summary->>'expiry_checked'='true'
@@ -1101,6 +1199,7 @@ async fn varied_fraud_fixture(
             .unwrap_or(false)
         })
         .await;
+        assert_eq!(assessment().await.unwrap().flatten().as_deref(), Some(tier));
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM engine_actions WHERE request->>'type'='WATCH_ACCOUNT'"

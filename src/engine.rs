@@ -186,7 +186,9 @@ impl Engine {
         }
         let near_end = clock.closing();
         let pending: Vec<Value> = sqlx::query_scalar(
-            "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed AND EXISTS (
+            "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed
+                 AND (state->>'next_judge_review' IS NULL OR (state->>'next_judge_review')::timestamptz <= $3::timestamptz)
+                 AND EXISTS (
                  SELECT 1 FROM engine_actions a WHERE a.case_id=engine_cases.id AND request->>'type'='WATCH_ACCOUNT'
                  AND summary->>'expiry_checked' IS NULL
                  AND summary->>'ends_at' IS NOT NULL AND (summary->>'ends_at')::timestamptz <= $3::timestamptz
@@ -202,12 +204,14 @@ impl Engine {
                 break;
             }
             let mut case = Case::decode(raw)?;
-            if clock.closing() && !case.closed {
-                self.collect_judgments(run, &mut case, clock).await?;
-                self.finish(run, &mut case, clock).await?;
-            } else if !clock.closing()
-                && let Err(error) = self.investigate(run, &mut case, clock).await
-            {
+            if clock.closing() {
+                if !case.closed {
+                    self.collect_judgments(run, &mut case, clock).await?;
+                    self.finish(run, &mut case, clock).await?;
+                }
+                continue;
+            }
+            if let Err(error) = self.investigate(run, &mut case, clock).await {
                 if matches!(error, Error::Storage) {
                     return Err(error);
                 }
@@ -222,7 +226,10 @@ impl Engine {
                     None,
                 );
                 case.assessments.clear();
+                case.next_judge_review =
+                    Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
                 case.save(run, false).await?;
+                continue;
             }
             sqlx::query("UPDATE engine_actions SET summary=summary || '{\"expiry_checked\":true}'::jsonb
                 WHERE case_id=$1 AND request->>'type'='WATCH_ACCOUNT' AND summary->>'expiry_checked' IS NULL

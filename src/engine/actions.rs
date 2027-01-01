@@ -75,6 +75,23 @@ impl Engine {
             let intent = format!("engine-action:{}", action.id);
             let mut case = Case::decode(action.case_state.clone())?;
             let request = &action.request;
+            let evidence: Vec<&str> = request["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let Ok(payload) = to_city(request, &evidence) else {
+                self.abort_action(
+                    run,
+                    &action,
+                    &mut case,
+                    clock,
+                    "The queued request is invalid.",
+                )
+                .await?;
+                continue;
+            };
             let kind = string(request, "type")?;
             if dirty && request.get("assessment").is_some() {
                 continue;
@@ -131,13 +148,6 @@ impl Engine {
                     }
                 }
             }
-            let evidence: Vec<&str> = request["evidence"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let payload = to_city(request, &evidence)?;
             if clock.ended_before_write(run).await? || clock.closing() {
                 break;
             }
@@ -253,7 +263,7 @@ impl Engine {
             &format!("action:{}:held", action.id),
             &clock.at.to_rfc3339(),
             &action.bank,
-            string(&action.request, "type")?,
+            action.request["type"].as_str().unwrap_or("ACTION"),
             "The guard withheld the request",
             "HELD",
             reason,
@@ -469,6 +479,9 @@ fn to_city<'a>(request: &'a Value, evidence: &'a [&'a str]) -> Result<ActionRequ
         "ASK_CALLER" => ActionRequest::AskCaller {
             info: match text("info")? {
                 "TRANSACTION_ID" => CallerInfo::TransactionId,
+                "AMOUNT_AND_TIME" => CallerInfo::AmountAndTime,
+                "RECIPIENT" => CallerInfo::Recipient,
+                "SOURCE_OF_MONEY" => CallerInfo::SourceOfMoney,
                 "HOW_IT_HAPPENED" => CallerInfo::HowItHappened,
                 "PAYMENT_PROOF" => CallerInfo::PaymentProof,
                 "POLICE_REPORT" => CallerInfo::PoliceReport,
