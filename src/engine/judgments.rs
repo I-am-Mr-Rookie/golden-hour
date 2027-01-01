@@ -98,17 +98,40 @@ impl Engine {
                 },
                 |result| model_data(result, judge),
             );
-            if sqlx::query(
-                "UPDATE engine_judgments SET result=$3 WHERE case_id=$1 AND evidence_key=$2",
-            )
-            .bind(&case_id)
-            .bind(&key)
-            .bind(data)
-            .execute(&pool)
-            .await
-            .is_err()
-            {
-                eprintln!("Could not persist sanitized judge result");
+            let fallback_key = key
+                .strip_prefix("decision:")
+                .filter(|_| data["provider_unavailable"] == true)
+                .map(|digest| format!("sol:{digest}"));
+            if let Some(fallback_key) = fallback_key {
+                // Publish the failure and claim the fallback atomically; never bill this digest twice.
+                let reserved = sqlx::query(
+                    "WITH saved AS (UPDATE engine_judgments SET result=$3
+                        WHERE case_id=$1 AND evidence_key=$2 RETURNING case_id,bank,requested_at)
+                     INSERT INTO engine_judgments(case_id,evidence_key,bank,requested_at)
+                     SELECT case_id,$4,bank,requested_at FROM saved ON CONFLICT DO NOTHING",
+                )
+                .bind(&case_id)
+                .bind(&key)
+                .bind(data)
+                .bind(&fallback_key)
+                .execute(&pool)
+                .await;
+                match reserved {
+                    Ok(reserved) if reserved.rows_affected() == 1 => {
+                        let result = ai.judge_sol(scope, &claim, &inputs).await;
+                        persist(
+                            &pool,
+                            &case_id,
+                            &fallback_key,
+                            model_data(result, Judge::Legacy),
+                        )
+                        .await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => eprintln!("Could not claim sanitized judge fallback"),
+                }
+            } else {
+                persist(&pool, &case_id, &key, data).await;
             }
         });
         Ok(())
@@ -187,6 +210,19 @@ impl Engine {
     }
 }
 
+async fn persist(pool: &sqlx::PgPool, case: &str, key: &str, data: Value) {
+    if sqlx::query("UPDATE engine_judgments SET result=$3 WHERE case_id=$1 AND evidence_key=$2")
+        .bind(case)
+        .bind(key)
+        .bind(data)
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        eprintln!("Could not persist sanitized judge result");
+    }
+}
+
 fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
     let verdict = &result.value;
     let cites_bank = ["current_trace", "account_activity"]
@@ -198,22 +234,12 @@ fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
             && !usage.routed_down
             && (usage.model == "gpt-6.2-sol" || usage.model.starts_with("gpt-6.2-sol-"))
     });
-    let provider_unavailable = judge == Judge::Decision
-        && matches!(
-            result.reason,
-            "AI spend limit reached"
-                | "AI budget unavailable"
-                | "AI budget reservation timed out"
-                | "AI provider declined the request"
-                | "AI provider quota or rate limit"
-                | "AI provider unavailable"
-                | "AI timed out"
-                | "AI connection failed"
-                | "AI transport failed"
-        );
+    let answered = result.reason == JUDGE_VALIDATED;
+    let decision_unsure = judge == Judge::Decision && result.reason == crate::ai::DECISION_UNSURE;
+    let provider_unavailable = judge == Judge::Decision && !answered && !decision_unsure;
     let decision = if result.reason == JUDGE_INVALID_CITATIONS {
         "WITHHELD_INVALID_CITATIONS"
-    } else if judge == Judge::Decision && result.reason == "Decision model was unsure" {
+    } else if decision_unsure {
         "WITHHELD_UNCERTAIN"
     } else if !has_verdict {
         "WITHHELD_UNAVAILABLE"
@@ -241,7 +267,8 @@ fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
             "The second opinion did not come from Sol; no permanent action is authorized."
         } else if result.reason == JUDGE_VALIDATED { verdict.reason.as_str() } else { result.reason },
         "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage,
-        "sol_asked":judge == Judge::Sol && verified_sol,"provider_unavailable":provider_unavailable})
+        "answered":answered,"sol_asked":judge == Judge::Sol && verified_sol && answered,
+        "provider_unavailable":provider_unavailable})
 }
 
 #[cfg(test)]
@@ -271,21 +298,35 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let (provider_gate, provider_calls) = (gate.clone(), calls.clone());
+        let decision_calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
-            .route("/api/v1/decisions", post(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .route("/api/v1/decisions", post(move || {
+                let n = decision_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => (axum::http::StatusCode::UNAUTHORIZED, ""),
+                        1 => (axum::http::StatusCode::OK, "{bad json"),
+                        _ => (axum::http::StatusCode::OK, r#"{"usage":null}"#),
+                    }
+                }
+            }))
             .route("/v1/responses", post(move |Json(body): Json<Value>| {
             let gate = provider_gate.clone();
             let calls = provider_calls.clone();
             async move {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
-                assert!(body.to_string().contains("synthetic-private-claim"));
+                let text = body.to_string();
+                assert!(text.contains("synthetic-private-claim"));
                 gate.acquire().await.unwrap().forget();
+                if text.contains("synthetic-force-sol-error") {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null));
+                }
                 let answer = if n == 0 { json!({"disposition":"unclear","confidence":0.55,"evidence_ids":["current_trace"],
                     "reason_code":"insufficient_evidence","uncertainty_code":"weak_signal"}) }
                 else { json!({"disposition":"involved","confidence":0.95,"evidence_ids":["current_trace","account_activity"],
                     "reason_code":"trace_and_independent_signals","uncertainty_code":null}) };
-                Json(json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":10},
-                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer.to_string()}]}]}))
+                (axum::http::StatusCode::OK, Json(json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":10},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer.to_string()}]}]})))
             }
         }));
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -342,7 +383,11 @@ mod tests {
                     },
                     Evidence {
                         id: "account_activity".into(),
-                        detail: json!(signal),
+                        detail: if signal == 4 {
+                            json!("synthetic-force-sol-error")
+                        } else {
+                            json!(signal)
+                        },
                     },
                     Evidence {
                         id: "caller_claim".into(),
@@ -468,20 +513,35 @@ mod tests {
             unreachable!()
         };
         freezes.clear();
-        let digest = "synthetic-fallback";
-        let decision_key = format!("decision:{digest}");
-        let sol_key = format!("sol:{digest}");
-        for (key, judge) in [
-            (decision_key.as_str(), Judge::Decision),
-            (sol_key.as_str(), Judge::Sol),
-        ] {
+        let mut assessment = crate::engine::Assessment {
+            bank: account.bank.clone(),
+            account: account.account_id.clone(),
+            key: "verified".into(),
+            tier: crate::engine::AssessmentTier::Suspected,
+            model_involved: false,
+            decision_involved: false,
+            sol_asked: false,
+            decision_fallback: false,
+            independent_signals: 1,
+        };
+        for digest in ["auth-failure", "malformed-response", "invalid-usage"] {
+            let decision_key = format!("decision:{digest}");
+            let sol_key = format!("sol:{digest}");
             gate.add_permits(1);
             switched
-                .start_judgment(&run, &case, &account, (key, judge), inputs(3), &clock)
+                .start_judgment(
+                    &run,
+                    &case,
+                    &account,
+                    (&decision_key, Judge::Decision),
+                    inputs(3),
+                    &clock,
+                )
                 .await
                 .unwrap();
+            // No second start or City clock advancement: the same worker must enqueue its fallback.
             tokio::time::timeout(Duration::from_secs(2), async {
-                while completed(&case, key).is_none() {
+                while completed(&case, &sol_key).is_none() {
                     switched
                         .collect_judgments(&run, &mut case, &clock)
                         .await
@@ -491,25 +551,49 @@ mod tests {
             })
             .await
             .unwrap();
+            let decision = completed(&case, &decision_key).unwrap();
+            let sol = completed(&case, &sol_key).unwrap();
+            assert_eq!(decision["provider_unavailable"], true);
+            assert_eq!(decision["validation"], "WITHHELD_UNAVAILABLE");
+            assert_eq!(sol["answered"], true);
+            assessment.model_involved = validated(Some(sol), "involved");
+            assessment.decision_fallback =
+                decision["provider_unavailable"] == true && sol["answered"] == true;
+            assert!(super::super::fraud::can_confirm(&assessment, false, true));
         }
-        let decision = completed(&case, &decision_key).unwrap();
-        assert_eq!(decision["provider_unavailable"], true);
-        assert_eq!(decision["validation"], "WITHHELD_UNAVAILABLE");
-        let sol = completed(&case, &sol_key).unwrap();
-        assert_eq!(sol["sol_asked"], true);
-        let assessment = crate::engine::Assessment {
-            bank: account.bank.clone(),
-            account: account.account_id.clone(),
-            key: digest.into(),
-            tier: crate::engine::AssessmentTier::Suspected,
-            model_involved: validated(Some(sol), "involved"),
-            decision_involved: validated(Some(decision), "involved"),
-            sol_asked: sol["sol_asked"] == true,
-            decision_fallback: decision["provider_unavailable"] == true && sol["sol_asked"] == true,
-            independent_signals: 1,
-        };
-        assert!(super::super::fraud::can_confirm(&assessment, false, true));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let failed_key = "sol:failed";
+        gate.add_permits(1);
+        switched
+            .start_judgment(
+                &run,
+                &case,
+                &account,
+                (failed_key, Judge::Sol),
+                inputs(4),
+                &clock,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while completed(&case, failed_key).is_none() {
+                switched
+                    .collect_judgments(&run, &mut case, &clock)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = completed(&case, failed_key).unwrap();
+        assert_eq!(failed["validation"], "WITHHELD_UNAVAILABLE");
+        assert!(failed["sol_asked"] == false && failed["answered"] == false);
+        assessment.model_involved = false;
+        assessment.decision_fallback = false;
+        assessment.decision_involved = true;
+        assessment.sol_asked = failed["sol_asked"] == true;
+        assert!(!super::super::fraud::can_confirm(&assessment, true, true));
         assert!(!case.record.to_string().contains("synthetic-private-claim"));
         provider.abort();
     }

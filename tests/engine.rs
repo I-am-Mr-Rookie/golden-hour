@@ -1225,6 +1225,7 @@ async fn varied_fraud_fixture(
                         "verdict":verdict,"confidence":0.99,
                         "outcome":verdict.to_ascii_uppercase(),"reason":"Stand-in judgment against verified records.",
                         "citations":["current_trace","account_activity"],"sol_asked":sol_asked,
+                        "answered":!unavailable,
                         "provider_unavailable":unavailable}))
                     .execute(&mut *tx).await.unwrap();
                 sqlx::query("UPDATE engine_cases SET dirty=true")

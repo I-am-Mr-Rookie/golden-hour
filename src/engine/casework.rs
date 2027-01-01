@@ -606,6 +606,8 @@ impl Engine {
                 decision_candidate && judgments::validated(decision, "involved");
             let model_involved = judgments::validated(sol, "involved");
             let sol_asked = sol.is_some_and(|data| data["sol_asked"] == true);
+            let sol_pending = sol.is_none();
+            let sol_answered = sol.is_some_and(|data| data["answered"] == true);
             let decision_unavailable =
                 decision.is_some_and(|data| data["provider_unavailable"] == true);
             let model_veto = judgments::validated(decision, "honest")
@@ -618,16 +620,15 @@ impl Engine {
                 if decision.is_none() {
                     Some((decision_key, Judge::Decision))
                 } else if baseline_candidate
-                    && (decision_unavailable
-                        || decision_involved
-                            && independent_signals > 0
-                            && rules.is_some_and(|rules| {
-                                row.retained > 0 && rules.permanent.is_some()
-                                    || rules.confirm.is_some()
-                                        && (fraud::active_hold(current, "TEMPORARY")
-                                            || row.retained > 0 && rules.temporary.is_some())
-                            }))
-                    && sol.is_none()
+                    && decision_involved
+                    && independent_signals > 0
+                    && rules.is_some_and(|rules| {
+                        row.retained > 0 && rules.permanent.is_some()
+                            || rules.confirm.is_some()
+                                && (fraud::active_hold(current, "TEMPORARY")
+                                    || row.retained > 0 && rules.temporary.is_some())
+                    })
+                    && sol_pending
                 {
                     Some((
                         sol_key.as_deref().expect("decision mode has a Sol key"),
@@ -666,6 +667,8 @@ impl Engine {
                     clock,
                 )
                 .await?;
+            }
+            if job.is_some() || judge_needed && decision_unavailable && sol_pending {
                 case.next_judge_review =
                     Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
             }
@@ -703,7 +706,7 @@ impl Engine {
                 // An uncertain baseline promoted by one model remains temporary-only.
                 decision_involved: decision_involved && baseline_candidate,
                 sol_asked,
-                decision_fallback: baseline_candidate && decision_unavailable && sol_asked,
+                decision_fallback: baseline_candidate && decision_unavailable && sol_answered,
                 independent_signals,
             });
             if corrections > 0 {

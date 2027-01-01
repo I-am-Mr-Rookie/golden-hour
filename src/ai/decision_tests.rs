@@ -364,6 +364,15 @@ async fn decision_total_cap_across_callers_falls_back_to_sol(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(initial, 11);
+    let openai_phase_day: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ai_spend WHERE kind IN ('phase','day')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        openai_phase_day, 0,
+        "OpenRouter must not reserve or settle the OpenAI phase/day wallets"
+    );
     sqlx::query("UPDATE ai_spend SET micros=1500000 WHERE kind='decision_total'")
         .execute(&pool)
         .await

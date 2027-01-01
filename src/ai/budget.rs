@@ -145,8 +145,8 @@ async fn reserve_at<'a>(
     let buckets = match wallet {
         Wallet::OpenAi => [Some(phase), Some(day), Some(caller), Some(run), None],
         Wallet::OpenRouter => [
-            Some(phase),
-            Some(day),
+            None,
+            None,
             Some(caller),
             Some(run),
             Some(Bucket {

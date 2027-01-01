@@ -198,6 +198,7 @@ const READER: &str = "Extract what the caller claims from the message and attach
 
 pub(crate) const JUDGE_VALIDATED: &str = "Account assessed against current evidence";
 pub(crate) const JUDGE_INVALID_CITATIONS: &str = "AI cited invalid or withdrawn evidence";
+pub(crate) const DECISION_UNSURE: &str = "Decision model was unsure";
 
 const JUDGE: &str = "Assess whether the account is involved in the verified transfer. Delayed \
     detection can let stolen funds leave; a wrongful freeze can deprive a legitimate user or \
@@ -339,7 +340,7 @@ impl AiClient {
                     uncertain: false,
                 },
                 Ok(Metered { value: None, usage }) => {
-                    unclear(AiError::new("Decision model was unsure").metered(usage))
+                    unclear(AiError::new(DECISION_UNSURE).metered(usage))
                 }
                 Err(error) => unclear(error),
             },
