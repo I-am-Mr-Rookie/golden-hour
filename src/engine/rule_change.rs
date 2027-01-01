@@ -60,7 +60,7 @@ impl Engine {
                 .execute(&city.pool)
                 .await?;
             let run = city.bind_run(run_id, external);
-            match tokio::time::timeout(Duration::from_secs(65), self.read_rule(&run, n, &event))
+            match tokio::time::timeout(Duration::from_secs(110), self.read_rule(&run, n, &event))
                 .await
             {
                 Ok(result) => result?,
