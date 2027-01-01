@@ -8,31 +8,92 @@ type Bank = Session & {id:number}
 type Notice = {id:number,title:string,body:string}
 type Documents = {documents:{id:string,title:string,issuer:string,body:string|null}[]}
 type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string}
+type Caller = {name?:string,bank?:string,message?:string,language?:string,at?:string}
+type TalkTurn = {at?:string,bank?:string,from:string,text:string,evidence?:string[]}
+type AccountNode = {bank:string,account?:string,role:string,why?:string[],evidence?:string[],frozen?:number}
+type MoneyLeg = {from?:string,to?:string,from_bank?:string,to_bank?:string,amount:number,at:string,ref?:string}
+type Freeze = {id?:string,bank:string,account?:string,amount:number,status:string,basis?:string,kind?:string,at?:string}
 type RecordView = {
   id:string, run:string, status:string, outcome:string|null, urgent:boolean, unsure:boolean,
   banks:string[], stolen:number, frozen:number, cash_out:number, llm_cost_usd:number,
-  callers:{name:string,bank:string,message:string,language:string}[], steps:Step[],
-  freezes:{id?:string,bank:string,account?:string,amount:number,status:string,basis?:string,kind?:string,at?:string}[],
-  money:{from?:string,to?:string,from_bank?:string,to_bank?:string,amount:number,at:string,ref?:string}[],
-  linked:string[], corrections:{bank:string,reason:string}[]
+  callers?:Caller[], talk?:TalkTurn[], accounts?:AccountNode[], steps:Step[],
+  freezes:Freeze[], money:MoneyLeg[], linked:string[], corrections:{bank:string,reason:string}[]
 }
 type Queue = {cases:RecordView[], total_cost_usd:number, failures?:{case_id?:string,at?:string,bank?:string,kind:string,result:string}[]}
+
 const main = document.querySelector('main')!
 const brand = '<strong class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#163f3b"/><path d="M5 17h16M7 14a6 6 0 0 1 12 0M13 5v2" stroke="#ffca60" stroke-width="2" fill="none"/></svg>Golden Hour</strong>'
 const esc = (v:unknown) => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
-const words = (v:unknown) => esc(String(v??'').replaceAll('_',' ').toLowerCase())
 const cost = (n?:number) => Number.isFinite(n) ? '$'+Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:8}) : 'Not reported'
 const amount = (n:unknown) => typeof n==='number' && Number.isFinite(n) ? 'BDT '+n.toLocaleString('en-IN') : 'Not reported'
+
+const STATUS_LABELS: Record<string,string> = {
+  OPEN:'Open', CLOSED:'Closed', RUN_ENDED:'Closed', LOST:'Lost', RECOVERED:'Recovered',
+  PARTIAL:'Partially frozen', REJECTED:'Refused', RELEASED:'Released',
+  RELEASED_TO_VICTIM:'Returned to caller', ACTIVE:'Held', WAITING:'Waiting',
+  CONFIRMED:'Confirmed', FROZEN:'Frozen', FAILED:'Failed', CLEAR:'Clear',
+  NO_FREEZE:'Refused', SENT:'Sent', UNSURE:'Unsure', FULL:'Full freeze', TEMPORARY:'Temporary hold'
+}
+function label(v?:string|null){
+  if(!v)return ''
+  const key=String(v).toUpperCase()
+  if(STATUS_LABELS[key])return STATUS_LABELS[key]
+  const clean=String(v).replaceAll('_',' ').toLowerCase()
+  return clean.charAt(0).toUpperCase()+clean.slice(1)
+}
+const words = (v:unknown) => esc(label(v==null?'':String(v)))
+
+function shortTime(raw?:string){
+  if(!raw)return ''
+  const iso=raw.match(/T(\d{2}:\d{2})/)
+  if(iso)return iso[1]
+  const hms=raw.match(/^(\d{2}:\d{2}):\d{2}/)
+  if(hms)return hms[1]
+  return raw.trim()
+}
+function extractDate(c:RecordView){
+  const samples=[
+    ...(c.callers||[]).map(x=>x.at),
+    ...(c.talk||[]).map(x=>x.at),
+    ...(c.money||[]).map(x=>x.at),
+    ...(c.freezes||[]).map(x=>x.at),
+    ...(c.steps||[]).map(x=>x.at),
+  ]
+  for(const s of samples){
+    const m=s?.match(/^(\d{4})-(\d{2})-(\d{2})/)
+    if(m){
+      const d=new Date(Number(m[1]),Number(m[2])-1,Number(m[3]))
+      return d.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})
+    }
+  }
+  return ''
+}
+
+const ROLE_META: Record<string,{label:string,cls:string}> = {
+  CALLER:{label:'Caller',cls:'role-caller'},
+  SUSPECTED:{label:'Suspected thief',cls:'role-suspected'},
+  PASSED:{label:'Passed through',cls:'role-passed'},
+  ORDINARY:{label:'Ordinary shop',cls:'role-ordinary'},
+  UNSURE:{label:'Unsure',cls:'role-unsure'},
+  CASH:{label:'Cash',cls:'role-cash'},
+}
+function roleInfo(role?:string){
+  const key=String(role||'UNSURE').toUpperCase()
+  return ROLE_META[key] || {label:'Unsure',cls:'role-unsure'}
+}
+
 function title(c:RecordView){
   const first=c.money?.[0]
   const route=first?.from_bank&&first.to_bank ? first.from_bank+' to '+first.to_bank : c.banks?.join(' / ')
   return esc(route||c.id)+(c.stolen>0?' · '+amount(c.stolen):'')
 }
 const hint = (s:string) => `<p class="hint">${s}</p>`
-const button = (action:string,label:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(label)}</button>`
+const button = (action:string,labelText:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(labelText)}</button>`
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
+
 let user:Session|null=null, page='Cases', filter='All', selected='', queue:Queue
 let busy=false
+
 class Failure extends Error {
   constructor(readonly status:number,message:string){super(message)}
 }
@@ -77,6 +138,7 @@ function shell(){
    <div role="alert"></div><div id="view">${active?hint('Loading records…'):`<article><h1>${u.status==='pending'?'Waiting for approval':'Access suspended'}</h1>${hint('Only an administrator can approve bank access.')}</article>`}</div></div></div>`
 }
 const view=()=>document.getElementById('view')!
+
 async function load(){
   shell()
   if(user?.status!=='approved')return
@@ -84,7 +146,7 @@ async function load(){
     const {banks}=await api<{banks:Bank[]}>('/banks')
     banks.sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending'))
     view().innerHTML=`<article><h1>Bank access</h1>${hint('Suspending access signs officers out. Case handling continues.')}
-    ${banks.map(b=>`<section class="row"><div><b>${esc(b.bank)}</b> · ${esc(b.status)}<br>${esc(b.email)}</div>
+    ${banks.map(b=>`<section class="row"><div><b>${esc(b.bank)}</b> · ${esc(label(b.status))}<br>${esc(b.email)}</div>
       ${b.status==='approved'?button('suspend','Suspend',b.id):button('approve','Approve',b.id,'primary')}</section>`).join('')||hint('No banks have requested access.')}</article>`
   }else if(page==='Documents'){
     const {documents}=await api<Documents>('/documents')
@@ -98,7 +160,7 @@ async function load(){
   }else{
     queue=await api<Queue>('/cases')
     if(page==='Failures'){
-      view().innerHTML=`<article><h1>Failed actions</h1>${queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · ${esc(f.result)}<br>${esc(f.bank)} ${esc(f.at)}</div>${f.case_id?button('case',f.case_id,f.case_id):''}</section>`).join('')||hint('No failures recorded.')}</article>`
+      view().innerHTML=`<article><h1>Failed actions</h1>${queue.failures?.map(f=>`<section class="row"><div><b>${esc(f.kind)}</b> · ${esc(label(f.result))}<br>${esc(f.bank)} ${esc(shortTime(f.at))}</div>${f.case_id?button('case',f.case_id,f.case_id):''}</section>`).join('')||hint('No failures recorded.')}</article>`
     }else await inbox(selected)
   }
 }
@@ -108,10 +170,18 @@ function noticeForm(n?:Notice){
    <div><button class="primary">${n?'Save changes':'Publish notice'}</button> ${n?button('delete','Remove',n.id):''}</div></form>`
 }
 function flags(c:RecordView){
-  return (c.urgent?'<strong class="urgent">Urgent</strong> ':'')+(c.unsure?'<strong class="unsure">Unsure</strong> ':'')
+  return (c.urgent?'<span class="pill urgent">Urgent</span>':'')+(c.unsure?'<span class="pill unsure">Unsure</span>':'')
 }
+function casePriority(c:RecordView){
+  const isOpen=c.status==='OPEN'
+  if(isOpen&&c.urgent)return 0
+  if(isOpen)return 1
+  if(c.urgent)return 2
+  return 3
+}
+
 async function inbox(id=''){
-  const all=queue.cases
+  const all=[...queue.cases].sort((a,b)=>casePriority(a)-casePriority(b)||Number(b.unsure)-Number(a.unsure))
   const choices=['All','Urgent','Unsure','Theft','Rejected or released','With freezes',...new Set(all.map(c=>c.outcome||c.status))]
   if(!choices.includes(filter))filter='All'
   const rows=all.filter(c=>{
@@ -126,55 +196,324 @@ async function inbox(id=''){
     }
   })
   selected=id
+  const optLabel=(t:string)=>['All','Urgent','Unsure','Theft','Rejected or released','With freezes'].includes(t)?t:label(t)
   view().innerHTML=`<div class="split ${id?'opened':''}"><section class="list">
-    <div class="tools"><label>Filter cases<select id="filter">${choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(t)}</option>`).join('')}</select></label>
+    <div class="tools"><label>Filter cases<select id="filter">${choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(optLabel(t))}</option>`).join('')}</select></label>
     <small>${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}</small></div>
     ${rows.map(c=>`<button data-do="case" value="${esc(c.id)}" class="case ${c.id===id?'current':''}">
       <b>${title(c)}</b>
-      <span class="status">${flags(c)} <span>${words(c.outcome||c.status)}</span></span>
-      <span>Frozen: ${amount(c.frozen)}</span>
+      <span class="status">${flags(c)}<span class="pill state">${words(c.outcome||c.status)}</span></span>
+      <span class="case-meta">Frozen: ${amount(c.frozen)}</span>
       <small>${esc(c.id)} · AI ${cost(c.llm_cost_usd)}</small></button>`).join('')||hint(all.length?'No matching cases.':'No cases recorded yet.')}</section>
-    <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):hint(rows.length?'Choose a case to review the decisions and money trail.':'')}</div></div>`
+    <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):hint(rows.length?'Choose a case to review the conversation, money map, and decisions.':'')}</div></div>`
   if(id){
     const c=await api<RecordView>(url(id))
     document.getElementById('detail')!.innerHTML=button('back','Back to cases','','back')+detail(c)
   }
 }
 
+function summarySentence(c:RecordView){
+  const destBanks=[...new Set((c.money||[]).map(m=>m.to_bank).filter(Boolean) as string[])]
+  const srcBank=c.money?.[0]?.from_bank || c.banks?.[0]
+  const otherDests=destBanks.filter(b=>b!==srcBank)
+  let happened=''
+  if(c.stolen>0){
+    if(otherDests.length===1) happened=`${amount(c.stolen)} went to an account at ${otherDests[0]}.`
+    else if(otherDests.length>1) happened=`${amount(c.stolen)} moved from ${srcBank||'the caller'} to ${otherDests.join(' and ')}.`
+    else if(srcBank) happened=`${amount(c.stolen)} moved inside ${srcBank}.`
+    else happened=`${amount(c.stolen)} was reported stolen.`
+  }else if(c.money?.length){
+    const leg=c.money[0]
+    happened=`${amount(leg.amount)} was transferred ${leg.from_bank&&leg.to_bank&&leg.from_bank!==leg.to_bank?`from ${leg.from_bank} to ${leg.to_bank}`:`within ${leg.from_bank||leg.to_bank||c.banks?.[0]||'the bank'}`}.`
+  }else{
+    happened=`Report logged for ${c.banks?.join(', ')||'this case'}.`
+  }
+
+  const activeFreezes=(c.freezes||[]).filter(f=>f.status==='ACTIVE')
+  const frozenBanks=[...new Set(activeFreezes.map(f=>f.bank).filter(Boolean))]
+  const atBanks=frozenBanks.length?' at '+frozenBanks.join(', '):''
+  let where=''
+  if(c.outcome==='RECOVERED'){
+    where=`The full ${amount(c.stolen||c.frozen)} has been returned to the caller.`
+  }else if(c.frozen>0 && c.cash_out>0){
+    where=`${amount(c.frozen)} is frozen${atBanks}; ${amount(c.cash_out)} was cashed out.`
+  }else if(c.frozen>0){
+    where=`${amount(c.frozen)} is held${atBanks}.`
+  }else if(c.cash_out>0){
+    where=`Nothing is frozen now; ${amount(c.cash_out)} was cashed out.`
+  }else{
+    where='Nothing is frozen now.'
+  }
+
+  const closed=c.status==='CLOSED'||c.status==='RUN_ENDED'
+  let next=''
+  if(closed) next='The case is closed.'
+  else if(c.unsure) next='Waiting on confirmation before confirming or releasing the hold.'
+  else if(c.frozen>0) next='Review the hold and confirm next steps.'
+  else next='The case is open for review.'
+
+  return `${happened} ${where} ${next}`
+}
+
+function renderEvidenceLinks(ids:string[]|undefined, evidenceIndex:Map<string,number>){
+  if(!ids?.length)return ''
+  return ids.map(id=>{
+    const idx=evidenceIndex.get(id)
+    return idx!=null ? button('source',id,idx,'ev-link') : `<span class="ev-tag">${esc(id)}</span>`
+  }).join(' ')
+}
+
+function renderConversation(c:RecordView, evidenceIndex:Map<string,number>){
+  const callers=c.callers||[]
+  const talk=c.talk||[]
+  const callerByBank=(bank?:string)=>callers.find(x=>x.bank===bank)
+
+  if(talk.length){
+    const lastUsIdx=[...talk].map((t,i)=>t.from==='US'?i:-1).filter(i=>i>=0).at(-1)
+    const turnsHtml=talk.map((t,i)=>{
+      const isCaller=t.from==='CALLER'
+      const caller=isCaller?callerByBank(t.bank):undefined
+      const speaker=isCaller
+        ? [caller?.name||'Customer', t.bank].filter(Boolean).join(' · ')
+        : [t.bank||'Desk', i===lastUsIdx?'Final reply':(t.text.includes('?')?'Question':'Reply')].filter(Boolean).join(' · ')
+      const badge=isCaller?'<span class="badge claim">Customer claim</span>':'<span class="badge reply">Our reply</span>'
+      const ev=renderEvidenceLinks(t.evidence, evidenceIndex)
+      return `<div class="turn ${isCaller?'from-caller':'from-us'}">
+        <div class="turn-head"><span><b>${esc(speaker)}</b> ${badge}</span><time>${esc(shortTime(t.at))}</time></div>
+        <p class="copy"${caller?.language?` lang="${esc(caller.language)}"`:''}>${esc(t.text)}</p>
+        ${ev?`<div class="turn-ev">${ev}</div>`:''}
+      </div>`
+    }).join('')
+
+    // If there are multiple callers whose initial messages aren't duplicated in talk, show them too.
+    const extraCallers=callers.filter(a=>a.message?.trim() && !talk.some(t=>t.from==='CALLER'&&t.text===a.message))
+    const extraHtml=extraCallers.map(a=>`<div class="turn from-caller">
+      <div class="turn-head"><span><b>${esc([a.name||'Customer',a.bank].filter(Boolean).join(' · '))}</b> <span class="badge claim">Customer claim</span></span><time>${esc(shortTime(a.at))}</time></div>
+      <p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p>
+    </div>`).join('')
+
+    return `<section class="block"><h2>Conversation</h2><div class="thread">${extraHtml}${turnsHtml}</div></section>`
+  }
+
+  const messages=callers.filter(a=>a.message?.trim())
+  if(messages.length){
+    return `<section class="block"><h2>Conversation</h2><div class="thread">${messages.map(a=>`<div class="turn from-caller">
+      <div class="turn-head"><span><b>${esc([a.name||'Customer',a.bank].filter(Boolean).join(' · '))}</b> <span class="badge claim">Customer claim</span></span><time>${esc(shortTime(a.at))}</time></div>
+      <p class="copy"${a.language?` lang="${esc(a.language)}"`:''}>${esc(a.message)}</p>
+    </div>`).join('')}</div></section>`
+  }
+
+  const otherBank=user?.bank && !callers.length
+  return `<section class="block"><h2>Conversation</h2>${hint(otherBank?'Customer messages are only visible to the caller’s bank.':'No conversation recorded yet.')}</section>`
+}
+
+type VisualNode = {
+  key:string, bank:string, account?:string, role:string,
+  why:string[], evidence:string[], frozen:number, freezeLabel?:string, redacted:boolean
+}
+
+function matchAccount(accounts:AccountNode[], bank?:string, rawLabel?:string){
+  if(!bank)return undefined
+  if(rawLabel){
+    const exact=accounts.find(a=>a.bank===bank && a.account && rawLabel.startsWith(a.account))
+    if(exact)return exact
+  }
+  return accounts.find(a=>a.bank===bank && (!a.account || !rawLabel)) || accounts.find(a=>a.bank===bank)
+}
+
+function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|undefined, isOrigin:boolean, cashRef?:string): VisualNode {
+  if(rawLabel==='CASH'){
+    return {
+      key:'CASH', bank:'Cash', role:'CASH',
+      why:['Withdrawn as cash'], evidence:cashRef?[cashRef]:[], frozen:0, redacted:false
+    }
+  }
+  const accounts=c.accounts||[]
+  const acct=matchAccount(accounts, bank, rawLabel)
+  const effectiveBank=acct?.bank || bank || 'Bank'
+  const effectiveAccount=acct?.account || (rawLabel && rawLabel!=='CASH' ? rawLabel : undefined)
+  const redacted=Boolean(user?.bank && effectiveBank!==user.bank && !effectiveAccount)
+
+  // Check freezes matching this node
+  const matchingFreezes=(c.freezes||[]).filter(f=>{
+    if(f.bank!==effectiveBank)return false
+    if(effectiveAccount && f.account)return effectiveAccount.startsWith(f.account) || f.account.startsWith(effectiveAccount)
+    return true
+  })
+  const activeFreeze=matchingFreezes.find(f=>f.status==='ACTIVE')
+  const returnedFreeze=matchingFreezes.find(f=>f.status==='RELEASED_TO_VICTIM')
+  const frozenAmt=activeFreeze ? activeFreeze.amount : (acct?.frozen && !returnedFreeze ? acct.frozen : 0)
+  const freezeLabel=activeFreeze
+    ? `Frozen · ${amount(activeFreeze.amount)}`
+    : returnedFreeze
+      ? `Returned · ${amount(returnedFreeze.amount)}`
+      : frozenAmt>0
+        ? `Frozen · ${amount(frozenAmt)}`
+        : undefined
+
+  let role=acct?.role || (isOrigin && (c.callers||[]).some(x=>!x.bank||x.bank===effectiveBank) ? 'CALLER' : 'UNSURE')
+  const why=acct?.why?.length ? acct.why : []
+  const evidence=acct?.evidence?.length ? acct.evidence : []
+
+  return {
+    key:`${effectiveBank}|${effectiveAccount||'private'}`,
+    bank:effectiveBank,
+    account:effectiveAccount,
+    role,
+    why,
+    evidence,
+    frozen:frozenAmt,
+    freezeLabel,
+    redacted
+  }
+}
+
+function renderNodeCard(node:VisualNode, evidenceIndex:Map<string,number>){
+  const rm=roleInfo(node.role)
+  const ev=renderEvidenceLinks(node.evidence, evidenceIndex)
+  const whyHtml=node.why.length
+    ? `<p class="node-why"><b>${esc(rm.label)}:</b> ${esc(node.why.join(' · '))}${ev?' '+ev:''}</p>`
+    : node.redacted
+      ? `<p class="node-why muted">${esc(rm.label)} · Other bank details hidden</p>`
+      : ''
+  return `<div class="map-node">
+    <div class="node-circle ${rm.cls}">
+      <span class="node-role">${esc(rm.label)}</span>
+      <b class="node-bank">${esc(node.bank)}</b>
+      ${node.account?`<span class="node-acct">${esc(node.account)}</span>`:(node.role!=='CASH'?'<span class="node-acct muted">Private</span>':'')}
+      ${node.freezeLabel?`<span class="node-freeze">${esc(node.freezeLabel)}</span>`:''}
+    </div>
+    ${whyHtml}
+  </div>`
+}
+
+function renderArrow(leg:MoneyLeg, index:number){
+  return `<div class="map-arrow" id="source-${index}" tabindex="-1">
+    <span class="arrow-amt">${amount(leg.amount)}</span>
+    <span class="arrow-line" aria-hidden="true"><i></i></span>
+    <span class="arrow-meta">${esc(shortTime(leg.at))}</span>
+    ${leg.ref?`<span class="arrow-ref">${esc(leg.ref)}</span>`:''}
+  </div>`
+}
+
+function renderMoneyMap(c:RecordView, evidenceIndex:Map<string,number>){
+  const remote=user?.bank?c.banks?.filter(b=>b!==user?.bank):[]
+  const money=c.money||[]
+
+  let mapHtml=''
+  if(money.length){
+    // Check if transfers form a single linear chain so we don't duplicate intermediate circles.
+    const endpoints=money.map((m,i)=>({
+      from:buildVisualNode(c, m.from_bank, m.from, i===0),
+      to:buildVisualNode(c, m.to_bank, m.to, false, m.ref),
+      leg:m,
+      index:i
+    }))
+    const isChain=endpoints.every((e,i)=>i===0 || e.from.key===endpoints[i-1].to.key)
+    if(isChain){
+      const parts:string[]=[renderNodeCard(endpoints[0].from, evidenceIndex)]
+      for(const e of endpoints){
+        parts.push(renderArrow(e.leg, e.index))
+        parts.push(renderNodeCard(e.to, evidenceIndex))
+      }
+      mapHtml=`<div class="map-flow">${parts.join('')}</div>`
+    }else{
+      mapHtml=endpoints.map(e=>`<div class="map-flow">${renderNodeCard(e.from, evidenceIndex)}${renderArrow(e.leg, e.index)}${renderNodeCard(e.to, evidenceIndex)}</div>`).join('')
+    }
+  }else if(c.accounts?.length){
+    const nodes=c.accounts.map(a=>buildVisualNode(c, a.bank, a.account, a.role==='CALLER'))
+    mapHtml=`<div class="map-flow">${nodes.map(n=>renderNodeCard(n, evidenceIndex)).join('')}</div>`
+  }else{
+    mapHtml=hint('No transfers recorded.')
+  }
+
+  const freezesHtml=c.freezes?.length
+    ? `<div class="freeze-list">${c.freezes.map((f,i)=>`<p class="freeze-row" id="source-${money.length+i}" tabindex="-1">
+        <b>${esc(f.bank)}${f.account?' '+esc(f.account):''} · ${amount(f.amount)}</b>
+        <span class="pill state">${words(f.status)}</span>
+        ${f.kind?`<span class="pill subtle">${words(f.kind)}</span>`:''}
+        ${f.at||f.id||f.basis?`<small>${esc([shortTime(f.at),f.id,f.basis].filter(Boolean).join(' · '))}</small>`:''}
+      </p>`).join('')}</div>`
+    : hint('No freezes recorded.')
+
+  return `<section class="block">
+    <h2>Money map</h2>
+    ${remote?.length?hint('Other banks ('+esc(remote.join(', '))+'): role, amount, time, and status only.'):''}
+    <dl class="stats">${[['Stolen',c.stolen],['Frozen',c.frozen],['Cashed out',c.cash_out]].map(([k,v])=>`<div><dt>${k}</dt><dd>${amount(v)}</dd></div>`).join('')}</dl>
+    ${mapHtml}
+    <h3 id="freezes" tabindex="-1">Freezes</h3>
+    ${freezesHtml}
+  </section>`
+}
+
+function isKeyDecision(s:Step){
+  if(s.unsure)return true
+  const kind=String(s.kind||'').toUpperCase()
+  const res=String(s.result||'').toUpperCase()
+  if(['REPLY','ACK','ACCEPTED','LOG','NOTIFY','PING','QUEUED','RECEIVED'].includes(kind))return false
+  if(['FREEZE','DECISION','JUDGE','JUDGMENT','CONFIRM','RELEASE','REFUSE','CLOSE','INTAKE','OUTCOME','RECOVERY'].includes(kind))return true
+  if(['FROZEN','CONFIRMED','RELEASED','REFUSED','NO_FREEZE','REJECTED','CLOSED','RECOVERED','FAILED','WAITING','UNSURE','PARTIAL','LOST','DENIED','DECLINED'].includes(res))return true
+  return false
+}
+
+function renderStepItem(s:Step, evidenceIndex:Map<string,number>){
+  const ev=renderEvidenceLinks(s.evidence, evidenceIndex)
+  return `<li class="step-item">
+    <div class="step-meta"><span>${esc(shortTime(s.at))}${s.bank?' · '+esc(s.bank):''} · ${words(s.kind)}</span><span>Step ${esc(s.n)}</span></div>
+    <h3>${esc(s.title)} <span class="result">${words(s.result)}</span></h3>
+    <p class="copy">${esc(s.reason)}</p>
+    ${s.unsure?`<p class="unsure-box">Unsure${typeof s.unsure==='string'?': '+esc(s.unsure):''}</p>`:''}
+    ${s.documents?.length?`<div class="step-refs"><span>Rule:</span> ${s.documents.map(d=>button('document',d,d,'ev-link')).join(' ')}</div>`:''}
+    ${ev?`<div class="step-refs"><span>Evidence:</span> ${ev}</div>`:''}
+    ${s.model||s.cost_usd!=null?`<small class="step-cost">${esc(s.model||'')}${s.cost_usd!=null?' · '+cost(s.cost_usd):''}</small>`:''}
+  </li>`
+}
+
+function renderDecisions(c:RecordView, evidenceIndex:Map<string,number>){
+  const steps=c.steps||[]
+  if(!steps.length)return `<section class="block"><h2 id="timeline" tabindex="-1">Decisions</h2>${hint('No steps visible yet.')}</section>`
+  const keySteps=steps.filter(isKeyDecision)
+  const shown=keySteps.length?keySteps:steps
+  const routine=keySteps.length?steps.filter(s=>!isKeyDecision(s)):[]
+  return `<section class="block">
+    <h2 id="timeline" tabindex="-1">Decisions</h2>
+    <ol class="timeline">${shown.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol>
+    ${routine.length?`<details class="all-steps"><summary>Show all steps (${routine.length} routine)</summary><ol class="timeline">${steps.map(s=>renderStepItem(s, evidenceIndex)).join('')}</ol></details>`:''}
+  </section>`
+}
+
 function detail(c:RecordView){
   const steps=c.steps||[]
-  const messages=c.callers?.filter(a=>a.message?.trim())||[]
-  const last=steps.at(-1)
-  const doubt=c.unsure?[...steps].reverse().find(s=>s.unsure):null
-  const remote=user?.bank?c.banks?.filter(b=>b!==user?.bank):[]
-  const evidence=[...(c.money||[]).map(m=>m.ref),...(c.freezes||[]).map(f=>f.id)]
-  return `<article><small>Run ${esc(c.run)} · ${esc(c.id)}</small>
-    <h1>${title(c)}${c.frozen>0?' · '+amount(c.frozen)+' frozen':''}</h1><div class="status">${flags(c)} <span>${words(c.status)} ${words(c.outcome)}</span>
-    <span>${user?.role==='bank'?'Bank':'Total'} AI cost <b>${cost(c.llm_cost_usd)}</b></span></div>
-    ${last?`<p class="latest"><b>Latest: ${esc(last.title||last.kind)}</b> · ${words(last.result)}</p><p>${esc(last.reason)}</p>`:''}
-    ${doubt?`<p class="unsure">Step ${esc(doubt.n)}: ${esc(typeof doubt.unsure==='string'?doubt.unsure:doubt.reason)}</p>`:''}
-    <div class="jump">${button('timeline','Review decisions')}${button('freezes','Check freezes')}</div>
-    ${c.linked?.length?`<p>Linked cases ${c.linked.map(id=>button('case',id,id)).join(' ')}</p>`:''}
-    <h2>Money map</h2>
-    ${remote?.length?hint('Shared by '+esc(remote.join(', '))+': amount, time and status only.'):''}
-    <dl>${[['Stolen',c.stolen],['Frozen',c.frozen],['Cashed out',c.cash_out]].map(([k,v])=>`<div><dt>${k}</dt><dd>${amount(v)}</dd></div>`).join('')}</dl>
-    ${c.money?.map((m,i)=>`<div class="leg" id="source-${i}" tabindex="-1">
-      <div>${esc(m.from_bank)}<b>${esc(m.from||'Private')}</b></div>
-      <div class="arrow"><small>${m.to==='CASH'?'Cashed out':'Moved'}</small>${amount(m.amount)}<i aria-label="to"></i></div>
-      <div>${esc(m.to_bank)}<b>${esc(m.to||'Private')}</b></div>
-      <small>${esc(m.at)} ${esc(m.ref)}</small></div>`).join('')||hint('No transfers recorded.')}
-    <h3 id="freezes" tabindex="-1">Freezes</h3>${c.freezes?.map((f,i)=>`<p id="source-${(c.money?.length||0)+i}" tabindex="-1"><b>${esc(f.bank)} ${esc(f.account)} · ${amount(f.amount)}</b> ${f.status==='ACTIVE'?'held':words(f.status)} ${words(f.kind)}<br><small>${esc(f.at)} ${esc(f.id)} ${esc(f.basis)}</small></p>`).join('')||hint('No freezes recorded.')}
-    <h2 id="timeline" tabindex="-1">Decision timeline</h2>
-    <ol>${steps.map(s=>`<li><small>${esc(s.n)} · ${esc(s.at)} ${esc(s.bank)} · ${words(s.kind)}</small>
-      <h3>${esc(s.title)} <span class="result">${words(s.result)}</span></h3><p class="copy">${esc(s.reason)}</p>
-      ${s.unsure?`<p class="unsure">Unsure${typeof s.unsure==='string'?': '+esc(s.unsure):''}</p>`:''}
-      ${s.documents?.length?hint('Documents: '+s.documents.map(d=>button('document',d,d)).join(' ')):''}
-      ${s.evidence?.length?hint('Evidence: '+s.evidence.map(id=>evidence.includes(id)?button('source',id,evidence.indexOf(id)):esc(id)).join(', ')):''}
-      ${s.model||s.cost_usd!=null?hint(esc(s.model)+' '+cost(s.cost_usd)):''}</li>`).join('')||hint('No steps visible yet.')}</ol>
-    ${messages.length?'<h2>Caller messages</h2>'+messages.map(a=>`<p><b>${esc(a.bank)} ${esc(a.name)}</b></p><p class="copy" lang="${esc(a.language)}">${esc(a.message)}</p>`).join(''):''}
-    <h2>Officer corrections</h2>${c.corrections?.map(x=>`<p class="copy">${esc(x.bank)} · ${esc(x.reason)}</p>`).join('')||hint('No corrections recorded.')}
-    ${user?.role==='bank'&&steps.length?`<form id="correction"><label>Wrong decision<select name="step" required>${steps.map(s=>`<option value="${esc(s.n)}">${esc(s.n)} · ${esc(s.title||s.kind)}</option>`).join('')}</select></label>
-      <label>Why was it wrong?<textarea required name="reason"></textarea></label><button class="primary">Record correction</button></form>`:''}</article>`
+  const evidenceIndex=new Map<string,number>()
+  ;(c.money||[]).forEach((m,i)=>{if(m.ref)evidenceIndex.set(m.ref,i)})
+  ;(c.freezes||[]).forEach((f,i)=>{if(f.id)evidenceIndex.set(f.id,(c.money?.length||0)+i)})
+  const dateStr=extractDate(c)
+  const statusText=c.outcome?label(c.outcome):label(c.status)
+
+  return `<article>
+    <div class="case-top">
+      <small>Run ${esc(c.run)} · ${esc(c.id)}${dateStr?' · '+esc(dateStr):''}</small>
+      <h1>${title(c)}</h1>
+      <div class="status">
+        ${flags(c)}
+        <span class="pill state">${esc(statusText)}</span>
+        ${c.outcome&&c.status?`<span class="pill subtle">${words(c.status)}</span>`:''}
+        <span class="cost-chip">${user?.role==='bank'?'Bank':'Total'} AI <b>${cost(c.llm_cost_usd)}</b></span>
+      </div>
+      <p class="summary-lead">${esc(summarySentence(c))}</p>
+      <div class="jump">${button('timeline','Review decisions')}${button('freezes','Check freezes')}</div>
+      ${c.linked?.length?`<p class="linked">Linked cases ${c.linked.map(id=>button('case',id,id,'ev-link')).join(' ')}</p>`:''}
+    </div>
+    ${renderConversation(c, evidenceIndex)}
+    ${renderMoneyMap(c, evidenceIndex)}
+    ${renderDecisions(c, evidenceIndex)}
+    <section class="block">
+      <h2>Correct a decision</h2>
+      ${c.corrections?.map(x=>`<p class="copy correction-note">${esc(x.bank)} · ${esc(x.reason)}</p>`).join('')||hint('No corrections recorded.')}
+      ${user?.role==='bank'&&steps.length?`<form id="correction"><label>Wrong decision<select name="step" required>${steps.map(s=>`<option value="${esc(s.n)}">${esc(s.n)} · ${esc(s.title||s.kind)}</option>`).join('')}</select></label>
+        <label>Why was it wrong?<textarea required name="reason"></textarea></label><button class="primary">Record correction</button></form>`:''}
+    </section>
+  </article>`
 }
 
 async function session(){
@@ -209,9 +548,8 @@ main.onclick=e=>{
   if(!b)return
   const id=b.value
   if(b.dataset.do==='timeline'||b.dataset.do==='freezes'||b.dataset.do==='source'){
-    const h=document.getElementById(b.dataset.do==='source'?'source-'+id:b.dataset.do)!
-    h.focus()
-    h.scrollIntoView({block:'start'})
+    const h=document.getElementById(b.dataset.do==='source'?'source-'+id:b.dataset.do)
+    if(h){h.focus();h.scrollIntoView({block:'center',behavior:'smooth'})}
     return
   }
   void action(async()=>{
