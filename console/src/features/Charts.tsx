@@ -272,9 +272,9 @@ export function MoneyMap({
   const colIndices = Array.from(cols.keys()).sort((a, b) => a - b);
   const maxRows = Math.max(...Array.from(cols.values()).map((l) => l.length), 1);
 
-  const nodeW = 152;
+  const nodeW = 150;
   const nodeH = 82;
-  const colGap = 92;
+  const colGap = 108;
   const rowGap = 24;
   const padX = 20;
   const padY = 20;
@@ -364,7 +364,7 @@ export function MoneyMap({
             ]
               .filter(Boolean)
               .join(" · ");
-            const pillW = Math.max(76, edgeLabel.length * 5.7 + 14);
+            const pillW = Math.min(colGap - 4, Math.max(72, edgeLabel.length * 5.2 + 12));
             return (
               <g key={idx}>
                 <title>{fullEdgeText}</title>
