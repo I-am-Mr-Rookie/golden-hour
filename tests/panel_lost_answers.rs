@@ -176,6 +176,207 @@ fn snapshot_case(id: &str, closed: bool) -> Value {
 
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
+async fn panel_add_message_504_no_effect(pool: PgPool) {
+    add_message_after_504(pool, false).await;
+}
+
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn panel_add_message_504_applied(pool: PgPool) {
+    add_message_after_504(pool, true).await;
+}
+
+async fn add_message_after_504(pool: PgPool, applied: bool) {
+    let opened = Arc::new(AtomicBool::new(false));
+    let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = posts.clone();
+    let fixture = Router::new().fallback(move |request: Request| {
+        let opened = opened.clone();
+        let posts = captured.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with("/cases") {
+                opened.store(true, Ordering::SeqCst);
+                return (StatusCode::CREATED, Json(json!({"case_id":"fixture-case"})));
+            }
+            let body = if path.ends_with("/inbox") {
+                json!({"events":[]})
+            } else if path.ends_with("/actions") {
+                json!({"action_id":"fixture-ask","ready_at":"2040-05-01T10:01:00Z"})
+            } else if path.ends_with("/cases/fixture-case/messages") {
+                let key = request.headers()["Idempotency-Key"].clone();
+                let bytes = axum::body::to_bytes(request.into_body(), 5000)
+                    .await
+                    .unwrap();
+                let mut posts = posts.lock().unwrap();
+                posts.push((key, bytes));
+                if posts.len() == 1 {
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({"error":"BANK_TIMEOUT"})),
+                    );
+                }
+                json!({"case_id":"fixture-case"})
+            } else {
+                let mut cases = Vec::new();
+                if opened.load(Ordering::SeqCst) {
+                    let mut message_ids = vec!["fixture-message"];
+                    if applied && !posts.lock().unwrap().is_empty() {
+                        message_ids.push("followup-message");
+                    }
+                    cases.push(json!({
+                        "case_id": "fixture-case",
+                        "opened_at": "2040-05-01T10:00:00Z",
+                        "closed_at": null,
+                        "outcome": null,
+                        "message_ids": message_ids,
+                        "action_ids": [],
+                        "freeze_ids": []
+                    }));
+                }
+                json!({
+                    "run_id": "fixture-run",
+                    "status": "RUNNING",
+                    "at": "2040-05-01T10:00:00Z",
+                    "ends_at": "2040-05-01T11:00:00Z",
+                    "messages": ["fixture-message", "followup-message"],
+                    "cases": cases
+                })
+            };
+            (StatusCode::OK, Json(body))
+        }
+    });
+    let (process, server, send) = start_fixture(&pool, fixture).await;
+    within(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT processed_at IS NOT NULL FROM city_events WHERE n=2")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let mut tx = lock_run(&pool).await;
+    sqlx::query(
+        "UPDATE engine_cases SET root_ref='TX-merge',
+         state=jsonb_set(state,'{record,source_account}','\"BC-origin\"'::jsonb)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let followup = json!({
+        "run_id": "fixture-run",
+        "n": 3,
+        "kind": "MESSAGE",
+        "at": "2040-05-01T10:01:00Z",
+        "id": "followup-message",
+        "bank": "DOEL",
+        "customer": {"id": "fixture-caller", "name": "Synthetic caller", "accounts": ["BC-origin"]},
+        "text": "Following up on unauthorized transfer TX-merge.",
+        "attachments": [],
+        "transfer_ref": "TX-merge"
+    });
+    assert!(send(followup).send().await.unwrap().status().is_success());
+
+    within(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT processed_at IS NOT NULL FROM city_events WHERE n=3")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_callers WHERE message_id='followup-message'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let posts = posts.lock().unwrap();
+    assert_eq!(linked, 1);
+    assert_eq!(posts.len(), if applied { 1 } else { 2 });
+    if !applied {
+        assert_eq!(posts[0], posts[1]);
+    }
+    drop(process);
+    server.abort();
+}
+
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn panel_close_504_partial_snapshot_no_rearm(pool: PgPool) {
+    let opened = Arc::new(AtomicBool::new(false));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let captured = posts.clone();
+    let fixture = Router::new().fallback(move |request: Request| {
+        let opened = opened.clone();
+        let posts = captured.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with("/cases") {
+                opened.store(true, Ordering::SeqCst);
+                return (StatusCode::CREATED, Json(json!({"case_id":"fixture-case"})));
+            }
+            let body = if path.ends_with("/inbox") {
+                json!({"events":[]})
+            } else if path.ends_with("/actions") {
+                json!({"action_id":"fixture-ask","ready_at":"2040-05-01T10:01:00Z"})
+            } else if path.ends_with("/cases/fixture-case/close") {
+                posts.fetch_add(1, Ordering::SeqCst);
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({"error":"BANK_TIMEOUT"})),
+                );
+            } else {
+                let mut cases = Vec::new();
+                if opened.load(Ordering::SeqCst) {
+                    // Intentionally omit closed_at and outcome keys to simulate a partial snapshot.
+                    cases.push(json!({
+                        "case_id": "fixture-case",
+                        "opened_at": "2040-05-01T10:00:00Z",
+                        "message_ids": ["fixture-message"],
+                        "action_ids": [],
+                        "freeze_ids": []
+                    }));
+                }
+                json!({
+                    "run_id": "fixture-run",
+                    "status": "RUNNING",
+                    "at": "2040-05-01T10:00:00Z",
+                    "ends_at": "2040-05-01T11:00:00Z",
+                    "messages": ["fixture-message"],
+                    "cases": cases
+                })
+            };
+            (StatusCode::OK, Json(body))
+        }
+    });
+    let (process, server, send) = start_fixture(&pool, fixture).await;
+    within(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM engine_cases)")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let update = json!({"run_id":"fixture-run","n":3,"kind":"CALLER_UPDATE","at":"2040-05-01T10:59:00Z",
+        "message_id":"fixture-message","info":"TRANSACTION_ID","evidence_id":"ST-fixture-later",
+        "text":"synthetic private update","attachments":[]});
+    assert!(send(update).send().await.unwrap().status().is_success());
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let write_state: String =
+        sqlx::query_scalar("SELECT state FROM city_writes WHERE intent LIKE 'close:%' LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(write_state, "uncertain");
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    drop(process);
+    server.abort();
+}
+
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
 async fn panel_gateway_applied_freeze(pool: PgPool) {
     gateway_applied_freeze(pool, false).await;
 }

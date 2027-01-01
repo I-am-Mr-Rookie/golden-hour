@@ -857,11 +857,21 @@ pub enum RunStatus {
 pub struct CaseState {
     pub case_id: String,
     pub opened_at: String,
+    #[serde(deserialize_with = "present_option")]
     pub closed_at: Option<String>,
+    #[serde(deserialize_with = "present_option")]
     pub outcome: Option<Outcome>,
     pub message_ids: Vec<String>,
     pub action_ids: Vec<String>,
     pub freeze_ids: Vec<String>,
+}
+
+fn present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -948,4 +958,46 @@ pub struct Attachment {
     pub name: String,
     pub content_type: String,
     pub url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaseState;
+    use serde_json::json;
+
+    #[test]
+    fn case_state_requires_closed_at_and_outcome_keys() {
+        let open: CaseState = serde_json::from_value(json!({
+            "case_id": "c-1",
+            "opened_at": "2040-05-01T10:00:00Z",
+            "closed_at": null,
+            "outcome": null,
+            "message_ids": ["m-1"],
+            "action_ids": [],
+            "freeze_ids": []
+        }))
+        .expect("explicit nulls must deserialize");
+        assert!(open.closed_at.is_none());
+        assert!(open.outcome.is_none());
+
+        let missing_closed_at = serde_json::from_value::<CaseState>(json!({
+            "case_id": "c-1",
+            "opened_at": "2040-05-01T10:00:00Z",
+            "outcome": null,
+            "message_ids": ["m-1"],
+            "action_ids": [],
+            "freeze_ids": []
+        }));
+        assert!(missing_closed_at.is_err());
+
+        let missing_outcome = serde_json::from_value::<CaseState>(json!({
+            "case_id": "c-1",
+            "opened_at": "2040-05-01T10:00:00Z",
+            "closed_at": null,
+            "message_ids": ["m-1"],
+            "action_ids": [],
+            "freeze_ids": []
+        }));
+        assert!(missing_outcome.is_err());
+    }
 }
