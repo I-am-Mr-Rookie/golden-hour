@@ -94,11 +94,11 @@ async fn synthetic_case_closes_on_meta_fallback(pool: PgPool) {
     )
     .unwrap()
     .bind_run(id, "synthetic-run".into());
-    let clock = runtime::Clock {
-        at: chrono::DateTime::parse_from_rfc3339("2041-01-03T11:00:00Z").unwrap(),
-        end: chrono::DateTime::parse_from_rfc3339("2041-01-03T11:00:30Z").unwrap(),
-        ended: false,
-    };
+    let clock = runtime::Clock::fixture(
+        chrono::DateTime::parse_from_rfc3339("2041-01-03T11:00:00Z").unwrap(),
+        chrono::DateTime::parse_from_rfc3339("2041-01-03T11:00:30Z").unwrap(),
+        false,
+    );
     engine
         .event(
             &run,
@@ -113,7 +113,10 @@ async fn synthetic_case_closes_on_meta_fallback(pool: PgPool) {
         )
         .await
         .unwrap();
-    engine.advance(&run, &clock).await.unwrap();
+    engine
+        .advance(&run, &runtime::Clock::fixture(clock.at, clock.end, true))
+        .await
+        .unwrap();
     let record: Value = sqlx::query_scalar("SELECT record FROM case_records")
         .fetch_one(&pool)
         .await

@@ -24,6 +24,25 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        at: DateTime<FixedOffset>,
+        end: DateTime<FixedOffset>,
+        closing: bool,
+    ) -> Self {
+        Self {
+            at,
+            end,
+            deadline: Instant::now()
+                + if closing {
+                    Duration::from_secs(10)
+                } else {
+                    CLOSE_MARGIN * 2
+                },
+            close_margin: CLOSE_MARGIN,
+        }
+    }
+
     pub(crate) fn ended(&self) -> bool {
         Instant::now() >= self.deadline
     }
