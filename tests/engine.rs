@@ -56,7 +56,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
     let card = json!({"meta":{"id":"synthetic-policy","issuer":"BCB","title":"Fixture policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":{"kind":"MANUAL",
-            "permanent":{"quote":"Trace required.","rule":{"evidence":["TRACE"],"additional":[],"split":"ONE_PER_CASE_ACCOUNT"}},
+            "permanent":{"quote":"Trace required; split requests allowed.","rule":{"evidence":["TRACE"],"additional":[],"split":"ALLOWED"}},
             "confirm":{"quote":"Trace required.","rule":{"evidence":["TRACE"],"additional":[],"before_expiry":false}},
             "release":{"quote":"Bank check required.","rule":{"evidence":["ACCOUNT_CHECK"],"conditions":[]}}}});
     sqlx::query("INSERT INTO rule_cards(scope,source_hash,issuer,document_id,card,cache_version) VALUES('',sha256('fixture'::bytea),'BCB','synthetic-policy',$1,1)")
@@ -142,9 +142,11 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     })
     .await;
     let money = json!([{"ref":"TX-synthetic","from":"BC-origin","to":"BC-synthetic","from_bank":"BCB","to_bank":"BCB"}]);
-    sqlx::query("UPDATE engine_cases SET state=jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2)")
+    sqlx::query("UPDATE engine_cases SET state=jsonb_set(jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2),'{record,freezes}',$3)")
         .bind(money)
-        .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false}]))
+        .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false,"independent_signals":2}]))
+        .bind(json!([{"id":"fixture-freeze","account":"BC-synthetic","bank":"BCB","amount":4,"kind":"TEMPORARY",
+            "status":"ACTIVE","basis":"synthetic-policy","at":"2040-05-01T10:00:00Z","rule_minutes":20}]))
         .execute(&pool)
         .await
         .unwrap();
@@ -175,12 +177,16 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     assert_eq!(actions.load(Ordering::SeqCst), 4);
     drop(process);
 
+    let freeze_action: String =
+        sqlx::query_scalar("SELECT city_action FROM engine_actions WHERE purpose='eligible'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let process = start();
     let result = json!({"run_id":"fixture-run","n":3,"kind":"ACTION_RESULT",
         "at":"2040-05-01T10:01:00Z","action_id":"fixture-action-1",
         "result":{"status":"AVAILABLE","evidence_id":"ST-fixture","text":"synthetic private answer","attachments":[]}});
-    let accepted = json!({"run_id":"fixture-run","n":4,"kind":"ACTION_RESULT","at":"2040-05-01T10:02:00Z",
-        "action_id":"fixture-action-2","result":{"status":"ACCEPTED","freeze_id":"fixture-freeze","kind":"TEMPORARY"}});
+    let accepted = json!({"run_id":"fixture-run","n":4,"kind":"ACTION_RESULT",        "at":"2040-05-01T10:02:00Z","action_id":freeze_action,"result":{"status":"ACCEPTED","freeze_id":"fixture-freeze-new","kind":"TEMPORARY"}});
     let update = json!({"run_id":"fixture-run","n":5,"kind":"CALLER_UPDATE","at":"2040-05-01T10:59:00Z",
         "message_id":"fixture-message","info":"TRANSACTION_ID","evidence_id":"ST-fixture-later","text":"synthetic private update","attachments":[]});
     within(|| async {
@@ -203,7 +209,13 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
         .await
         .unwrap();
     assert_eq!(record["outcome"], "REJECTED");
-    assert_eq!(record["freezes"][0]["at"], "2040-05-01T10:02:00Z");
+    assert!(
+        record["freezes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hold| hold["id"] == "fixture-freeze-new" && hold["at"] == "2040-05-01T10:02:00Z")
+    );
     assert_eq!(record["cash_out"], 0);
     assert!(
         record["steps"]
@@ -365,6 +377,11 @@ enum FraudCase {
     FalseEarlySim,
     NormalWork,
     RapidCrossLanguage,
+    PassThrough,
+    DormantOutlier,
+    GiftPool,
+    YearlyFee,
+    SalaryCashOut,
 }
 
 #[ignore = "requires disposable PostgreSQL"]
@@ -444,6 +461,11 @@ invented_cases! {
     varied_statement_bank_permanent: Statement, "SUSPECTED", Some(180), 80;
     renewable_hold_has_one_replacement: Renewable, "SUSPECTED", Some(100), 0;
     nonrenewable_hold_cannot_be_replaced: NoRenewal, "SUSPECTED", Some(100), 0;
+    repeated_pass_through_supports_initial_permanent_freeze: PassThrough, "INVOLVED", Some(145), 45;
+    dormant_outlier_checks_both_ranges_and_holds_traced_amount: DormantOutlier, "SUSPECTED", Some(650), 550;
+    pooled_gift_is_not_two_separate_pass_throughs: GiftPool, "UNCERTAIN", None, 25;
+    yearly_fee_from_known_payer_is_not_a_novel_credit: YearlyFee, "HONEST", None, 50;
+    one_salary_cashed_out_same_evening_is_not_repeated_pass_through: SalaryCashOut, "UNCERTAIN", None, 45;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -492,12 +514,30 @@ async fn varied_fraud_fixture(
                 (200,                     json!({"ref":"TX-sandbox-cash","at":OUT_AT,"amount":cash,"memo":"",
                     "from_account":"BC-target","from_bank":"BCB","to_account":"CASH","to_bank":"CASH"}))
             } else if path.ends_with("/accounts/BC-target/transfers") {
-                let prior = matches!(scenario, FraudCase::PriorFriend | FraudCase::Repayment | FraudCase::NewSalary | FraudCase::PriorRapid) || prior_discovered;
+                let prior = matches!(scenario, FraudCase::PriorFriend | FraudCase::Repayment | FraudCase::NewSalary | FraudCase::PriorRapid | FraudCase::YearlyFee) || prior_discovered;
                 let mut history = vec![json!({"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
                     "other_bank":"DOEL","other":"DW-source","dealt_before":prior})];
                 if prior {
-                    history.push(json!({"ref":"TX-sandbox-old","at":"2041-04-27T08:00:00Z","dir":"OUT",
+                    history.push(json!({"ref":"TX-sandbox-old",
+                        "at":if scenario == FraudCase::YearlyFee { "2040-05-01T08:00:00Z" } else { "2041-04-27T08:00:00Z" },
+                        "dir":if scenario == FraudCase::YearlyFee { "IN" } else { "OUT" },
                         "amount":17,"other_bank":"DOEL","other":"DW-source"}));
+                }
+                if matches!(scenario, FraudCase::PassThrough | FraudCase::GiftPool | FraudCase::SalaryCashOut) {
+                    history.push(json!({"ref":"TX-old-credit-a","at":"2041-05-01T08:27:00Z","dir":"IN","amount":290,
+                        "other_bank":"DOEL","other":"DW-earlier-a","dealt_before":false}));
+                    if scenario != FraudCase::GiftPool {
+                        history.push(json!({"ref":"TX-old-cash-a","at":"2041-05-01T08:45:00Z","dir":"OUT",
+                            "amount":265,"other_bank":"CASH","other":"CASH"}));
+                    }
+                    if scenario != FraudCase::SalaryCashOut {
+                        history.extend([
+                            json!({"ref":"TX-old-credit-b","at":"2041-05-01T09:11:00Z","dir":"IN","amount":188,
+                                "other_bank":"DOEL","other":"DW-earlier-b","dealt_before":false}),
+                            json!({"ref":"TX-old-cash-b","at":"2041-05-01T09:31:00Z","dir":"OUT",
+                                "amount":if scenario == FraudCase::PassThrough { 175 } else { 470 },"other_bank":"CASH","other":"CASH"})
+                        ]);
+                    }
                 }
                 if matches!(scenario, FraudCase::FastOutflow | FraudCase::ExpiredWatch | FraudCase::TwoSignals
                     | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage) {
@@ -519,7 +559,11 @@ async fn varied_fraud_fixture(
                 (200, json!({"account_id":"BC-target","bank":"BCB",
                     "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop) {"MERCHANT"} else {"PERSONAL"},
                     "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::TwoSignals|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
-                        "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":200,"monthly":[],
+                        "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
+                        "monthly":if scenario == FraudCase::DormantOutlier { json!([
+                            {"month":"2040-07","in":30,"out":20,"count":2},
+                            {"month":"2040-08","in":45,"out":19,"count":3}
+                        ]) } else { json!([]) },
                         "freezes":if prior_discovered || active.load(Ordering::SeqCst) { vec![hold] } else { vec![] }}),)
             } else if path.ends_with("/freezes/sandbox-hold") {
                 (200, hold)
@@ -537,7 +581,10 @@ async fn varied_fraud_fixture(
     let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
     sqlx::query("INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready) VALUES(true,$1,$2,repeat('0',64),true)")
         .bind(&url).bind("fraud-sandbox").execute(&pool).await.unwrap();
-    let rule = if scenario == FraudCase::Statement {
+    let rule = if scenario == FraudCase::PassThrough {
+        json!({"permanent":{"quote":"Trace required for a permanent freeze.","rule":{"evidence":["TRACE"],
+            "additional":[],"split":"ONE_PER_CASE_ACCOUNT"}}})
+    } else if scenario == FraudCase::Statement {
         json!({"permanent":{"quote":"Trace and statement required.","rule":{"evidence":["TRACE","STATEMENT"],
             "additional":[],"split":"ONE_PER_CASE_ACCOUNT"}}})
     } else {
@@ -547,6 +594,10 @@ async fn varied_fraud_fixture(
     let mut card = json!({"meta":{"id":"synthetic-fraud-policy","issuer":"BCB","title":"Synthetic policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":rule});
     card["extraction"]["kind"] = json!("MANUAL");
+    if scenario == FraudCase::DormantOutlier {
+        card["extraction"]["ranges"] = json!({"quote":"Usual personal largest incoming payment: 98.",
+            "rule":[{"account_type":"PERSONAL","largest_payment":98}]});
+    }
     if matches!(scenario, FraudCase::Renewable | FraudCase::NoRenewal) {
         card["extraction"]["temporary"]["rule"]["split"] = json!("ALLOWED");
         card["extraction"]["temporary"]["rule"]["renewable"] =
@@ -608,6 +659,16 @@ async fn varied_fraud_fixture(
         (FraudCase::Repayment, 80) => "Ager dharer taka pathaisi, eita vul hoise.",
         (FraudCase::PurchaseDispute, 90) => "জিনিসটা পাইনি, টাকা ফেরত চাই।",
         (FraudCase::PurchaseDispute, _) => "The order never arrived; I want my money back.",
+        (FraudCase::PassThrough, _) => {
+            "Someone impersonated the bursar and tricked me into sending this payment."
+        }
+        (FraudCase::GiftPool, _) => {
+            "I sent the group gift payment to the organizer but want to undo it."
+        }
+        (FraudCase::YearlyFee, _) => "The annual fee payment was higher than I expected.",
+        (FraudCase::SalaryCashOut, _) => {
+            "I think this outgoing payment to a coworker was a mistake."
+        }
         _ => "The transfer was not authorized.",
     };
     assert!(send(json!({"run_id":"sandbox-run","n":2,"kind":"MESSAGE","at":CITY_NOW,"id":"sandbox-message",
@@ -617,7 +678,25 @@ async fn varied_fraud_fixture(
         sqlx::query_scalar::<_, Option<String>>("SELECT a->>'tier' FROM engine_cases
         CROSS JOIN LATERAL jsonb_array_elements(state->'assessments') a WHERE a->>'account'='BC-target' AND NOT dirty").fetch_optional(&pool)
     };
-    within(|| async { assessment().await.unwrap().flatten().as_deref() == Some(tier) }).await;
+    let initial_tier = if scenario == FraudCase::PassThrough {
+        "SUSPECTED"
+    } else {
+        tier
+    };
+    within(|| async { assessment().await.unwrap().flatten().as_deref() == Some(initial_tier) })
+        .await;
+    if scenario == FraudCase::PassThrough {
+        // A successful local Reader classifies the deception claim; this exercises the deterministic rule.
+        let mut tx = lock_run(&pool).await;
+        sqlx::query(
+            "UPDATE engine_cases SET dirty=true,state=jsonb_set(state,'{intent}','\"theft\"')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        within(|| async { assessment().await.unwrap().flatten().as_deref() == Some(tier) }).await;
+    }
     let key = || {
         sqlx::query_scalar::<_, String>(
             "SELECT a->>'key' FROM engine_cases CROSS JOIN LATERAL
@@ -634,10 +713,15 @@ async fn varied_fraud_fixture(
                 .iter()
                 .any(|action| action["type"] == "REQUEST_FREEZE")
         );
+        let mut tx = lock_run(&pool).await;
         // Persist a successful judge result, exactly where a validated model response lands.
         // No model transport or provider credentials are used by this fixture.
-        sqlx::query("UPDATE engine_cases SET state=jsonb_set(state,'{assessments,0,model_involved}','true') WHERE state->'assessments'->0->>'key'=$1")
-            .bind(&before).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE engine_cases SET state=jsonb_set(state,'{record,steps}',(state->'record'->'steps') || $2)
+            WHERE state->'assessments'->0->>'key'=$1")
+            .bind(&before).bind(json!([{"key":format!("model:{before}"),"bank":"BCB","kind":"JUDGE",
+                "model_decision":{"verdict":"involved","confidence":0.96,"validation":"VALIDATED","citations":["current_trace","account_activity"]}}]))
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
         assert!(
             send(
                 json!({"run_id":"sandbox-run","n":3,"kind":"CALLER_UPDATE","at":CITY_NOW,
@@ -800,7 +884,10 @@ async fn varied_fraud_fixture(
             sqlx::query_scalar::<_, String>("SELECT city_action FROM engine_actions WHERE request->>'type'='REQUEST_FREEZE' AND state='pending'")
             .fetch_optional(&pool)
         };
-        let expiry = |n, freeze| json!({"run_id":"sandbox-run","n":n,"kind":"FREEZE_LAPSED","at":CITY_NOW,"freeze_id":freeze});
+        let expiry = |n, freeze| {
+            json!({"run_id":"sandbox-run","n":n,"kind":"FREEZE_LAPSED","at":"2041-05-01T10:19:00Z",
+            "freeze_id":freeze,"account_id":"BC-target","amount":100})
+        };
         let accepted = |n, action_id: String, freeze| {
             json!({"run_id":"sandbox-run","n":n,"kind":"ACTION_RESULT","at":CITY_NOW,"action_id":action_id,
             "result":{"status":"ACCEPTED","freeze_id":freeze,"kind":"TEMPORARY"}})
@@ -862,6 +949,11 @@ async fn varied_fraud_fixture(
         };
         within(|| async { sqlx::query_scalar::<_,bool>("SELECT NOT dirty AND EXISTS (SELECT 1 FROM jsonb_array_elements(state->'record'->'freezes') f WHERE f->>'id'=$1 AND f->>'status'='LAPSED') FROM engine_cases")
             .bind(freeze).fetch_one(&pool).await.unwrap_or(false) }).await;
+        if scenario == FraudCase::Renewable {
+            let estimate: i64 = sqlx::query_scalar("SELECT (request->>'observed_seconds')::bigint FROM engine_actions WHERE purpose='renew:sandbox-hold'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(estimate, 15 * 60);
+        }
         assert_eq!(
             posted
                 .lock()
@@ -913,6 +1005,15 @@ async fn varied_fraud_fixture(
     }
     drop(process);
     server.abort();
+}
+
+async fn lock_run(pool: &PgPool) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(-id) FROM city_runs")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 struct Process(std::process::Child);

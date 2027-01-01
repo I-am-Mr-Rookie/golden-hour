@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::TimeDelta;
 use serde::Serialize;
 
 use super::input::{ObservedTransfer, Time};
@@ -10,6 +11,8 @@ const ESTABLISHED_DAYS: i64 = 180;
 const RECENT_ACCOUNT_DAYS: i64 = 30;
 const RECENT_SIM_MINUTES: i64 = 72 * 60;
 const EVIDENCE_LIMIT: usize = 24;
+const PASS_THROUGH_WINDOW: TimeDelta = TimeDelta::minutes(30);
+const DORMANT_WINDOW: TimeDelta = TimeDelta::days(90);
 
 #[derive(Default)]
 pub(super) struct FlowStats {
@@ -64,6 +67,14 @@ pub struct RiskAssessment {
     pub sim_change_minutes: Option<i64>,
     pub shared_phone_count: usize,
     pub linked_source_accounts: usize,
+    pub prior_pass_through: Vec<PassThrough>,
+    pub dormant_outlier: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PassThrough {
+    pub credit_ref: String,
+    pub debit_ref: String,
 }
 
 pub(super) struct SignalContext<'a> {
@@ -159,6 +170,30 @@ impl FlowStats {
         let recent_sim = sim.is_some_and(|minutes| minutes < RECENT_SIM_MINUTES);
         let business = account.is_some_and(super::Account::business);
         let established = age.is_some_and(|days| days >= ESTABLISHED_DAYS) && past.len() >= 2;
+        let rows = context.rows.get(key).map_or(&[][..], Vec::as_slice);
+        let prior_pass_through =
+            if full && !business && !history.prior_deal_hint && history.new_senders > 0 {
+                self.first_credit
+                    .map_or_else(Vec::new, |credit| pass_through(state, key, rows, credit))
+            } else {
+                Vec::new()
+            };
+        let dormant_outlier = full
+            && !business
+            && history.new_senders > 0
+            && !history.prior_deal_hint
+            && age.is_some_and(|days| days >= ESTABLISHED_DAYS)
+            && prior_pass_through.is_empty()
+            && self.first_credit.is_some_and(|credit| {
+                let lower = credit - DORMANT_WINDOW;
+                state.covers(key, lower)
+                    && !rows.iter().any(|row| row.at >= lower && row.at < credit)
+            })
+            && median.is_some_and(|normal| {
+                u128::from(self.largest_credit) >= 3 * u128::from(normal.max(1))
+            })
+            && over_bank_range
+            && over_own_range;
 
         let mut reasons = Vec::new();
         if rapid_majority {
@@ -194,6 +229,12 @@ impl FlowStats {
         }
         if ordinary_two_way {
             reasons.push("monthly totals show regular two-way activity");
+        }
+        if prior_pass_through.len() >= 2 {
+            reasons.push("distinct new senders had separate earlier credits mostly paid out within thirty minutes");
+        }
+        if dormant_outlier {
+            reasons.push("dormant account received a new credit far above its own and the bank's usual range");
         }
 
         let mut uncertainty = Vec::new();
@@ -272,6 +313,8 @@ impl FlowStats {
             sim_change_minutes: sim,
             shared_phone_count: shared,
             linked_source_accounts: linked,
+            prior_pass_through,
+            dormant_outlier,
         }
     }
 
@@ -334,6 +377,81 @@ impl FlowStats {
             prior_deal_hint,
         }
     }
+}
+
+fn pass_through(
+    state: &TraceState,
+    key: &AccountKey,
+    rows: &[&ObservedTransfer],
+    root: Time,
+) -> Vec<PassThrough> {
+    if !state.covers(key, root - TimeDelta::days(1)) {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut exits = BTreeSet::new();
+    let mut evidence = Vec::new();
+    let mut pending = None::<(&ObservedTransfer, AccountKey)>;
+    for (index, &row) in rows.iter().enumerate().take_while(|(_, row)| row.at < root) {
+        let own_credit = row.to.key().as_ref() == Some(key);
+        let simultaneous = index > 0 && rows[index - 1].at == row.at
+            || rows.get(index + 1).is_some_and(|next| next.at == row.at);
+        if own_credit {
+            let sender = row.from.key();
+            let new = sender
+                .as_ref()
+                .is_some_and(|sender| sender != key && !seen.contains(sender))
+                && state
+                    .dealt_before
+                    .get(&(key.clone(), row.reference.clone()))
+                    != Some(&true);
+            pending = if new && !simultaneous && root - row.at <= TimeDelta::days(1) {
+                sender.clone().map(|sender| (row, sender))
+            } else {
+                None
+            };
+            seen.extend(sender);
+        } else if let Some(receiver) = row.to.key() {
+            seen.insert(receiver);
+        }
+        if simultaneous {
+            pending = None;
+        }
+        if own_credit || simultaneous {
+            continue;
+        }
+        let Some((credit, sender)) = pending.take() else {
+            continue;
+        };
+        if row.at - credit.at > PASS_THROUGH_WINDOW
+            || u128::from(row.amount) * 5 < u128::from(credit.amount) * 4
+            || u128::from(row.amount) * 5 > u128::from(credit.amount) * 6
+        {
+            continue;
+        }
+        // A pooled payout, refund, or repeated payment to the same recipient is not a second cycle.
+        if !row.to.cash()
+            && row.to.key().is_none_or(|receiver| {
+                receiver == sender
+                    || receiver == *key
+                    || !state
+                        .accounts
+                        .get(&receiver)
+                        .is_some_and(|account| account.full() && !account.business())
+                    || !exits.insert(receiver)
+            })
+        {
+            continue;
+        }
+        evidence.push(PassThrough {
+            credit_ref: credit.reference.clone(),
+            debit_ref: row.reference.clone(),
+        });
+        if evidence.len() == 4 {
+            break;
+        }
+    }
+    evidence
 }
 
 #[derive(Default)]

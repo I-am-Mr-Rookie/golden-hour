@@ -77,6 +77,54 @@ fn profile(state: &mut TraceState, id: &str, kind: &str) {
     history(state, id, vec![]);
 }
 
+#[test]
+fn staggered_cash_outs_from_distinct_senders_produce_separate_proof() {
+    let mut s = TraceState::default();
+    claim(&mut s, "root", "SRC", "TARGET", 740, 25);
+    profile(&mut s, "TARGET", "PERSONAL");
+    observe(&mut s, "credit-a", "GIVER-A", "TARGET", 380, 1);
+    observe(&mut s, "cash-a", "TARGET", "CASH", 340, 8);
+    observe(&mut s, "credit-b", "GIVER-B", "TARGET", 510, 10);
+    observe(&mut s, "cash-b", "TARGET", "CASH", 455, 22);
+    let result = s.snapshot(NOW).unwrap();
+    let risk = &result.cases[0]
+        .accounts
+        .iter()
+        .find(|a| a.key == key("TARGET"))
+        .unwrap()
+        .risk;
+    assert_eq!(risk.prior_pass_through.len(), 2);
+    assert_eq!(risk.prior_pass_through[1].debit_ref, "cash-b");
+}
+
+#[test]
+fn gift_pooling_and_one_salary_cashout_are_not_repeated_pass_through() {
+    for (credits, cash) in [(3, 700), (1, 400)] {
+        let mut s = TraceState::default();
+        claim(&mut s, "root", "SRC", "TARGET", 510, 25);
+        profile(&mut s, "TARGET", "PERSONAL");
+        for i in 0..credits {
+            observe(
+                &mut s,
+                &format!("gift-{i}"),
+                &format!("SENDER-{i}"),
+                "TARGET",
+                400,
+                i + 1,
+            );
+        }
+        observe(&mut s, "pooled-payment", "TARGET", "CASH", cash, 9);
+        let result = s.snapshot(NOW).unwrap();
+        let risk = &result.cases[0]
+            .accounts
+            .iter()
+            .find(|a| a.key == key("TARGET"))
+            .unwrap()
+            .risk;
+        assert!(risk.prior_pass_through.len() < 2);
+    }
+}
+
 fn retained(case: &CaseTrace, account: &str) -> u64 {
     case.accounts
         .iter()

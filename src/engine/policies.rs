@@ -404,9 +404,14 @@ impl Engine {
         if let Some((basis, amount, evidence, temporary, minutes, renewal)) = selected {
             let channel = rules.channel.as_ref().map(|r| r.rule.name.as_str());
             // The key is the bank-affecting intent, not the observation time.
+            let observed = if temporary {
+                shortest_observed_hold(run, bank, basis).await?
+            } else {
+                None
+            };
             let body = json!({"type":"REQUEST_FREEZE","account_id":account.account_id,"amount":amount,
                 "basis":basis,"evidence":evidence,"channel":channel,"temporary":temporary,
-                "retained":retained,"checked_at":at,"assessment":assessment_key,"rule_minutes":minutes,
+                "retained":retained,"checked_at":at,"assessment":assessment_key,"rule_minutes":minutes,"observed_seconds":observed,
                 "renewal_of":if renewal { one_lapsed.as_deref() } else { None }});
             let purpose = if renewal {
                 format!(
@@ -884,6 +889,29 @@ pub(super) fn incoming(case: &Case, bank: &str, account: &str) -> Vec<String> {
         })
         .filter_map(|edge| edge["ref"].as_str().map(str::to_owned))
         .collect()
+}
+
+async fn shortest_observed_hold(
+    run: &CityRun,
+    bank: &str,
+    basis: &str,
+) -> Result<Option<i64>, Error> {
+    Ok(sqlx::query_scalar("SELECT min(seconds)::bigint FROM (
+        SELECT extract(epoch FROM COALESCE(f->>'lapsed_at', lapse.at)::timestamptz - (f->>'at')::timestamptz) AS seconds
+        FROM city_runs r JOIN engine_cases c ON c.run_id=r.id
+        CROSS JOIN LATERAL jsonb_array_elements(c.state->'record'->'freezes') f
+        LEFT JOIN LATERAL (
+            SELECT e.payload->>'at' AS at FROM city_events e WHERE e.run_id=r.id AND e.kind='FREEZE_LAPSED'
+              AND f->>'lapsed_at' IS NULL AND e.processed_at IS NOT NULL
+              AND e.payload->>'freeze_id'=f->>'id' AND e.payload->>'account_id'=f->>'account'
+              AND e.payload->'amount'=f->'amount' AND jsonb_typeof(e.payload->'at')='string'
+            ORDER BY e.n LIMIT 1
+        ) lapse ON true
+        WHERE r.city_url=$1 AND r.city_instance=$2 AND f->>'bank'=$3 AND f->>'basis'=$4
+            AND f->>'kind'='TEMPORARY' AND f->>'status'='LAPSED' AND f->'accepted_time_verified' IS DISTINCT FROM 'false'::jsonb
+        ) x WHERE seconds >= 1")
+        .bind(&run.city.source.city_url).bind(&run.city.source.city_instance).bind(bank).bind(basis)
+        .fetch_one(&run.city.pool).await?)
 }
 
 fn held(case: &Case, account: &str) -> i64 {

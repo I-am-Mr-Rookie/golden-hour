@@ -6,7 +6,7 @@ use super::{
     string, transfer_reference,
 };
 use crate::{
-    ai::{self, BudgetScope, Claim, Disposition, Intent, Language},
+    ai::{self, BudgetScope, Claim, Intent, Language},
     assistance,
     city::{Account, AccountView, CityRun, CloseCase, Error, ErrorCode, Outcome},
     runtime::{Clock, parse_time},
@@ -346,6 +346,37 @@ impl Engine {
                 break;
             }
         }
+        let mut active_rules = HashMap::new();
+        for (key, account) in &accounts {
+            let rules = match active_rules.entry(&key.bank) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(self.policies.at(run, &key.bank, clock.at).await?)
+                }
+            };
+            if let Some(ranges) = &rules.ranges {
+                for range in &ranges.rule {
+                    if range
+                        .account_type
+                        .eq_ignore_ascii_case(&account.account_type)
+                        && let Some(max) = range
+                            .largest_payment
+                            .or(range.monthly_received)
+                            .and_then(|value| u64::try_from(value).ok())
+                            .filter(|max| *max > 0)
+                    {
+                        trace
+                            .observe_bank_range(
+                                key.bank.clone(),
+                                account.account_type.clone(),
+                                max,
+                                ranges.basis.clone(),
+                            )
+                            .map_err(|_| Error::InvalidResponse)?;
+                    }
+                }
+            }
+        }
         let snapshot = trace.snapshot(&now).map_err(|_| Error::InvalidResponse)?;
         let report = snapshot
             .cases
@@ -429,7 +460,14 @@ impl Engine {
             {
                 AssessmentTier::Honest
             } else {
-                fraud::tier(row, current, source_sim)
+                fraud::tier(
+                    row,
+                    current,
+                    source_sim,
+                    case.intent == Intent::Theft
+                        && transfer.to_bank == *bank
+                        && transfer.to_account == *account,
+                )
             };
             if tier != AssessmentTier::Honest
                 && (row.retained == 0
@@ -443,11 +481,7 @@ impl Engine {
             {
                 tier = AssessmentTier::Uncertain;
             }
-            let rules = if matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected) {
-                Some(self.policies.at(run, bank, clock.at).await?)
-            } else {
-                None
-            };
+            let rules = active_rules.get(bank);
             // Start judgment now; the eligible temporary request must not wait for it.
             let independent_signals = fraud::independent_signals(risk, source_sim);
             let judge_needed = matches!(tier, AssessmentTier::Suspected | AssessmentTier::Involved)
@@ -489,6 +523,7 @@ impl Engine {
                     "linked_verified_source_accounts":risk.linked_source_accounts,"shared_phone_count":risk.shared_phone_count,
                     "recent_receiver_sim_change":risk.sim_change_minutes.is_some_and(|mins| (0..4320).contains(&mins)),
                     "recent_caller_sim_change_before_transfer":source_sim,"reasons":risk.reasons,
+                    "repeated_pass_through":risk.prior_pass_through,"dormant_outlier":risk.dormant_outlier,
                     "prior_bank_corrections":corrections}),
                 },
             ];
@@ -512,10 +547,7 @@ impl Engine {
                 .map(|step| &step["model_decision"]);
             let model_involved = completed.is_some_and(|decision| {
                 decision["validation"] == "VALIDATED" && decision["verdict"] == "involved"
-            }) || completed.is_none()
-                && case
-                    .assessment(bank, account)
-                    .is_some_and(|prior| prior.key == key && prior.model_involved);
+            });
             let model_veto = completed.is_some_and(|decision| {
                 decision["validation"] == "VALIDATED" && decision["verdict"] == "honest"
             });
@@ -545,6 +577,9 @@ impl Engine {
             let reason = match tier {
                 AssessmentTier::Honest => {
                     "Bank records show earlier dealings or protected business activity."
+                }
+                AssessmentTier::Involved if risk.prior_pass_through.len() >= 2 => {
+                    "The verified first-time transfer and repeated earlier pass-through support the reported theft."
                 }
                 AssessmentTier::Involved => {
                     "The verified transfer and multiple activity signals support involvement."
@@ -622,7 +657,7 @@ impl Engine {
             }
             if !case.closed
                 && matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected)
-                && let Some(rules) = &rules
+                && let Some(rules) = rules
             {
                 self.plan_freeze(
                     run,

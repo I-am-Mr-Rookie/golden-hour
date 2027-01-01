@@ -90,7 +90,22 @@ impl Engine {
             "FREEZE_LAPSED" => {
                 let freeze = string(event, "freeze_id")?;
                 for mut case in cases(run, false).await? {
-                    if case.mark_freeze(freeze, "LAPSED") {
+                    if let Some(row) = case.record["freezes"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                        .find(|row| {
+                            row["id"] == freeze
+                                && row["account"] == event["account_id"]
+                                && row["amount"] == event["amount"]
+                                && row["kind"] == "TEMPORARY"
+                                && matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+                        })
+                    {
+                        row["lapsed_at"] = event["at"].clone();
+                        row["status"] = json!("LAPSED");
+                        case.next_hold_review = Some(string(event, "at")?.to_owned());
+                        case.update_frozen();
                         let bank = case.freeze_bank(freeze).to_owned();
                         case.step(
                             &format!("event:{n}"),

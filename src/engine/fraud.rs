@@ -7,7 +7,12 @@ use crate::{
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::Value;
 
-pub(super) fn tier(row: &AccountTrace, current: &Account, source_sim: bool) -> AssessmentTier {
+pub(super) fn tier(
+    row: &AccountTrace,
+    current: &Account,
+    source_sim: bool,
+    direct_theft_claim: bool,
+) -> AssessmentTier {
     let risk = &row.risk;
     let business = is_business(current);
     if risk.route == Route::Honest || risk.prior_relationship_days > 0 || risk.prior_deal_hint {
@@ -28,8 +33,11 @@ pub(super) fn tier(row: &AccountTrace, current: &Account, source_sim: bool) -> A
     {
         return AssessmentTier::Uncertain;
     }
-    if risk.route == Route::Involved {
+    if risk.route == Route::Involved || direct_theft_claim && risk.prior_pass_through.len() >= 2 {
         return AssessmentTier::Involved;
+    }
+    if risk.prior_pass_through.len() >= 2 || risk.dormant_outlier {
+        return AssessmentTier::Suspected;
     }
     let unusual = risk.reasons.iter().any(|reason| {
         matches!(
@@ -110,8 +118,8 @@ pub(super) fn independent_signals(risk: &RiskAssessment, source_sim: bool) -> u8
             .account_age_days
             .is_some_and(|days| (0..=30).contains(&days));
     [
-        risk.rapid_share_percent >= 50,
-        concentrated_recent_inflow,
+        risk.rapid_share_percent >= 50 || risk.prior_pass_through.len() >= 2,
+        concentrated_recent_inflow || risk.dormant_outlier,
         risk.linked_source_accounts > 1,
         source_sim,
     ]
@@ -125,15 +133,20 @@ pub(super) fn credible_expiry(
     rule_minutes: Option<u32>,
 ) -> Option<DateTime<FixedOffset>> {
     let accepted = parse_time(row["at"].as_str()?).ok()?;
-    // Receipts can lapse sooner than the document duration; never plan around more than 20 minutes.
-    let fallback = accepted.checked_add_signed(TimeDelta::minutes(i64::from(
-        rule_minutes.unwrap_or(20).min(20),
-    )))?;
+    let observed = row["observed_seconds"].as_i64().filter(|value| *value > 0);
+    let printed = rule_minutes.map(|minutes| i64::from(minutes) * 60);
     let reported = row["expires_at"]
         .as_str()
         .and_then(|at| parse_time(at).ok())
         .filter(|reported| *reported >= accepted);
-    Some(reported.map_or(fallback, |reported| reported.min(fallback)))
+    observed
+        .into_iter()
+        .chain(printed)
+        .filter_map(|seconds| {
+            TimeDelta::try_seconds(seconds).and_then(|d| accepted.checked_add_signed(d))
+        })
+        .chain(reported)
+        .min()
 }
 
 pub(super) fn next_review(case: &Case, now: DateTime<FixedOffset>) -> Option<String> {
@@ -147,20 +160,25 @@ pub(super) fn next_review(case: &Case, now: DateTime<FixedOffset>) -> Option<Str
             {
                 return None;
             }
-            let expiry = credible_expiry(
-                row,
-                row["rule_minutes"]
-                    .as_u64()
-                    .and_then(|minutes| u32::try_from(minutes).ok()),
-            )?;
-            // Keep reviewing until City reports a result, including when a deadline estimate was early.
-            let target = expiry - TimeDelta::minutes(11);
+            let minutes = row["rule_minutes"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
             let regular = now + TimeDelta::minutes(2);
-            Some(if now < target {
-                regular.min(target)
-            } else {
-                regular
-            })
+            let mut targets = [None; 2];
+            targets[0] =
+                credible_expiry(row, minutes).map(|expiry| expiry - TimeDelta::minutes(11));
+            targets[1] = minutes.and_then(|minutes| {
+                let accepted = parse_time(row["at"].as_str()?).ok()?;
+                Some(accepted + TimeDelta::seconds(i64::from(minutes) * 30))
+            });
+            // Keep reviewing even when a receipt or duration is unavailable.
+            Some(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .filter(|target| *target > now)
+                    .fold(regular, |at, target| at.min(target)),
+            )
         })
         .min()
         .map(|at| at.to_rfc3339())

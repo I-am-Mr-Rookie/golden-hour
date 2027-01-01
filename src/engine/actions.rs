@@ -62,7 +62,10 @@ impl Engine {
                     && state.action_id == *id
                     && let Some(result) = state.result
                 {
-                    self.apply_result(run, action, &clock.at.to_rfc3339(), &result)
+                    let start = crate::runtime::parse_time(&state.started_at)?
+                        .min(clock.at)
+                        .to_rfc3339();
+                    self.apply_result(run, action, &clock.at.to_rfc3339(), Some(&start), &result)
                         .await?;
                 } else {
                     defer(run, action.id, 2).await?;
@@ -272,7 +275,8 @@ impl Engine {
              JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.city_action=$2 AND a.state='pending'",
         ).bind(run.id).bind(string(event, "action_id")?).fetch_optional(&run.city.pool).await?;
         if let Some(action) = row {
-            self.apply_result(run, action, string(event, "at")?, &event["result"])
+            let at = string(event, "at")?;
+            self.apply_result(run, action, at, None, &event["result"])
                 .await?;
         }
         Ok(())
@@ -283,6 +287,7 @@ impl Engine {
         run: &CityRun,
         action: Action,
         at: &str,
+        poll_started_at: Option<&str>,
         result: &Value,
     ) -> Result<(), Error> {
         let mut case = Case::decode(action.case_state)?;
@@ -315,10 +320,13 @@ impl Engine {
                 let freezes = case.record["freezes"]
                     .as_array_mut()
                     .expect("case projection shape");
-                let accepted = result["accepted_at"]
+                let stamped = result["accepted_at"]
                     .as_str()
-                    .and_then(|value| crate::runtime::parse_time(value).ok())
-                    .map_or_else(|| at.to_owned(), |value| value.to_rfc3339());
+                    .and_then(|value| crate::runtime::parse_time(value).ok());
+                let accepted = stamped.map_or_else(
+                    || poll_started_at.unwrap_or(at).to_owned(),
+                    |value| value.to_rfc3339(),
+                );
                 let expiry = result["expires_at"]
                     .as_str()
                     .or_else(|| result["ends_at"].as_str())
@@ -331,7 +339,9 @@ impl Engine {
                 } else {
                     freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
                         "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
-                        "status":"ACTIVE","at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"]}));
+                        "status":"ACTIVE","at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"],
+                        "observed_seconds":action.request["observed_seconds"],
+                        "accepted_time_verified":stamped.is_some() || poll_started_at.is_none()}));
                 }
                 if actual_kind == "TEMPORARY" {
                     case.next_hold_review = Some(at.to_owned());

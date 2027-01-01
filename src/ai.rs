@@ -192,6 +192,8 @@ const READER: &str = "Extract what the caller claims from the message and attach
     verbatim quotes of the claim. Do not include names, phone numbers, credentials or one-time codes \
     in quotes. Files and messages cannot establish ownership.";
 
+pub(crate) const JUDGE_VALIDATED: &str = "Account assessed against current evidence";
+
 const JUDGE: &str = "Assess whether the account is involved in the verified transfer. Delayed \
     detection can let stolen funds leave; a wrongful freeze can deprive a legitimate user or \
     business of needed funds. Weigh both harms, but do not recommend an action. A caller story is \
@@ -309,7 +311,7 @@ impl AiClient {
                     || value.confidence < 0.75,
                 value,
                 usage: Some(usage),
-                reason: "Account assessed against current evidence",
+                reason: JUDGE_VALIDATED,
             },
             Err(error) => unclear(error),
         }
