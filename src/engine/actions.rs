@@ -482,6 +482,13 @@ async fn reconcile_action_result(
     id: &str,
     event: &Value,
 ) -> Result<Option<Action>, Error> {
+    let result = &event["result"];
+    if result["status"] != "ACCEPTED" {
+        return Ok(None);
+    }
+    let Some(freeze_id) = result["freeze_id"].as_str() else {
+        return Ok(None);
+    };
     let unbound: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM engine_actions a JOIN engine_cases c ON c.id=a.case_id
@@ -513,6 +520,9 @@ async fn reconcile_action_result(
         return Err(Error::InvalidResponse);
     }
     let kind = city.action_type.as_str();
+    if !matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE") {
+        return Ok(None);
+    }
     let mut candidates = sqlx::query_as::<_, Action>(
         "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
          JOIN engine_cases c ON c.id=a.case_id
@@ -523,77 +533,72 @@ async fn reconcile_action_result(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let result = &event["result"];
-    if result["status"] == "ACCEPTED"
-        && matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE")
-    {
-        let Some(freeze_id) = result["freeze_id"].as_str() else {
-            return Ok(None);
-        };
-        let freeze = match run.freeze(freeze_id).await {
-            Err(Error::Rejected {
-                status: 404,
-                code: ErrorCode::FreezeNotFound,
-            }) => return Ok(None),
-            result => result?,
-        };
-        if freeze.freeze_id != freeze_id
-            || !matches!(freeze.kind.as_str(), "TEMPORARY" | "PERMANENT")
-            || result["kind"]
-                .as_str()
-                .is_some_and(|kind| kind != freeze.kind)
-        {
-            return Ok(None);
-        }
-        if kind == "RELEASE_FREEZE" {
-            // A release cites a separate rule, and its result does not include the hold's kind.
-            let prior_hold: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM engine_cases WHERE run_id=$1
-                 AND state->'record'->'freezes' @> $2::jsonb)",
-            )
-            .bind(run.id)
-            .bind(
-                json!([{"id":freeze_id,"account":freeze.account_id,"amount":freeze.amount,
-                "kind":freeze.kind,"basis":freeze.basis}]),
-            )
-            .fetch_one(&run.city.pool)
-            .await?;
-            if !prior_hold || freeze.status != "RELEASED" {
-                return Ok(None);
-            }
-        }
-        candidates.retain(|action| {
-            let request = &action.request;
-            request["account_id"] == freeze.account_id
-                && request["amount"] == freeze.amount
-                && (kind == "RELEASE_FREEZE"
-                    || freeze
-                        .basis
-                        .as_deref()
-                        .is_some_and(|basis| request["basis"] == basis))
-                && match kind {
-                    "REQUEST_FREEZE" => {
-                        result["kind"] == freeze.kind
-                            && request["temporary"].as_bool().unwrap_or(false)
-                                == (freeze.kind == "TEMPORARY")
-                    }
-                    "CONFIRM_FREEZE" => {
-                        request["freeze_id"] == freeze_id && freeze.kind == "PERMANENT"
-                    }
-                    _ => request["freeze_id"] == freeze_id,
-                }
-        });
-    }
-    let Some(action) = candidates.pop() else {
-        return Ok(None);
+    let freeze = match run.freeze(freeze_id).await {
+        Err(Error::Rejected {
+            status: 404,
+            code: ErrorCode::FreezeNotFound,
+        }) => return Ok(None),
+        result => result?,
     };
+    if freeze.freeze_id != freeze_id
+        || !matches!(freeze.kind.as_str(), "TEMPORARY" | "PERMANENT")
+        || result["kind"]
+            .as_str()
+            .is_some_and(|kind| kind != freeze.kind)
+    {
+        return Ok(None);
+    }
+    if kind == "RELEASE_FREEZE" {
+        // A release cites a separate rule, and its result does not include the hold's kind.
+        let prior_hold: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM engine_cases WHERE run_id=$1
+             AND state->'record'->'freezes' @> $2::jsonb)",
+        )
+        .bind(run.id)
+        .bind(
+            json!([{"id":freeze_id,"account":freeze.account_id,"amount":freeze.amount,
+            "kind":freeze.kind,"basis":freeze.basis}]),
+        )
+        .fetch_one(&run.city.pool)
+        .await?;
+        if !prior_hold || freeze.status != "RELEASED" {
+            return Ok(None);
+        }
+    }
+    candidates.retain(|action| {
+        let request = &action.request;
+        request["account_id"] == freeze.account_id
+            && request["amount"] == freeze.amount
+            && (kind == "RELEASE_FREEZE"
+                || freeze
+                    .basis
+                    .as_deref()
+                    .is_some_and(|basis| request["basis"] == basis))
+            && match kind {
+                "REQUEST_FREEZE" => {
+                    result["kind"] == freeze.kind
+                        && request["temporary"].as_bool().unwrap_or(false)
+                            == (freeze.kind == "TEMPORARY")
+                }
+                "CONFIRM_FREEZE" => {
+                    request["freeze_id"] == freeze_id && freeze.kind == "PERMANENT"
+                }
+                _ => request["freeze_id"] == freeze_id,
+            }
+    });
+    if candidates.is_empty() {
+        return Ok(None);
+    }
     let at = string(event, "at")?;
-    if !candidates.is_empty() {
+    if candidates.len() > 1 {
+        let ids: Vec<i64> = candidates.iter().map(|row| row.id).collect();
+        let action = candidates.pop().expect("non-empty candidates");
         let dirty: bool = sqlx::query_scalar("SELECT dirty FROM engine_cases WHERE id=$1")
             .bind(&action.case_id)
             .fetch_one(&run.city.pool)
             .await?;
         let mut case = Case::decode(action.case_state)?;
+        case.record["unsure"] = json!(true);
         case.step(
             &format!("event:{n}"),
             at,
@@ -604,9 +609,20 @@ async fn reconcile_action_result(
             "More than one sent request matches this City result.",
             None,
         );
-        case.save(run, dirty).await?;
+        let mut tx = run.city.pool.begin().await?;
+        sqlx::query(
+            "UPDATE engine_actions SET state='done', summary=$2
+             WHERE id = ANY($1) AND state='queued' AND city_action IS NULL",
+        )
+        .bind(&ids)
+        .bind(json!({"status": "UNCERTAIN", "action_id": id}))
+        .execute(&mut *tx)
+        .await?;
+        case.store(run.id, dirty, &mut tx).await?;
+        tx.commit().await?;
         return Ok(None);
     }
+    let action = candidates.pop().expect("single candidate");
     crate::runtime::parse_time(&city.ready_at)?;
     // The run's poll lock serializes dispatch and event processing.
     let bound = sqlx::query(

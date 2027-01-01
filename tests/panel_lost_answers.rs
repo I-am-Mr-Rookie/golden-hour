@@ -378,16 +378,29 @@ async fn panel_close_504_partial_snapshot_no_rearm(pool: PgPool) {
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
 async fn panel_gateway_applied_freeze(pool: PgPool) {
-    gateway_applied_freeze(pool, false).await;
+    gateway_applied_freeze(pool, FreezeCase::Unique).await;
 }
 
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
 async fn panel_gateway_applied_freeze_two_intents(pool: PgPool) {
-    gateway_applied_freeze(pool, true).await;
+    gateway_applied_freeze(pool, FreezeCase::Duplicate).await;
 }
 
-async fn gateway_applied_freeze(pool: PgPool, duplicate: bool) {
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn panel_gateway_rejected_freeze_not_bound(pool: PgPool) {
+    gateway_applied_freeze(pool, FreezeCase::Rejected).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreezeCase {
+    Unique,
+    Duplicate,
+    Rejected,
+}
+
+async fn gateway_applied_freeze(pool: PgPool, mode: FreezeCase) {
     let opened = Arc::new(AtomicUsize::new(0));
     let captured = opened.clone();
     let actions = Arc::new(AtomicUsize::new(0));
@@ -494,8 +507,18 @@ async fn gateway_applied_freeze(pool: PgPool, duplicate: bool) {
              ON w.intent='engine-action:'||a.id WHERE a.purpose='eligible' AND w.state='uncertain')",
         ).fetch_one(&pool).await.unwrap()
     }).await;
-    if duplicate {
+    if mode == FreezeCase::Duplicate {
         let mut tx = lock_run(&pool).await;
+        sqlx::query(
+            "UPDATE engine_cases SET state=jsonb_set(state,'{record,unsure}','false'::jsonb)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE case_records SET record=jsonb_set(record,'{unsure}','false'::jsonb)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         sqlx::query(
             "WITH other AS (
                 INSERT INTO engine_actions(case_id,purpose,bank,request)
@@ -514,7 +537,12 @@ async fn gateway_applied_freeze(pool: PgPool, duplicate: bool) {
         tx.commit().await.unwrap();
     }
 
-    let result = json!({"run_id":"fixture-run","n":3,"kind":"ACTION_RESULT","at":"2040-05-01T10:06:00Z","action_id":"alreadysent","result":{"status":"ACCEPTED","freeze_id":"applied-hold","kind":"PERMANENT"}});
+    let payload = if mode == FreezeCase::Rejected {
+        json!({"status":"REJECTED","reason":"INSUFFICIENT_FUNDS"})
+    } else {
+        json!({"status":"ACCEPTED","freeze_id":"applied-hold","kind":"PERMANENT"})
+    };
+    let result = json!({"run_id":"fixture-run","n":3,"kind":"ACTION_RESULT","at":"2040-05-01T10:06:00Z","action_id":"alreadysent","result":payload});
     assert!(send(result).send().await.unwrap().status().is_success());
     within(|| async {
         sqlx::query_scalar::<_, bool>("SELECT processed_at IS NOT NULL FROM city_events WHERE n=3")
@@ -523,9 +551,17 @@ async fn gateway_applied_freeze(pool: PgPool, duplicate: bool) {
             .unwrap()
     })
     .await;
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT state,city_action,ready_city FROM engine_actions WHERE purpose IN ('eligible','other') ORDER BY id",
+    type ActionRow = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<ActionRow> = sqlx::query_as(
+        "SELECT state,city_action,ready_city,summary->>'status' FROM engine_actions WHERE purpose IN ('eligible','other') ORDER BY id",
     ).fetch_all(&pool).await.unwrap();
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM((request->>'amount')::bigint),0)::bigint FROM engine_actions
+         WHERE request->>'type'='REQUEST_FREEZE' AND state IN ('queued','pending')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let record: Value = sqlx::query_scalar("SELECT record FROM case_records")
         .fetch_one(&pool)
         .await
@@ -536,33 +572,50 @@ async fn gateway_applied_freeze(pool: PgPool, duplicate: bool) {
         .iter()
         .filter(|row| row["id"] == "applied-hold")
         .collect::<Vec<_>>();
-    if duplicate {
-        assert_eq!(rows, vec![("queued".to_owned(), None, None); 2]);
-        assert!(holds.is_empty());
-        assert!(
-            record["steps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|step| step["kind"] == "REQUEST_FREEZE" && step["result"] == "UNCERTAIN"),
-            "expected an uncertain freeze step"
-        );
-    } else {
-        assert_eq!(
-            rows,
-            vec![(
-                "done".to_owned(),
-                Some("alreadysent".to_owned()),
-                Some("2040-05-01T10:06:00Z".to_owned())
-            )]
-        );
-        assert_eq!(holds.len(), 1);
-        assert_eq!(holds[0]["kind"], "PERMANENT");
-        assert_eq!(holds[0]["amount"], 7);
+    match mode {
+        FreezeCase::Duplicate => {
+            assert_eq!(
+                rows,
+                vec![("done".to_owned(), None, None, Some("UNCERTAIN".to_owned())); 2]
+            );
+            assert_eq!(reserved, 0);
+            assert_eq!(record["unsure"], json!(true));
+            assert!(holds.is_empty());
+            assert!(
+                record["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["kind"] == "REQUEST_FREEZE" && step["result"] == "UNCERTAIN"),
+                "expected an uncertain freeze step"
+            );
+            assert!(action_reads.load(Ordering::SeqCst) >= 2);
+            assert!(freeze_reads.load(Ordering::SeqCst) >= 2);
+        }
+        FreezeCase::Rejected => {
+            assert_eq!(rows, vec![("queued".to_owned(), None, None, None)]);
+            assert!(holds.is_empty());
+            assert_eq!(action_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(freeze_reads.load(Ordering::SeqCst), 0);
+        }
+        FreezeCase::Unique => {
+            assert_eq!(
+                rows,
+                vec![(
+                    "done".to_owned(),
+                    Some("alreadysent".to_owned()),
+                    Some("2040-05-01T10:06:00Z".to_owned()),
+                    Some("ACCEPTED".to_owned())
+                )]
+            );
+            assert_eq!(holds.len(), 1);
+            assert_eq!(holds[0]["kind"], "PERMANENT");
+            assert_eq!(holds[0]["amount"], 7);
+            assert!(action_reads.load(Ordering::SeqCst) >= 2);
+            assert!(freeze_reads.load(Ordering::SeqCst) >= 2);
+        }
     }
     assert_eq!(actions.load(Ordering::SeqCst) - 2, 1);
-    assert!(action_reads.load(Ordering::SeqCst) >= 2);
-    assert!(freeze_reads.load(Ordering::SeqCst) >= 2);
     drop(process);
     server.abort();
 }
