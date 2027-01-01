@@ -1,6 +1,6 @@
 # The case page: what the officer sees, in this order
 
-Koushik's picture from 11:20, compared with the live page. Keep the look we have, close to Linear. Today the page shows neither the customer's message nor our reply, and the accounts have no labels.
+Design brief for the case page (keep the look close to Linear).
 
 1. **One sentence at the top.** What happened, where the money is now and what happens next. Example: "Tk 20,000 went to an account at Neon. Nothing is frozen now. The case is closed."
 2. **The conversation.** The customer's message, the questions we asked, the answers, and our final reply, each with its time. Mark the customer's words as a claim. If a case has several callers, show each one.
@@ -15,9 +15,9 @@ Rules:
 - The case list opens with the open and urgent cases first. Write "Lost" and "Closed", never LOST or RUN_ENDED.
 - It has to work on a phone: the map turns into a vertical list of circles.
 
-## What the backend has to add (checked on d8981d9, 11:25)
+## Case record fields provided by the backend
 
-`src/engine/casework.rs` stores only `{"bank","language"}` per caller, so the page can't show a conversation. Additions to the case record, passed on by `src/portal/records.rs` under the same bank rule as today:
+`src/engine/casework.rs` writes these fields and `src/portal/records.rs` passes them on under the bank visibility rule:
 - `callers[]`: also `name`, `message`, `at`
 - `talk[]`: `{"at","bank","from":"CALLER"|"US","text","evidence"}` for our questions, the answers and the final reply
 - `accounts[]`: `{"bank","account","role":"CALLER"|"SUSPECTED"|"PASSED"|"ORDINARY"|"UNSURE","why":[],"evidence":[],"frozen":0}`. `why` comes from the signals the engine really used, never written afterwards. For another bank, leave out `account`, `why` and `evidence`.

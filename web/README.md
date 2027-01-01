@@ -31,14 +31,14 @@ Bank accounts only see the cases, steps, documents, and fields that the real bac
 
 Read [CASE-PAGE.md](./CASE-PAGE.md) before making UI changes. It describes what the officer should see on the case page and in what order.
 
-Note: the planned fields `talk` and `accounts` (plus `callers[].at`) exist only in the sample data (`demo/data.mjs`) until the backend sends them. Handle them as optional in `desk.ts` so the live build keeps working.
+The backend sends `talk`, `accounts`, and `callers[].at` (bank-scoped by `src/portal/records.rs`); keep handling them as optional in `desk.ts` for older records.
 
 ## Files in `web/`
 
 - `CASE-PAGE.md`: design brief for the case page redesign.
 - `index.html`: page shell that loads `/desk.css` and `/desk.js`.
 - `desk.ts`: all UI screens, navigation, and `/api/...` calls.
-- `desk.css`: layout, colors, and responsive styles. Keep the existing fonts (`Anek Latin`, `Anek Bangla`, `Sometype Mono`).
+- `desk.css`: layout, colors, and responsive styles. Keep the existing fonts (`IBM Plex Sans`, `Anek Bangla Variable`, `IBM Plex Mono`).
 - `demo/server.mjs`: local demo server and esbuild watcher for `npm run demo`.
 - `demo/data.mjs`: invented sample users, cases, notices, and documents.
 - `package.json`: scripts (`demo`, `build`, `check`, `bundle`, `watch`).

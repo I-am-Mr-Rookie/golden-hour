@@ -314,10 +314,6 @@ small{font-size:12.5px;display:block}
 .chip-lbl{font-size:11.5px;font-weight:500;color:var(--muted)}
 .step-cost{margin-top:6px;font-family:var(--mono);font-size:11px}
 
-.all-steps{padding:10px 14px;border:1px solid var(--line);border-radius:9px;background:var(--sidebar)}
-.all-steps summary{font-size:13px;font-weight:600;color:var(--ink)}
-.all-steps .timeline{margin-top:14px}
-
 /* Right Properties Rail */
 .case-props{position:sticky;top:0;padding:22px 20px;border-left:1px solid var(--line);background:#FFFFFF;display:grid;gap:20px;align-content:start}
 .prop-group{display:grid;gap:10px;padding-bottom:18px;border-bottom:1px solid var(--line-soft)}

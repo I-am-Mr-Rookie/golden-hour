@@ -10,8 +10,6 @@
   },
   "devDependencies": {
     "@fontsource-variable/anek-bangla": "6.0.0",
-    "@fontsource-variable/anek-latin": "6.0.2",
-    "@fontsource-variable/sometype-mono": "6.0.1",
     "@fontsource/ibm-plex-mono": "^6.0.2",
     "@fontsource/ibm-plex-sans": "^6.0.2",
     "esbuild": "0.28.2",
