@@ -77,7 +77,20 @@ pub(crate) async fn run(city: &CityClient, pool: &PgPool) -> HResult<()> {
     }
     let allow_paid = env::var("HYDRATE_ALLOW_PAID").as_deref() == Ok("1");
     let approval = env::var("HYDRATE_APPROVE_SHA256").ok();
-    process(city, pool, &root, mode, allow_paid, approval.as_deref()).await
+    let replacement = match env::var("HYDRATE_REPLACE_SHA256") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid HYDRATE_REPLACE_SHA256"),
+    };
+    process(
+        city,
+        pool,
+        &root,
+        mode,
+        allow_paid,
+        (approval.as_deref(), replacement.as_deref()),
+    )
+    .await
 }
 
 async fn process(
@@ -86,16 +99,20 @@ async fn process(
     root: &Path,
     mode: Mode,
     allow_paid: bool,
-    approval: Option<&str>,
+    (approval, replacement): (Option<&str>, Option<&str>),
 ) -> HResult<()> {
-    let _lock = single_flight(pool).await?;
+    let mut lock = single_flight(pool).await?;
     if mode == Mode::Snapshot {
         let (count, catalog_hash) = input::snapshot(city, Some(root)).await?;
-        let reused = reuse_after_snapshot(city, pool, &catalog_hash).await?;
+        let reused = reuse_after_snapshot(city, pool, &catalog_hash).await;
         println!(
-            "hydrate catalog_sha256={catalog_hash} documents={count} reused={reused} cost_microusd=0"
+            "hydrate catalog_sha256={catalog_hash} documents={count} reused={} cost_microusd=0",
+            matches!(&reused, Ok(true)),
         );
-        return Ok(());
+        return reused.map(|_| ());
+    }
+    if let Some(expected) = replacement {
+        require_active_digest(&mut lock, expected).await?;
     }
     let (catalog, pdf_hashes, catalog_hash) = input::catalog(root)?;
     if mode == Mode::DryRun && !root.join("review.json").exists() {
@@ -202,7 +219,7 @@ async fn process(
             .fetch_one(pool)
             .await
             .map_err(|_| DATABASE)?;
-        if started {
+        if started && replacement.is_none() {
             return Err("activation already started; paid extraction disabled");
         }
     }
@@ -290,19 +307,34 @@ async fn process(
             }
             let docs: Vec<Value> = catalog
                 .iter()
+                .filter(|doc| replacement.is_none() || doc.withdrawn_at.is_none())
                 .map(serde_json::to_value)
                 .collect::<Result<_, _>>()
                 .map_err(|_| "cannot encode portal catalog")?;
-            activate(
-                city,
-                pool,
-                &cache,
-                (&package_hash, &catalog_hash),
-                at,
-                &cards,
-                &docs,
-            )
-            .await?;
+            if let Some(expected) = replacement {
+                replace_active(
+                    city,
+                    &mut lock,
+                    expected,
+                    (&package_hash, &catalog_hash),
+                    at,
+                    &cards,
+                    &docs,
+                )
+                .await?;
+                lock.commit().await.map_err(|_| DATABASE)?;
+            } else {
+                activate(
+                    city,
+                    pool,
+                    &cache,
+                    (&package_hash, &catalog_hash),
+                    at,
+                    &cards,
+                    &docs,
+                )
+                .await?;
+            }
         }
         Mode::Snapshot => return Err("snapshot finished before staging"),
     }
@@ -491,6 +523,93 @@ pub(crate) async fn reuse_configured_catalog(city: &CityClient, pool: &PgPool) -
     }
     let (_, fingerprint) = input::snapshot(city, None).await?;
     reuse_after_snapshot(city, pool, &fingerprint).await
+}
+
+async fn require_active_digest(db: &mut sqlx::PgConnection, expected: &str) -> HResult<()> {
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hydration_activation WHERE singleton AND ready AND digest=$1)",
+    )
+    .bind(expected)
+    .fetch_one(db)
+    .await
+    .map_err(|_| DATABASE)?;
+    if !matches {
+        return Err("replacement digest does not match the active catalog");
+    }
+    Ok(())
+}
+
+async fn replace_active(
+    city: &CityClient,
+    db: &mut sqlx::PgConnection,
+    expected: &str,
+    (digest, catalog_digest): (&str, &str),
+    at: DateTime<FixedOffset>,
+    cards: &[(&Source, RuleCard)],
+    docs: &[Value],
+) -> HResult<()> {
+    require_active_digest(db, expected).await?;
+    // Fail promptly instead of waiting behind intake. Reads keep seeing the old committed base.
+    sqlx::query("LOCK TABLE city_runs, city_events IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut *db)
+        .await
+        .map_err(|_| "run journal is busy; stop new runs and retry")?;
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM city_runs r WHERE ended_at IS NULL OR EXISTS(
+             SELECT 1 FROM city_events e WHERE e.run_id=r.id AND e.processed_at IS NULL)
+         OR EXISTS(SELECT 1 FROM engine_rule_reads j WHERE j.run_id=r.id AND j.reported_at IS NULL))",
+    )
+    .fetch_one(&mut *db)
+    .await
+    .map_err(|_| DATABASE)?;
+    if busy {
+        return Err("catalog replacement requires all runs to be ended and drained");
+    }
+    sqlx::query("DELETE FROM rule_cards WHERE scope=''")
+        .execute(&mut *db)
+        .await
+        .map_err(|_| DATABASE)?;
+    for (source, card) in cards {
+        Cache::write_card(&mut *db, None, &source.doc, source.pdf.as_deref(), card)
+            .await
+            .map_err(|_| "cannot write replacement rule card")?;
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rule_cards WHERE scope=''")
+        .fetch_one(&mut *db)
+        .await
+        .map_err(|_| DATABASE)?;
+    if count != cards.len() as i64 {
+        return Err("unexpected replacement base rule rows");
+    }
+    check_coverage(
+        &Cache::read_base(&mut *db)
+            .await
+            .map_err(|_| "cannot load replacement base policy")?,
+        at,
+    )?;
+    sqlx::query("DELETE FROM portal_documents")
+        .execute(&mut *db)
+        .await
+        .map_err(|_| DATABASE)?;
+    portal::store_documents(&mut *db, docs)
+        .await
+        .map_err(|_| "cannot publish replacement portal catalog")?;
+    let updated = sqlx::query(
+        "UPDATE hydration_activation SET city_url=$1,city_instance=$2,digest=$3,catalog_digest=$4,ready=true
+         WHERE singleton AND ready AND digest=$5",
+    )
+    .bind(&city.source.city_url)
+    .bind(&city.source.city_instance)
+    .bind(digest)
+    .bind(catalog_digest)
+    .bind(expected)
+    .execute(&mut *db)
+    .await
+    .map_err(|_| DATABASE)?;
+    if updated.rows_affected() != 1 {
+        return Err("active catalog changed during replacement");
+    }
+    Ok(())
 }
 
 async fn activate(

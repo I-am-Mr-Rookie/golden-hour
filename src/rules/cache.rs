@@ -88,11 +88,17 @@ impl Cache {
 
     /// Startup reads only approved base cards hydrated by the operator, never calls a paid API.
     pub async fn base_book(&self) -> Result<RuleBook, RuleError> {
+        Self::read_base(&self.0).await
+    }
+
+    pub(crate) async fn read_base<'a>(
+        db: impl sqlx::PgExecutor<'a>,
+    ) -> Result<RuleBook, RuleError> {
         let rows: Vec<Json<StoredCard>> = sqlx::query_scalar(
             "SELECT card FROM (SELECT DISTINCT ON (issuer, document_id) card FROM rule_cards \
                WHERE scope='' AND cache_version=$1 ORDER BY issuer, document_id, cached_at DESC, source_hash) latest \
              ORDER BY card->'meta'->>'effective', card->'meta'->>'issued', card->'meta'->>'id'",
-        ).bind(CACHE_SCHEMA).fetch_all(&self.0).await.map_err(|_| RuleError::Database)?;
+        ).bind(CACHE_SCHEMA).fetch_all(db).await.map_err(|_| RuleError::Database)?;
         let mut book = RuleBook::new();
         for Json(row) in rows {
             book.insert(None, row.into_card())?;
@@ -155,6 +161,16 @@ impl Cache {
         pdf: Option<&[u8]>,
         card: &RuleCard,
     ) -> Result<(), RuleError> {
+        Self::write_card(&self.0, run, doc, pdf, card).await
+    }
+
+    pub(crate) async fn write_card<'a>(
+        db: impl sqlx::PgExecutor<'a>,
+        run: Option<&str>,
+        doc: &Document,
+        pdf: Option<&[u8]>,
+        card: &RuleCard,
+    ) -> Result<(), RuleError> {
         if doc.metadata()? != card.meta {
             return Err(RuleError::Document);
         }
@@ -171,7 +187,7 @@ impl Cache {
         .bind(&card.meta.id)
         .bind(Json(card))
         .bind(CACHE_SCHEMA)
-        .execute(&self.0)
+        .execute(db)
         .await
         .map_err(|_| RuleError::Database)?;
         Ok(())

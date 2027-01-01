@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use axum::{Json, extract::rejection::JsonRejection};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, types::Json as PgJson};
+use sqlx::types::Json as PgJson;
 
 use super::{Api, Error, RouteId, auth::Session, bank, input, numeric_id, ok, route_id, text};
 
@@ -411,7 +411,10 @@ pub(super) async fn delete_notice(mut session: Session, path: RouteId) -> Api<Va
     Ok(ok())
 }
 
-pub async fn store_documents(pool: &PgPool, documents: &[Value]) -> Result<(), sqlx::Error> {
+pub async fn store_documents<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    documents: &[Value],
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO portal_documents (id, issuer, title, body)
          SELECT DISTINCT ON (id) id, issuer, title, body
@@ -421,7 +424,7 @@ pub async fn store_documents(pool: &PgPool, documents: &[Value]) -> Result<(), s
          ON CONFLICT (id) DO UPDATE SET issuer = EXCLUDED.issuer, title = EXCLUDED.title, body = EXCLUDED.body",
     )
     .bind(PgJson(documents))
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
