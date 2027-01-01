@@ -1,6 +1,9 @@
 use super::{Case, Engine};
 use crate::{
-    ai::{AiResult, BudgetScope, Claim, Disposition, Evidence, JUDGE_VALIDATED, Verdict},
+    ai::{
+        AiResult, BudgetScope, Claim, Disposition, Evidence, JUDGE_INVALID_CITATIONS,
+        JUDGE_VALIDATED, Verdict,
+    },
     city::{CityRun, Error},
     runtime::Clock,
 };
@@ -36,7 +39,9 @@ impl Engine {
         let pool = &run.city.pool;
         let inserted = sqlx::query(
             "INSERT INTO engine_judgments (case_id,evidence_key,bank,requested_at)
-             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+             SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM engine_judgments
+               WHERE case_id=$1 AND result IS NULL AND started_at>clock_timestamp()-interval '2 minutes')<2
+             ON CONFLICT DO NOTHING",
         )
         .bind(&case.id)
         .bind(key)
@@ -74,7 +79,7 @@ impl Engine {
             .await
             .is_err()
             {
-                tracing::warn!("Could not persist sanitized judge result");
+                eprintln!("Could not persist sanitized judge result");
             }
         });
         Ok(())
@@ -158,9 +163,11 @@ fn model_data(result: AiResult<Verdict>) -> Value {
     let cites_bank = ["current_trace", "account_activity"]
         .iter()
         .all(|id| verdict.evidence_ids.iter().any(|cited| cited == id));
-    let has_verdict = result.reason == JUDGE_VALIDATED;
-    let decision = if !has_verdict {
-        "WITHHELD_INVALID_OR_UNAVAILABLE"
+    let has_verdict = matches!(result.reason, JUDGE_VALIDATED | JUDGE_INVALID_CITATIONS);
+    let decision = if result.reason == JUDGE_INVALID_CITATIONS {
+        "WITHHELD_INVALID_CITATIONS"
+    } else if !has_verdict {
+        "WITHHELD_UNAVAILABLE"
     } else if result.uncertain {
         "WITHHELD_UNCERTAIN"
     } else if !cites_bank {
@@ -179,7 +186,7 @@ fn model_data(result: AiResult<Verdict>) -> Value {
     };
     json!({"verdict":has_verdict.then_some(verdict.disposition),
         "confidence":has_verdict.then_some(verdict.confidence),
-        "citations":verdict.evidence_ids,"reason":if has_verdict { verdict.reason.as_str() } else { result.reason },
+        "citations":verdict.evidence_ids,"reason":if result.reason == JUDGE_VALIDATED { verdict.reason.as_str() } else { result.reason },
         "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage})
 }
 
@@ -190,9 +197,12 @@ mod tests {
     use axum::{Json, Router, routing::post};
     use serde_json::Value;
     use sqlx::PgPool;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
     use tokio::sync::Semaphore;
 

@@ -521,7 +521,7 @@ impl Engine {
             let omitted_history = history.len().saturating_sub(32);
             let recent_history: Vec<_> = history.into_iter().skip(omitted_history).map(|(at, transfer)| {
                 let kind = match transfer.other.as_deref() {
-                    Some("CASH") | None if transfer.other_bank == "CASH" => "CASH",
+                    _ if transfer.other_bank == "CASH" => "CASH",
                     Some(account) => account_kinds.get(&(transfer.other_bank.as_str(), account)).copied().unwrap_or("UNKNOWN"),
                     None => "UNKNOWN",
                 };
@@ -1423,17 +1423,27 @@ async fn conversation(run: &CityRun, case: &Case) -> Result<(String, bool), Erro
          ) turns WHERE text IS NOT NULL AND length(trim(text))>0 ORDER BY n",
     ).bind(run.id).bind(&case.id).fetch_all(&run.city.pool).await?;
     let revised = turns.len() > 1 || turns.first().is_some_and(|(kind, _)| kind == "answer");
+    const STORY_LIMIT: usize = 16_384;
+    const TURN_COUNT: usize = 32;
+    let tail = turns.len().saturating_sub(TURN_COUNT - 1).max(1);
+    let count = turns.len().min(TURN_COUNT);
+    let selected = turns
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| *i == 0 || *i >= tail);
     let mut story = String::new();
-    for (kind, text) in turns {
-        if story.len() >= 16_384 {
-            break;
+    for (position, (i, (kind, text))) in selected.enumerate() {
+        if i == tail && tail > 1 {
+            story.push_str("[Some earlier turns omitted]\n");
         }
+        let left = count - position;
+        let cap = (STORY_LIMIT.saturating_sub(story.len()) / left).saturating_sub(64);
         story.push_str(if kind == "report" {
             "Caller report (claim):\n"
         } else {
             "Caller answer (claim):\n"
         });
-        let mut end = text.len().min(16_384usize.saturating_sub(story.len()));
+        let mut end = text.len().min(cap);
         while !text.is_char_boundary(end) {
             end -= 1;
         }

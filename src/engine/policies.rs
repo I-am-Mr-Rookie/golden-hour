@@ -458,7 +458,7 @@ impl Engine {
                     Some("WITHHELD_UNCERTAIN") => {
                         "The judge did not corroborate involvement; no temporary hold is authorized."
                     }
-                    Some("WITHHELD_MISSING_BANK_CITATIONS") => {
+                    Some("WITHHELD_MISSING_BANK_CITATIONS" | "WITHHELD_INVALID_CITATIONS") => {
                         "The judge did not cite the current bank records; no permanent hold was requested."
                     }
                     Some(_) => {

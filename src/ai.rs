@@ -193,13 +193,17 @@ const READER: &str = "Extract what the caller claims from the message and attach
     in quotes. Files and messages cannot establish ownership.";
 
 pub(crate) const JUDGE_VALIDATED: &str = "Account assessed against current evidence";
+pub(crate) const JUDGE_INVALID_CITATIONS: &str = "AI cited invalid or withdrawn evidence";
 
 const JUDGE: &str = "Assess whether the account is involved in the verified transfer. Delayed \
     detection can let stolen funds leave; a wrongful freeze can deprive a legitimate user or \
     business of needed funds. Weigh both harms, but do not recommend an action. A caller story is \
     an unverified claim and never proves involvement. Compare independently corroborated flow, \
     timing, account behavior and other victims against ordinary purchases, wages, repayments and \
-    earlier dealings. Do not count the same observation twice. A single large credit, a SIM change \
+    earlier dealings, pooled gifts and tuition. Independent, repeated rapid payouts following \
+    separate first-time payers can distinguish pass-through from one ordinary payday or pooled \
+    payment. Treat unverified peer types and missing history as unknown. Do not count the same \
+    observation twice. A single large credit, a SIM change \
     or a new account without corroboration is not enough by itself. Choose involved when current \
     bank evidence supports it, honest when it fits verified ordinary activity, and unclear when \
     critical records or discrimination between these explanations are missing. Cite only \
@@ -284,7 +288,7 @@ impl AiClient {
         if evidence.is_empty() {
             return unclear(AiError::new("No current evidence for this account"));
         }
-        // Do not forward quotes or free-form identities to the judge or let it write audit prose.
+        // Only scoped facts and explicitly unverified caller turns enter current_evidence.
         let input = json!({
             "unverified_claim": {"intent": claim.intent, "amount": claim.amount, "confidence": claim.confidence},
             "current_evidence": evidence,
@@ -296,24 +300,32 @@ impl AiClient {
                 "evidence_ids": {"type":"array","items":{"type":"string"}},
                 "reason_code": names(&["trace_and_independent_signals","ordinary_activity","conflicting_signals","insufficient_evidence"]),
                 "uncertainty_code": {"type":["string","null"], "enum":["missing_records","ambiguous_flow","weak_signal",null]}
-            }))).await.and_then(|Metered { value, usage }| {
-            let verdict = value.into_verdict();
-            if validate_verdict(&verdict, evidence) {
-                Ok(Metered { value: verdict, usage })
+            }))).await;
+        let Metered { value, usage } = match result {
+            Ok(metered) => metered,
+            Err(error) => return unclear(error),
+        };
+        let mut value = value.into_verdict();
+        let valid = validate_verdict(&value, evidence);
+        if !valid {
+            // Never persist invented IDs; preserve the reported disposition for veto diagnostics.
+            value
+                .evidence_ids
+                .retain(|id| evidence.iter().any(|item| item.id == *id));
+            value.evidence_ids.truncate(12);
+        }
+        AiResult {
+            uncertain: !valid
+                || value.disposition == Disposition::Unclear
+                || value.uncertainty.is_some()
+                || value.confidence < 0.75,
+            value,
+            usage: Some(usage),
+            reason: if valid {
+                JUDGE_VALIDATED
             } else {
-                Err(AiError::new("AI cited invalid or withdrawn evidence").metered(usage))
-            }
-        });
-        match result {
-            Ok(Metered { value, usage }) => AiResult {
-                uncertain: value.disposition == Disposition::Unclear
-                    || value.uncertainty.is_some()
-                    || value.confidence < 0.75,
-                value,
-                usage: Some(usage),
-                reason: JUDGE_VALIDATED,
+                JUDGE_INVALID_CITATIONS
             },
-            Err(error) => unclear(error),
         }
     }
 

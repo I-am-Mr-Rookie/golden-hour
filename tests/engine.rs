@@ -57,6 +57,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     let card = json!({"meta":{"id":"synthetic-policy","issuer":"BCB","title":"Fixture policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":{"kind":"MANUAL",
             "permanent":{"quote":"Trace required; split requests allowed.","rule":{"evidence":["TRACE"],"additional":[],"split":"ALLOWED"}},
+            "temporary":{"quote":"Trace required; temporary holds last 20 minutes.","rule":{"evidence":["TRACE"],"additional":[],"split":"ALLOWED","minutes":20,"renewable":false}},
             "confirm":{"quote":"Trace required.","rule":{"evidence":["TRACE"],"additional":[],"before_expiry":false}},
             "release":{"quote":"Bank check required.","rule":{"evidence":["ACCOUNT_CHECK"],"conditions":[]}}}});
     sqlx::query("INSERT INTO rule_cards(scope,source_hash,issuer,document_id,card,cache_version) VALUES('',sha256('fixture'::bytea),'BCB','synthetic-policy',$1,1)")
@@ -141,13 +142,14 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
             == 2
     })
     .await;
+    let mut tx = lock_run(&pool).await;
     let money = json!([{"ref":"TX-synthetic","from":"BC-origin","to":"BC-synthetic","from_bank":"BCB","to_bank":"BCB"}]);
     sqlx::query("UPDATE engine_cases SET state=jsonb_set(jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2),'{record,freezes}',$3)")
         .bind(money)
         .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false,"independent_signals":2}]))
         .bind(json!([{"id":"fixture-freeze","account":"BC-synthetic","bank":"BCB","amount":4,"kind":"TEMPORARY",
             "status":"ACTIVE","basis":"synthetic-policy","at":"2040-05-01T10:00:00Z","rule_minutes":20}]))
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .unwrap();
     for (purpose, kind, amount) in [
@@ -167,13 +169,27 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
             request["assessment"] = json!("fixture-assessed");
         }
         sqlx::query("INSERT INTO engine_actions(case_id,purpose,bank,request) SELECT id,$1,'BCB',$2 FROM engine_cases")
-            .bind(purpose).bind(request).execute(&pool).await.unwrap();
+            .bind(purpose).bind(request).execute(&mut *tx).await.unwrap();
     }
-    within(|| async {
-        sqlx::query_scalar::<_,i64>("SELECT count(*) FROM engine_actions WHERE (purpose IN ('oversized','unverified-release') AND state='done')
-            OR (purpose IN ('eligible','confirmation') AND state='pending')")
-            .fetch_one(&pool).await.unwrap()==4
+    tx.commit().await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let done = sqlx::query_scalar::<_,i64>("SELECT count(*) FROM engine_actions WHERE (purpose IN ('oversized','unverified-release') AND state='done')
+                OR (purpose IN ('eligible','confirmation') AND state='pending')")
+                .fetch_one(&pool).await.unwrap() == 4;
+            if done { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }).await;
+    if finished.is_err() {
+        let states: Vec<(String, String, Value)> = sqlx::query_as(
+            "SELECT purpose,state,coalesce(summary,'{}'::jsonb) FROM engine_actions ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        panic!("dispatch fixture failed: {states:?}");
+    }
     assert_eq!(actions.load(Ordering::SeqCst), 4);
     drop(process);
 
