@@ -288,6 +288,30 @@ impl Engine {
         let mut accounts = HashMap::new();
         let mut histories = HashMap::new();
         let now = clock.at.to_rfc3339();
+        let mut incomplete_accounts = HashSet::new();
+        let mut incomplete_transfers = HashSet::new();
+        let caller_bank = case.bank.clone();
+        let mut lookup_failed = |error, key: &str, bank: &str, reason| match error {
+            Error::Storage => Err(Error::Storage),
+            Error::Rejected { status: 404, .. }
+            | Error::Rejected {
+                code: ErrorCode::AccountNotFound | ErrorCode::TransferNotFound,
+                ..
+            } => Ok(false),
+            _ => {
+                case.step(
+                    key,
+                    &now,
+                    bank,
+                    "TRACE",
+                    "Bank lookup unavailable",
+                    "HELD",
+                    reason,
+                    None,
+                );
+                Ok(true)
+            }
+        };
         for _ in 0..4 {
             let mut progress = false;
             for lookup in trace
@@ -299,40 +323,75 @@ impl Engine {
                     Lookup::Account { key }
                         if observed.insert(format!("account:{}", key.account)) =>
                     {
-                        if let Ok(account) = run.account(&key.account).await
-                            && account.bank == key.bank
-                            && account.account_id == key.account
-                        {
-                            trace
-                                .observe_account(convert(&account)?)
-                                .map_err(|_| Error::InvalidResponse)?;
-                            accounts.insert(key, account);
-                            progress = true;
+                        match run.account(&key.account).await {
+                            Ok(account)
+                                if account.bank == key.bank
+                                    && account.account_id == key.account =>
+                            {
+                                trace
+                                    .observe_account(convert(&account)?)
+                                    .map_err(|_| Error::InvalidResponse)?;
+                                accounts.insert(key, account);
+                                progress = true;
+                            }
+                            Err(error) => {
+                                if lookup_failed(
+                                    error,
+                                    &format!("lookup:account:{}", key.account),
+                                    &key.bank,
+                                    "The account could not be checked.",
+                                )? {
+                                    incomplete_accounts.insert(key);
+                                }
+                            }
+                            _ => (),
                         }
                     }
                     Lookup::History { key }
                         if observed.insert(format!("history:{}", key.account)) =>
                     {
-                        if let Ok(history) = run.account_transfers(&key.account, None, None).await
-                            && history.account_id == key.account
-                        {
-                            trace
-                                .observe_history(key.clone(), convert(&history)?)
-                                .map_err(|_| Error::InvalidResponse)?;
-                            histories.insert(key, history);
-                            progress = true;
+                        match run.account_transfers(&key.account, None, None).await {
+                            Ok(history) if history.account_id == key.account => {
+                                trace
+                                    .observe_history(key.clone(), convert(&history)?)
+                                    .map_err(|_| Error::InvalidResponse)?;
+                                histories.insert(key, history);
+                                progress = true;
+                            }
+                            Err(error) => {
+                                if lookup_failed(
+                                    error,
+                                    &format!("lookup:history:{}", key.account),
+                                    &key.bank,
+                                    "The account history could not be checked.",
+                                )? {
+                                    incomplete_accounts.insert(key);
+                                }
+                            }
+                            _ => (),
                         }
                     }
                     Lookup::Transfer { ref_id }
                         if observed.insert(format!("transfer:{ref_id}")) =>
                     {
-                        if let Ok(hop) = run.transfer(&ref_id).await
-                            && hop.reference == ref_id
-                        {
-                            trace
-                                .observe_transfer(convert(&hop)?)
-                                .map_err(|_| Error::InvalidResponse)?;
-                            progress = true;
+                        match run.transfer(&ref_id).await {
+                            Ok(hop) if hop.reference == ref_id => {
+                                trace
+                                    .observe_transfer(convert(&hop)?)
+                                    .map_err(|_| Error::InvalidResponse)?;
+                                progress = true;
+                            }
+                            Err(error) => {
+                                if lookup_failed(
+                                    error,
+                                    &format!("lookup:transfer:{ref_id}"),
+                                    &caller_bank,
+                                    "A downstream transfer could not be checked.",
+                                )? {
+                                    incomplete_transfers.insert(ref_id);
+                                }
+                            }
+                            _ => (),
                         }
                     }
                     _ => (),
@@ -344,6 +403,10 @@ impl Engine {
             if !progress || observed.len() >= 24 {
                 break;
             }
+        }
+        let retry_lookup = !incomplete_accounts.is_empty() || !incomplete_transfers.is_empty();
+        if retry_lookup {
+            case.next_judge_review = Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
         }
         let mut active_rules = HashMap::new();
         for (key, account) in &accounts {
@@ -390,7 +453,15 @@ impl Engine {
         case.record["unresolved"] = json!(report.unresolved);
         case.record["overlap"] = json!(report.overlap);
         case.record["unsure"] =
-            json!(report.unresolved > 0 || report.overlap > 0 || report.truncated);
+            json!(retry_lookup || report.unresolved > 0 || report.overlap > 0 || report.truncated);
+        for edge in &report.money {
+            if incomplete_transfers.contains(&edge.ref_id) {
+                incomplete_accounts.insert(AccountKey {
+                    bank: edge.from_bank.clone(),
+                    account: edge.from.clone(),
+                });
+            }
+        }
         for edge in &report.money {
             case.add_bank(&edge.from_bank);
             case.add_bank(&edge.to_bank);
@@ -451,7 +522,8 @@ impl Engine {
             .iter()
             .filter(|row| {
                 accounts.get(&row.key).is_some_and(|current| {
-                    !earlier_deal(case, row)
+                    !incomplete_accounts.contains(&row.key)
+                        && !earlier_deal(case, row)
                         && fraud::tier(row, current, source_sim, direct_theft_claim(row), false)
                             == AssessmentTier::Involved
                 })
@@ -487,7 +559,10 @@ impl Engine {
                 }
             }
             let risk = &row.risk;
-            let Some(current) = accounts.get(&row.key) else {
+            let Some(current) = accounts
+                .get(&row.key)
+                .filter(|_| !incomplete_accounts.contains(&row.key))
+            else {
                 if !caller_account {
                     nodes.push(account_node(
                         bank,
@@ -943,6 +1018,7 @@ impl Engine {
                 row.key.bank == assessment.bank
                     && row.key.account == assessment.account
                     && accounts.contains_key(&row.key)
+                    && !incomplete_accounts.contains(&row.key)
             })
         });
         case.record["accounts"] = Value::Array(nodes);
