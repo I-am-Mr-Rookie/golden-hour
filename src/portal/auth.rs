@@ -188,7 +188,10 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 async fn password_work<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let slot = HASH_SLOTS.try_acquire().map_err(|_| Error::BUSY)?;
+    let slot = tokio::time::timeout(std::time::Duration::from_secs(3), HASH_SLOTS.acquire())
+        .await
+        .map_err(|_| Error::BUSY)?
+        .map_err(|_| Error::STORAGE)?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         f()

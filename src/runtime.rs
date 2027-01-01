@@ -148,32 +148,52 @@ async fn poll(run: &CityRun, engine: &Engine, sync: &mut ClockSync) -> Result<()
 }
 
 async fn load_clock(run: &CityRun, sync: &mut ClockSync) -> Result<ClockLoad, Error> {
-    let row: Option<(String, String, f64, String, bool)> = sqlx::query_as(
+    type ReceiptClock = (
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        Option<String>,
+        bool,
+    );
+    let row: Option<ReceiptClock> = sqlx::query_as(
         "SELECT start.payload->>'starts_at', start.payload->>'ends_at',
                 (start.payload->>'seconds_per_minute')::float8, last.at,
                 r.ended_at IS NOT NULL OR EXISTS(
                     SELECT 1 FROM city_events finish WHERE finish.run_id=r.id AND finish.kind='RUN_ENDED')
          FROM city_runs r
-         JOIN city_events start ON start.run_id=r.id AND start.kind='RUN_STARTED' AND start.n<=r.replay_cursor
-             AND jsonb_typeof(start.payload->'seconds_per_minute')='number'
-             AND jsonb_typeof(start.payload->'starts_at')='string'
-             AND jsonb_typeof(start.payload->'ends_at')='string'
-         JOIN LATERAL (
+         LEFT JOIN LATERAL (
+             SELECT e.payload FROM city_events e
+             WHERE e.run_id=r.id AND e.kind='RUN_STARTED' AND e.n<=r.replay_cursor
+                AND jsonb_typeof(e.payload->'seconds_per_minute')='number'
+                AND jsonb_typeof(e.payload->'starts_at')='string'
+                AND jsonb_typeof(e.payload->'ends_at')='string'
+             ORDER BY e.n LIMIT 1
+         ) start ON true
+         LEFT JOIN LATERAL (
              SELECT payload->>'at' AS at FROM city_events WHERE run_id=r.id AND n<=r.replay_cursor
                  AND jsonb_typeof(payload->'at')='string' ORDER BY n DESC LIMIT 1
          ) last ON true
-         WHERE r.id=$1 ORDER BY start.n LIMIT 1",
+         WHERE r.id=$1 AND (start.payload IS NOT NULL OR EXISTS (
+             SELECT 1 FROM city_event_quarantine q JOIN city_events e USING (run_id,n)
+             WHERE q.run_id=r.id AND q.n<=r.replay_cursor AND e.kind='RUN_STARTED'))",
     ).bind(run.id).fetch_optional(&run.city.pool).await?;
     let Some((start, end, speed, last, ended)) = row else {
         return Ok(ClockLoad::Prestart);
     };
-    let (start, end, last) = (parse_time(&start)?, parse_time(&end)?, parse_time(&last)?);
-    if !(speed > 0.0 && speed <= 600.0) || end < start {
-        return Err(Error::InvalidResponse);
-    }
+    let last = last.as_deref().map(parse_time).transpose()?;
+    let schedule = match (start.as_deref(), end.as_deref(), speed) {
+        (Some(start), Some(end), Some(speed)) => {
+            let (start, end) = (parse_time(start)?, parse_time(end)?);
+            if !(speed > 0.0 && speed <= 600.0) || end < start {
+                return Err(Error::InvalidResponse);
+            }
+            Some((end, speed))
+        }
+        _ => None,
+    };
     let now = Instant::now();
-    if ended {
-        return make_clock(last, end, speed, now, true).map(ClockLoad::Ready);
+    if let (true, Some((end, speed))) = (ended, schedule) {
+        return make_clock(last.unwrap_or(end), end, speed, now, true).map(ClockLoad::Ready);
     }
     if !sync.sample.as_ref().is_some_and(|sample| sample.ended)
         && sync.refresh_at.is_none_or(|refresh| refresh <= now)
@@ -198,8 +218,25 @@ async fn load_clock(run: &CityRun, sync: &mut ClockSync) -> Result<ClockLoad, Er
     let Some(sample) = &sync.sample else {
         return Ok(ClockLoad::WaitForCity);
     };
-    let end = sample.end.map_or(end, |actual| actual.min(end));
     let now = Instant::now();
+    let Some((end, speed)) = schedule else {
+        // A quarantined start has no trustworthy speed. Use City samples without extrapolating.
+        let end = sample
+            .end
+            .or_else(|| (ended || sample.ended).then_some(sample.at))
+            .ok_or(Error::InvalidResponse)?;
+        return Ok(ClockLoad::Ready(Clock {
+            at: sample.at.min(end),
+            end,
+            deadline: if ended || sample.ended || sample.at >= end {
+                now
+            } else {
+                sample.observed_by + CITY_SYNC_INTERVAL
+            },
+            close_margin: Duration::ZERO,
+        }));
+    };
+    let end = sample.end.map_or(end, |actual| actual.min(end));
     let remaining_ms = (end - sample.at).num_milliseconds().max(0);
     let elapsed_ms = (now.duration_since(sample.observed_by).as_secs_f64() * 60_000.0 / speed)
         .min(remaining_ms as f64) as i64;
@@ -208,7 +245,14 @@ async fn load_clock(run: &CityRun, sync: &mut ClockSync) -> Result<ClockLoad, Er
     } else {
         sample.at + TimeDelta::milliseconds(elapsed_ms)
     };
-    make_clock(last.max(estimate), end, speed, now, sample.ended).map(ClockLoad::Ready)
+    make_clock(
+        last.map_or(estimate, |at| at.max(estimate)),
+        end,
+        speed,
+        now,
+        sample.ended,
+    )
+    .map(ClockLoad::Ready)
 }
 
 fn make_clock(
@@ -248,4 +292,64 @@ async fn ended_event(run: &CityRun) -> Result<bool, Error> {
 
 pub(crate) fn parse_time(at: &str) -> Result<DateTime<FixedOffset>, Error> {
     DateTime::parse_from_rfc3339(at).map_err(|_| Error::InvalidResponse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intake::{Ingested, Source, ingest};
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    #[ignore = "requires disposable PostgreSQL"]
+    #[sqlx::test(migrations = "./migrations")]
+    async fn quarantined_start_uses_authoritative_clock_but_keeps_money_held(pool: PgPool) {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let city_url = format!("http://{}", socket.local_addr().unwrap());
+        let at = "2040-05-01T11:00:00Z";
+        let end = "2040-05-01T12:00:00Z";
+        let app = axum::Router::new().route(
+            "/v1/runs/fixture-shift",
+            axum::routing::get(move || async move {
+                axum::Json(json!({
+                    "run_id":"fixture-shift","status":"RUNNING","at":at,"ends_at":end,
+                    "messages":[],"cases":[]
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let source = Source {
+            city_url,
+            city_instance: "fixture-instance".into(),
+        };
+        let Ingested::Event { run_id, .. } = ingest(
+            &pool,
+            &source,
+            json!({
+                "run_id":"fixture-shift","n":1,"kind":"RUN_STARTED","at":at,"starts_at":at,
+                "ends_at":end,"seconds_per_minute":"fixture-unreadable"
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a durable event")
+        };
+        let client = CityClient::new(pool.clone(), source, "synthetic-key").unwrap();
+        let run = client.run(run_id).await.unwrap();
+        let ClockLoad::Ready(clock) = load_clock(&run, &mut ClockSync::default()).await.unwrap()
+        else {
+            panic!("expected authoritative time despite the unreadable start")
+        };
+        assert_eq!(clock.at, parse_time(at).unwrap());
+        assert_eq!(clock.end, parse_time(end).unwrap());
+        assert!(!clock.ended() && !clock.closing());
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT city_money_blocked($1,'BCB')")
+                .bind(run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        );
+        server.abort();
+    }
 }

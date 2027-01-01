@@ -214,6 +214,16 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     let admin = Client::sign_in(&app, "/api/login", creds(&admin_email)).await;
     let other = Client::sign_in(&app, "/api/login", creds(&two_email)).await;
     let anonymous = Client::new(&app);
+    let signup = |i| {
+        anonymous.request(
+            "POST", "/api/signup",
+            json!({"bank":"SKY","email":format!("queue-{i}-{fixture}@example.invalid"),"password":password}),
+        )
+    };
+    let (one, two, three) = tokio::join!(signup(1), signup(2), signup(3));
+    for response in [one, two, three] {
+        assert_eq!(response.status(), Code::OK);
+    }
     anonymous
         .status(Code::UNAUTHORIZED, "POST", "/api/login", creds(&one_email))
         .await;

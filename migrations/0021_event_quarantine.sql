@@ -20,7 +20,8 @@ LANGUAGE sql STABLE AS $$
         )
         OR EXISTS (
             SELECT 1 FROM engine_failures f JOIN city_events e USING (run_id,n)
-            WHERE f.run_id=$1 AND f.kind='RULE_CHANGE'
-              AND ($2 IS NULL OR e.payload->>'bank' IS NULL OR e.payload->>'bank'=$2)
+            WHERE f.run_id=$1 AND ($2 IS NULL OR f.kind<>'RULE_CHANGE'
+                OR NOT COALESCE(e.payload->>'bank' IN ('BCB','DOEL','NEON','OHB','SKY'), false)
+                OR e.payload->>'bank'=$2)
         );
 $$;
