@@ -2,8 +2,9 @@ use super::{Assessment, AssessmentTier, Case};
 use crate::{
     city::{Account, AccountTransfers, AccountView, Freeze},
     runtime::parse_time,
-    trace::{AccountTrace, Route},
+    trace::{AccountTrace, RiskAssessment, Route},
 };
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::Value;
 
 pub(super) fn tier(row: &AccountTrace, current: &Account, source_sim: bool) -> AssessmentTier {
@@ -79,14 +80,90 @@ pub(super) fn can_freeze(
 ) -> bool {
     match assessment.tier {
         AssessmentTier::Involved => true,
-        AssessmentTier::Suspected => temporary || !has_temporary_rule && assessment.model_involved,
+        AssessmentTier::Suspected => {
+            temporary
+                || assessment.model_involved
+                    && (!has_temporary_rule || assessment.independent_signals >= 2)
+        }
         AssessmentTier::Uncertain | AssessmentTier::Honest => false,
     }
 }
 
 pub(super) fn can_confirm(assessment: &Assessment) -> bool {
-    assessment.tier == AssessmentTier::Involved
-        || assessment.tier == AssessmentTier::Suspected && assessment.model_involved
+    assessment.independent_signals >= 2
+        && matches!(
+            assessment.tier,
+            AssessmentTier::Involved | AssessmentTier::Suspected
+        )
+}
+
+pub(super) fn independent_signals(risk: &RiskAssessment, source_sim: bool) -> u8 {
+    let unusual = risk.reasons.iter().any(|reason| {
+        matches!(
+            *reason,
+            "one credit exceeded the median full month's incoming total"
+                | "one credit exceeded the documented bank range"
+        )
+    });
+    let concentrated_recent_inflow = unusual
+        || risk
+            .account_age_days
+            .is_some_and(|days| (0..=30).contains(&days));
+    [
+        risk.rapid_share_percent >= 50,
+        concentrated_recent_inflow,
+        risk.linked_source_accounts > 1,
+        source_sim,
+    ]
+    .into_iter()
+    .map(u8::from)
+    .sum()
+}
+
+pub(super) fn credible_expiry(
+    row: &Value,
+    rule_minutes: Option<u32>,
+) -> Option<DateTime<FixedOffset>> {
+    let accepted = parse_time(row["at"].as_str()?).ok()?;
+    // Receipts can lapse sooner than the document duration; never plan around more than 20 minutes.
+    let fallback = accepted.checked_add_signed(TimeDelta::minutes(i64::from(
+        rule_minutes.unwrap_or(20).min(20),
+    )))?;
+    let reported = row["expires_at"]
+        .as_str()
+        .and_then(|at| parse_time(at).ok())
+        .filter(|reported| *reported >= accepted);
+    Some(reported.map_or(fallback, |reported| reported.min(fallback)))
+}
+
+pub(super) fn next_review(case: &Case, now: DateTime<FixedOffset>) -> Option<String> {
+    case.record["freezes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            if row["kind"] != "TEMPORARY"
+                || !matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+            {
+                return None;
+            }
+            let expiry = credible_expiry(
+                row,
+                row["rule_minutes"]
+                    .as_u64()
+                    .and_then(|minutes| u32::try_from(minutes).ok()),
+            )?;
+            // Keep reviewing until City reports a result, including when a deadline estimate was early.
+            let target = expiry - TimeDelta::minutes(11);
+            let regular = now + TimeDelta::minutes(2);
+            Some(if now < target {
+                regular.min(target)
+            } else {
+                regular
+            })
+        })
+        .min()
+        .map(|at| at.to_rfc3339())
 }
 
 pub(super) fn earlier_deal(
@@ -117,8 +194,8 @@ pub(super) fn earlier_deal(
 }
 
 pub(super) fn same_hold(row: &Value, current: &Account, freeze: &Freeze) -> bool {
-    if freeze.status != "ACTIVE"
-        || row["status"] != "ACTIVE"
+    if !matches!(freeze.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
+        || !matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
         || row["id"] != freeze.freeze_id
         || row["account"] != freeze.account_id
         || row["bank"] != current.bank
@@ -145,6 +222,7 @@ mod tests {
             key: "verified".into(),
             tier: independent(64, false, Some(500), 1, false),
             model_involved: false,
+            independent_signals: 1,
         };
         assert_eq!(assessment.tier, AssessmentTier::Suspected);
         assert!(can_freeze(&assessment, true, true));
@@ -152,6 +230,13 @@ mod tests {
         assessment.model_involved = true;
         assert!(!can_freeze(&assessment, false, true));
         assert!(can_freeze(&assessment, false, false));
+        assert!(!can_confirm(&assessment));
+        assessment.independent_signals = 2;
+        assert!(can_confirm(&assessment));
+        assert!(can_freeze(&assessment, false, true));
+        assessment.tier = AssessmentTier::Honest;
+        assert!(!can_confirm(&assessment));
+        assert!(!can_freeze(&assessment, true, true));
     }
 
     #[test]

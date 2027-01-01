@@ -1,6 +1,7 @@
 mod actions;
 mod casework;
 mod fraud;
+mod judgments;
 mod policies;
 
 use crate::{
@@ -17,6 +18,7 @@ use std::sync::Arc;
 pub(crate) struct Engine {
     pub(crate) ai: Option<Arc<AiClient>>,
     pub(crate) policies: policies::Policies,
+    judgments: Arc<judgments::Jobs>,
 }
 
 impl Engine {
@@ -25,6 +27,7 @@ impl Engine {
         Self {
             ai,
             policies: policies::Policies::new(pool),
+            judgments: Default::default(),
         }
     }
 
@@ -174,22 +177,22 @@ impl Engine {
                  AND summary->>'ends_at' IS NOT NULL AND (summary->>'ends_at')::timestamptz <= $3::timestamptz
                  AND NOT EXISTS (SELECT 1 FROM engine_actions b WHERE b.case_id=a.case_id AND b.id>a.id
                     AND b.request->>'type'='WATCH_ACCOUNT' AND b.request->>'account_id'=a.request->>'account_id')
-             )) OR (NOT closed AND COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false)))
-             ORDER BY NOT closed DESC, id LIMIT 8",
+             )) OR COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false)
+                 OR (NOT closed AND COALESCE((state->>'next_judge_review')::timestamptz <= $3::timestamptz,false)))
+             ORDER BY COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false) DESC,
+               NOT closed DESC, id LIMIT 8",
         ).bind(run.id).bind(near_end).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for raw in pending {
             if clock.ended() {
                 break;
             }
             let mut case = Case::decode(raw)?;
-            if case.closed {
-                if !clock.closing() {
-                    self.confirm(run, &mut case, clock).await?;
-                    case.save(run, false).await?;
-                }
-            } else if clock.closing() {
+            if clock.closing() && !case.closed {
+                self.collect_judgments(&mut case, clock).await;
                 self.finish(run, &mut case, clock).await?;
-            } else if let Err(error) = self.investigate(run, &mut case, clock).await {
+            } else if !clock.closing()
+                && let Err(error) = self.investigate(run, &mut case, clock).await
+            {
                 if matches!(error, Error::Storage) {
                     return Err(error);
                 }
@@ -242,6 +245,8 @@ struct Case {
     #[serde(default)]
     next_hold_review: Option<String>,
     #[serde(default)]
+    next_judge_review: Option<String>,
+    #[serde(default)]
     intent_conflict: bool,
     closed: bool,
     record: Value,
@@ -274,6 +279,8 @@ struct Assessment {
     key: String,
     tier: AssessmentTier,
     model_involved: bool,
+    #[serde(default)]
+    independent_signals: u8,
 }
 
 #[derive(Serialize, Deserialize)]

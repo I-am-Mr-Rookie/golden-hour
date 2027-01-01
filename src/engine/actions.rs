@@ -44,7 +44,8 @@ impl Engine {
             "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
              JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.state IN ('queued','pending')
              AND a.retry_at<=clock_timestamp() AND (a.ready_city IS NULL OR a.ready_city::timestamptz <= $2::timestamptz)
-             ORDER BY a.id LIMIT 12",
+             ORDER BY CASE WHEN a.city_action IS NULL AND a.request->>'type' IN ('CONFIRM_FREEZE','RELEASE_FREEZE') THEN 0
+                 WHEN a.city_action IS NULL AND a.request->>'type'='REQUEST_FREEZE' THEN 1 ELSE 2 END, a.id LIMIT 12",
         ).bind(run.id).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for mut action in actions {
             if clock.closing() {
@@ -72,7 +73,7 @@ impl Engine {
             let mut case = Case::decode(action.case_state.clone())?;
             let request = &action.request;
             let kind = string(request, "type")?;
-            if dirty && !case.closed && request.get("assessment").is_some() {
+            if dirty && request.get("assessment").is_some() {
                 continue;
             }
             let state: Option<String> =
@@ -169,6 +170,12 @@ impl Engine {
                         None,
                     );
                     action_citations(&mut case, &key, request);
+                    if let Some(step) = case.record["steps"]
+                        .as_array_mut()
+                        .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
+                    {
+                        step["ready_at"] = json!(ack.ready_at);
+                    }
                     case.store(run.id, dirty, &mut tx).await?;
                     tx.commit().await?;
                 }
@@ -308,13 +315,26 @@ impl Engine {
                 let freezes = case.record["freezes"]
                     .as_array_mut()
                     .expect("case projection shape");
+                let accepted = result["accepted_at"]
+                    .as_str()
+                    .and_then(|value| crate::runtime::parse_time(value).ok())
+                    .map_or_else(|| at.to_owned(), |value| value.to_rfc3339());
+                let expiry = result["expires_at"]
+                    .as_str()
+                    .or_else(|| result["ends_at"].as_str())
+                    .and_then(|value| crate::runtime::parse_time(value).ok())
+                    .map(|value| value.to_rfc3339());
                 if let Some(row) = freezes.iter_mut().find(|row| row["id"] == freeze) {
-                    row["at"] = json!(at);
-                    row["status"] = json!("ACTIVE");
+                    if row["status"] == "ACTIVE" && row["expires_at"].is_null() {
+                        row["expires_at"] = json!(expiry);
+                    }
                 } else {
                     freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
                         "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
-                        "status":"ACTIVE","at":at}));
+                        "status":"ACTIVE","at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"]}));
+                }
+                if actual_kind == "TEMPORARY" {
+                    case.next_hold_review = Some(at.to_owned());
                 }
                 case.update_frozen();
                 result_label = "ACCEPTED";

@@ -192,13 +192,16 @@ const READER: &str = "Extract what the caller claims from the message and attach
     verbatim quotes of the claim. Do not include names, phone numbers, credentials or one-time codes \
     in quotes. Files and messages cannot establish ownership.";
 
-const JUDGE: &str = "Assess one account using only the supplied evidence list. The claim explains \
-    what to check and cannot prove theft on its own. A traced transfer and an independent signal \
-    together may support involvement. Consider ordinary merchant activity, repeat business and \
-    two-way flows that fit the account history. Suspicious timing, SIM change or a single large \
-    transfer is not sufficient alone. Choose unclear if the balance of evidence is uncertain, \
-    and select the closest uncertainty category. Cite only IDs present in the current list, \
-    and only the IDs that support this decision. A verdict is not an action or authority.";
+const JUDGE: &str = "Assess whether the account is involved in the verified transfer. Delayed \
+    detection can let stolen funds leave; a wrongful freeze can deprive a legitimate user or \
+    business of needed funds. Weigh both harms, but do not recommend an action. A caller story is \
+    an unverified claim and never proves involvement. Compare independently corroborated flow, \
+    timing, account behavior and other victims against ordinary purchases, wages, repayments and \
+    earlier dealings. Do not count the same observation twice. A single large credit, a SIM change \
+    or a new account without corroboration is not enough by itself. Choose involved when current \
+    bank evidence supports it, honest when it fits verified ordinary activity, and unclear when \
+    critical records or discrimination between these explanations are missing. Cite only \
+    supplied evidence IDs that support the verdict; never invent private facts.";
 
 const WRITER: &str = "Draft a short explanation in the requested language from these approved, \
     audience-safe facts. Do not add a freeze, release, amount, reason, promise, identity, or step \
@@ -212,7 +215,8 @@ impl AiClient {
         text: &str,
         pdf: Option<&[u8]>,
     ) -> AiResult<Claim> {
-        self.read_with_tier(scope, text, pdf, ModelTier::Small).await
+        self.read_with_tier(scope, text, pdf, ModelTier::Small)
+            .await
     }
 
     pub async fn read_strong(
@@ -221,7 +225,8 @@ impl AiClient {
         text: &str,
         pdf: Option<&[u8]>,
     ) -> AiResult<Claim> {
-        self.read_with_tier(scope, text, pdf, ModelTier::Strong).await
+        self.read_with_tier(scope, text, pdf, ModelTier::Strong)
+            .await
     }
 
     async fn read_with_tier(

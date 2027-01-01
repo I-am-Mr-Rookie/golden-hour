@@ -297,17 +297,55 @@ impl Engine {
         };
         let assessment_key = assessment.key.clone();
         let at = clock.at.to_rfc3339();
+        let own_holds: Vec<_> = case.record["freezes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row["bank"] == *bank
+                    && row["account"] == account.account_id
+                    && row["kind"] == "TEMPORARY"
+            })
+            .collect();
+        let one_lapsed = match own_holds.as_slice() {
+            [row] if row["status"] == "LAPSED" => row["id"].as_str().map(str::to_owned),
+            _ => None,
+        };
         let free = free_balance(account).saturating_sub(reserved(run, account, None).await?);
         let left = retained.saturating_sub(held(case, &account.account_id));
         let available = left.min(free);
-        if rules.blocked || trace_ids.is_empty() || available <= 0 {
+        if rules.blocked || trace_ids.is_empty() || retained <= 0 {
             return Ok(());
         }
         let (pending, accepted): (bool, i64) = sqlx::query_as("SELECT COALESCE(bool_or(state IN ('queued','pending')),false),
             count(*) FILTER (WHERE summary->>'status'='ACCEPTED') FROM engine_actions WHERE case_id=$1
             AND request->>'type'='REQUEST_FREEZE' AND request->>'account_id'=$2")
             .bind(&case.id).bind(&account.account_id).fetch_one(&run.city.pool).await?;
-        if pending {
+        let confirm_amount =
+            retained.min(available.saturating_add(held(case, &account.account_id)));
+        if confirm_amount > 0
+            && let Some(confirm) = &rules.confirm
+        {
+            let proof = proof_for(
+                run,
+                case,
+                account,
+                trace_ids,
+                confirm_amount,
+                &confirm.rule.requirements(confirm_amount),
+            )
+            .await?;
+            ask_for_missing(
+                run,
+                case,
+                account,
+                confirm_amount,
+                trace_ids,
+                &proof.missing,
+            )
+            .await?;
+        }
+        if pending || available <= 0 {
             return Ok(());
         }
         let mut selected = None;
@@ -321,18 +359,11 @@ impl Engine {
             if !fraud::can_freeze(assessment, temporary, rules.temporary.is_some()) {
                 continue;
             }
-            if temporary
-                && !rule.rule.renewable
-                && case.record["freezes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|f| {
-                        f["bank"] == *bank
-                            && f["account"] == account.account_id
-                            && f["kind"] == "TEMPORARY"
-                            && f["status"] == "LAPSED"
-                    })
+            let renewal = temporary && !own_holds.is_empty();
+            if renewal && (!rule.rule.renewable || one_lapsed.is_none()
+                || sqlx::query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM engine_actions WHERE case_id=$1
+                    AND bank=$2 AND request->>'account_id'=$3 AND request->>'renewal_of' IS NOT NULL)")
+                    .bind(&case.id).bind(bank).bind(&account.account_id).fetch_one(&run.city.pool).await?)
             {
                 continue;
             }
@@ -360,22 +391,37 @@ impl Engine {
             {
                 continue;
             }
-            selected = Some((&rule.basis, amount, proof.ids, temporary));
+            selected = Some((
+                &rule.basis,
+                amount,
+                proof.ids,
+                temporary,
+                rule.rule.minutes,
+                renewal,
+            ));
             break;
         }
-        if let Some((basis, amount, evidence, temporary)) = selected {
+        if let Some((basis, amount, evidence, temporary, minutes, renewal)) = selected {
             let channel = rules.channel.as_ref().map(|r| r.rule.name.as_str());
             // The key is the bank-affecting intent, not the observation time.
             let body = json!({"type":"REQUEST_FREEZE","account_id":account.account_id,"amount":amount,
                 "basis":basis,"evidence":evidence,"channel":channel,"temporary":temporary,
-                "retained":retained,"checked_at":at,"assessment":assessment_key});
-            let purpose = format!(
-                "freeze:{}:{accepted}:{amount}:{basis}:{temporary}:{}:{}:{}",
-                account.account_id,
-                channel.unwrap_or_default(),
-                evidence.join(","),
-                assessment_key
-            );
+                "retained":retained,"checked_at":at,"assessment":assessment_key,"rule_minutes":minutes,
+                "renewal_of":if renewal { one_lapsed.as_deref() } else { None }});
+            let purpose = if renewal {
+                format!(
+                    "renew:{}",
+                    one_lapsed.as_deref().ok_or(Error::InvalidResponse)?
+                )
+            } else {
+                format!(
+                    "freeze:{}:{accepted}:{amount}:{basis}:{temporary}:{}:{}:{}",
+                    account.account_id,
+                    channel.unwrap_or_default(),
+                    evidence.join(","),
+                    assessment_key
+                )
+            };
             queue(run, case, bank, &purpose, body).await?;
             case.step(
                 &format!("guard:{purpose}"),
@@ -409,31 +455,64 @@ impl Engine {
         case: &mut Case,
         clock: &Clock,
     ) -> Result<(), Error> {
-        let Some(freezes) = case.record["freezes"].as_array() else {
-            return Ok(());
-        };
-        for row in freezes {
+        let mut reviews = Vec::new();
+        for row in case.record["freezes"].as_array().into_iter().flatten() {
             if !(row["status"] == "UNDER_REVIEW"
                 || (row["status"] == "ACTIVE" && row["kind"] == "TEMPORARY"))
             {
                 continue;
             }
             let bank = string(row, "bank")?;
+            let id = string(row, "id")?;
             let account_id = string(row, "account")?;
-            let Some(assessment) = case
-                .assessment(bank, account_id)
-                .filter(|assessment| fraud::can_confirm(assessment))
-            else {
-                continue;
-            };
-            let rules = self.policies.at(run, bank, clock.at).await?;
-            if rules.blocked {
+            let assessment = case.assessment(bank, account_id);
+            if assessment.is_some_and(|a| a.tier == AssessmentTier::Honest) {
                 continue;
             }
-            let Some(rule) = rules.confirm else {
+            let rules = self.policies.at(run, bank, clock.at).await?;
+            let renewable = assessment.is_some_and(|a| {
+                matches!(a.tier, AssessmentTier::Involved | AssessmentTier::Suspected)
+            }) && !rules.blocked
+                && rules.temporary.as_ref().is_some_and(|temp| {
+                    temp.rule.renewable
+                        && temp
+                            .rule
+                            .next_amount(row["amount"].as_i64().unwrap_or_default(), true)
+                            .is_some()
+                })
+                && case.record["freezes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|hold| {
+                        hold["bank"] == bank
+                            && hold["account"] == account_id
+                            && hold["kind"] == "TEMPORARY"
+                    })
+                    .count()
+                    == 1;
+            if renewable {
+                reviews.push((id, bank, "WATCHING", "Replacement can be checked once after expiry; existing held funds cannot be locked twice."));
+            }
+            let Some(assessment) = assessment.filter(|a| fraud::can_confirm(a)) else {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Confirmation needs two independent current signals and no contrary evidence.",
+                ));
                 continue;
             };
-            let account = run.account(string(row, "account")?).await?;
+            let Some(rule) = rules.confirm.filter(|_| !rules.blocked) else {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "No currently enforceable rule authorizes confirmation.",
+                ));
+                continue;
+            };
+            let account = run.account(account_id).await?;
             let amount = row["amount"].as_i64().ok_or(Error::InvalidResponse)?;
             let proof = proof_for(
                 run,
@@ -456,24 +535,37 @@ impl Engine {
                     )
                     .await?;
                 }
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Required bank proof has not arrived; confirmation was not requested.",
+                ));
                 continue;
             }
-            let id = string(row, "id")?;
             let real = run.freeze(id).await?;
-            if !matches!(real.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
-                || real.account_id != account.account_id
-            {
+            if real.freeze_id != id || !fraud::same_hold(row, &account, &real) {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Current freeze details did not match the local hold.",
+                ));
                 continue;
             }
-            let at = parse_time(string(row, "at")?)?;
             if real.kind == "TEMPORARY"
-                && rule.rule.before_expiry
-                && rules
-                    .temporary
-                    .as_ref()
-                    .and_then(|temp| temp.rule.expires_at(at))
-                    .is_none_or(|expiry| (expiry - clock.at).num_minutes() <= 3)
+                && fraud::credible_expiry(
+                    row,
+                    rules.temporary.as_ref().and_then(|temp| temp.rule.minutes),
+                )
+                .is_none_or(|expiry| expiry <= clock.at)
             {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "The conservative eligibility window has ended.",
+                ));
                 continue;
             }
             let purpose = format!(
@@ -484,6 +576,34 @@ impl Engine {
             );
             queue(run, case, bank, &purpose, json!({"type":"CONFIRM_FREEZE","freeze_id":id,
                 "account_id":account.account_id,"basis":rule.basis,"evidence":proof.ids,"amount":amount,"assessment":assessment.key})).await?;
+            let reason = if real.kind == "TEMPORARY"
+                && fraud::credible_expiry(
+                    row,
+                    rules.temporary.as_ref().and_then(|temp| temp.rule.minutes),
+                )
+                .is_some_and(|expiry| expiry - clock.at < chrono::TimeDelta::minutes(10))
+            {
+                "Current proof arrived inside the ten-minute target; requested before conservative expiry."
+            } else {
+                "Two independent current signals and required proof support confirmation."
+            };
+            reviews.push((id, bank, "QUEUED", reason));
+        }
+        for (id, bank, result, reason) in reviews
+            .into_iter()
+            .map(|(id, bank, result, reason)| (id.to_owned(), bank.to_owned(), result, reason))
+            .collect::<Vec<_>>()
+        {
+            case.step(
+                &format!("hold-review:{id}:{reason}"),
+                &clock.at.to_rfc3339(),
+                &bank,
+                "HOLD_REVIEW",
+                "Hold reviewed against bank records",
+                result,
+                reason,
+                None,
+            );
         }
         Ok(())
     }
@@ -513,7 +633,7 @@ impl Engine {
         {
             return Ok(false);
         }
-        let history = if kind == "REQUEST_FREEZE" {
+        let history = if matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE") {
             Some(
                 run.account_transfers(&account.account_id, None, None)
                     .await?,
@@ -576,6 +696,23 @@ impl Engine {
                 {
                     return Ok(false);
                 }
+                if let Some(previous) = request["renewal_of"].as_str() {
+                    if !temporary
+                        || !rule.rule.renewable
+                        || !case.record["freezes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|row| {
+                                row["id"] == previous
+                                    && row["bank"] == bank
+                                    && row["account"] == account_id
+                                    && row["status"] == "LAPSED"
+                            })
+                    {
+                        return Ok(false);
+                    }
+                }
                 let history = history.ok_or(Error::InvalidResponse)?;
                 if history.account_id != account.account_id
                     || fraud::earlier_deal(case, bank, account_id, &history)
@@ -602,7 +739,8 @@ impl Engine {
                     .saturating_sub(newer_out)
                     .saturating_sub(held(case, &account.account_id))
                     .min(uncommitted);
-                let prior = held(case, &account.account_id) > 0;
+                let prior =
+                    held(case, &account.account_id) > 0 || request["renewal_of"].is_string();
                 if rule
                     .rule
                     .next_amount(available, prior)
@@ -619,8 +757,29 @@ impl Engine {
                 let Some(rule) = rules.confirm else {
                     return Ok(false);
                 };
-                let freeze = run.freeze(string(request, "freeze_id")?).await?;
-                if basis != Some(rule.basis.as_str())
+                let id = string(request, "freeze_id")?;
+                let freeze = run.freeze(id).await?;
+                let history = history.ok_or(Error::InvalidResponse)?;
+                let local = case.record["freezes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| {
+                        row["id"] == id && row["bank"] == bank && row["account"] == account_id
+                    });
+                if history.account_id != account_id
+                    || fraud::earlier_deal(case, bank, account_id, &history)
+                    || local.is_none_or(|row| {
+                        !fraud::same_hold(row, &account, &freeze)
+                            || freeze.kind == "TEMPORARY"
+                                && fraud::credible_expiry(
+                                    row,
+                                    rules.temporary.as_ref().and_then(|temp| temp.rule.minutes),
+                                )
+                                .is_none_or(|expiry| expiry <= at.max(clock.at))
+                    })
+                    || freeze.freeze_id != id
+                    || basis != Some(rule.basis.as_str())
                     || freeze.amount != amount
                     || freeze.account_id != account.account_id
                     || !matches!(freeze.status.as_str(), "ACTIVE" | "UNDER_REVIEW")

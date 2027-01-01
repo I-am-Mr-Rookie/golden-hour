@@ -138,7 +138,7 @@ impl Engine {
             claim_recipient:claim.recipient.as_ref().filter(|recipient| known_account(recipient)).cloned(),
             release_account:claim.account.as_ref().filter(|account| known_account(account)).cloned(),
             reference:reference.map(str::to_owned), root:None, receiver:None, evidence:Vec::new(),
-            assessments:Vec::new(), next_hold_review:None, intent_conflict:false, closed:false,
+            assessments:Vec::new(), next_hold_review:None, next_judge_review:None, intent_conflict:false, closed:false,
             record:json!({"id":format!("c_{}_{}",run.id,n),"run":run.external_id(),"status":"OPEN",
                 "outcome":null,"urgent":intent==Intent::Theft,"unsure":true,"banks":[bank],"stolen":0,"frozen":0,
                 "cash_out":0,"llm_cost_usd":0,"callers":[],"steps":[],"freezes":[],"money":[],"linked":[],"corrections":[]}),
@@ -194,14 +194,14 @@ impl Engine {
         if case.intent == Intent::ReleaseRequest {
             return self.release(run, case, clock).await;
         }
-        case.next_hold_review = case.record["freezes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|row| row["status"] == "ACTIVE" && row["kind"] == "TEMPORARY")
-            .then(|| (clock.at + chrono::TimeDelta::minutes(4)).to_rfc3339());
+        case.next_hold_review = fraud::next_review(case, clock.at);
+        case.next_judge_review = None;
+        self.collect_judgments(case, clock).await;
+        if case.closed && case.root.is_none() {
+            return case.save(run, false).await;
+        }
         let (story, revised) = conversation(run, case).await?;
-        if revised && !clock.closing() {
+        if revised && !clock.closing() && case.next_hold_review.is_none() {
             self.reread(run, case, &story, clock).await?;
         }
         let Some(reference) = case.reference.clone() else {
@@ -448,19 +448,15 @@ impl Engine {
             } else {
                 None
             };
-            // A warranted temporary hold must not wait on the model. Ask for judgment
-            // if the bank only permits permanent holds, or when reviewing a hold in place.
-            let judge_needed = tier == AssessmentTier::Suspected
+            // Start judgment now; the eligible temporary request must not wait for it.
+            let independent_signals = fraud::independent_signals(risk, source_sim);
+            let judge_needed = matches!(tier, AssessmentTier::Suspected | AssessmentTier::Involved)
+                && self.ai.is_some()
                 && rules.as_ref().is_some_and(|rules| {
                     !rules.blocked
-                        && (rules.temporary.is_none() && rules.permanent.is_some()
-                            || case.record["freezes"].as_array().into_iter().flatten().any(
-                                |hold| {
-                                    hold["bank"] == *bank
-                                        && hold["account"] == *account
-                                        && hold["status"] == "ACTIVE"
-                                },
-                            ))
+                        && (rules.temporary.is_some()
+                            || rules.permanent.is_some()
+                            || rules.confirm.is_some())
                 });
             let corrections = correction_count(run, case, bank, current).await?;
             let largest = report
@@ -469,7 +465,7 @@ impl Engine {
                 .filter(|edge| edge.to_bank == *bank && edge.to.as_deref() == Some(account))
                 .map(|edge| edge.amount)
                 .max();
-            let inputs = [
+            let inputs = vec![
                 ai::Evidence {
                     id: "caller_claim".into(),
                     detail: json!({"claim_only":true,"story":story,
@@ -499,66 +495,51 @@ impl Engine {
             let mut refs = trace_ids.clone();
             refs.sort_unstable();
             let key = format!(
-                "judge:{bank}:{account}:{}",
+                "judge:{}:{bank}:{account}:{}",
+                case.id,
                 digest(&json!({
                     "inputs":inputs,"source":reference,"trace_refs":refs,"activity_refs":risk.evidence,
                     "documents":risk.documents,"tier":tier,"truncated":report.truncated,"position":report.overlap,
-                    "judge_needed":judge_needed,"version":1
+                    "independent_signals":independent_signals,"version":2
                 }))?
             );
-            let mut model_involved = false;
-            let mut usage = None;
-            let cached = case.record["steps"]
+            let model_key = format!("model:{key}");
+            let completed = case.record["steps"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|step| step["key"] == key && step["subject_account"] == *account)
-                .and_then(|step| {
-                    Some((
-                        serde_json::from_value::<AssessmentTier>(step["result"].clone()).ok()?,
-                        step["model_involved"].as_bool()?,
-                    ))
-                });
-            if let Some(prior) = case
-                .assessment(bank, account)
-                .filter(|prior| prior.key == key)
-            {
-                tier = prior.tier;
-                model_involved = prior.model_involved;
-            } else if let Some((decision, model)) = cached {
-                tier = decision;
-                model_involved = model;
-            } else if judge_needed
-                && !clock.closing()
-                && let Some(ai) = self.ai.as_deref()
-            {
-                let scope = run.id.to_string();
-                let result = ai
-                    .judge(
-                        BudgetScope {
-                            caller: &case.customer,
-                            run: &scope,
-                        },
-                        &Claim {
+                .find(|step| step["key"] == model_key)
+                .map(|step| &step["model_decision"]);
+            let model_involved = completed.is_some_and(|decision| {
+                decision["validation"] == "VALIDATED" && decision["verdict"] == "involved"
+            }) || completed.is_none()
+                && case
+                    .assessment(bank, account)
+                    .is_some_and(|prior| prior.key == key && prior.model_involved);
+            let model_veto = completed.is_some_and(|decision| {
+                decision["validation"] == "VALIDATED" && decision["verdict"] == "honest"
+            });
+            if model_veto {
+                tier = AssessmentTier::Uncertain;
+            } else if judge_needed && completed.is_none() && !clock.closing() {
+                self.start_judgment(
+                    run,
+                    case,
+                    bank,
+                    &key,
+                    (
+                        Claim {
                             intent: case.intent,
                             amount: case.amount_claim,
                             language: case.language,
                             ..Claim::default()
                         },
-                        &inputs,
-                    )
-                    .await;
-                if !result.uncertain && ai::validate_verdict(&result.value, &inputs) {
-                    let cites_bank = ["current_trace", "account_activity"]
-                        .iter()
-                        .all(|id| result.value.evidence_ids.iter().any(|given| given == id));
-                    match result.value.disposition {
-                        Disposition::Honest if cites_bank => tier = AssessmentTier::Uncertain,
-                        Disposition::Involved if cites_bank => model_involved = true,
-                        _ => (),
-                    }
-                }
-                usage = result.usage;
+                        inputs,
+                    ),
+                    clock,
+                );
+                case.next_judge_review =
+                    Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
             }
             let verdict = tier.label();
             let reason = match tier {
@@ -582,6 +563,7 @@ impl Engine {
                 key: key.clone(),
                 tier,
                 model_involved,
+                independent_signals,
             });
             if corrections > 0 {
                 case.step(
@@ -603,7 +585,7 @@ impl Engine {
                 "Account assessed",
                 verdict,
                 reason,
-                usage.as_ref(),
+                None,
             );
             if let Some(step) = case.record["steps"]
                 .as_array_mut()
@@ -611,6 +593,9 @@ impl Engine {
             {
                 step["subject_account"] = json!(account);
                 step["model_involved"] = json!(model_involved);
+                if model_veto {
+                    step["model_veto"] = json!("CURRENT_BANK_EVIDENCE_CITED_FOR_ORDINARY_ACTIVITY");
+                }
             }
             let same_bank_evidence: Vec<_> = report
                 .money
@@ -635,7 +620,8 @@ impl Engine {
                     ask(run, case, "HOW_IT_HAPPENED").await?;
                 }
             }
-            if matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected)
+            if !case.closed
+                && matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected)
                 && let Some(rules) = &rules
             {
                 self.plan_freeze(
@@ -710,9 +696,15 @@ impl Engine {
         case.save(run, true).await
     }
 
-    async fn review_holds(&self, run: &CityRun, case: &Case, clock: &Clock) -> Result<(), Error> {
+    async fn review_holds(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        clock: &Clock,
+    ) -> Result<(), Error> {
+        let mut reviews = Vec::new();
         for row in case.record["freezes"].as_array().into_iter().flatten() {
-            if row["status"] != "ACTIVE" {
+            if !matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW")) {
                 continue;
             }
             let (bank, account_id, id) = (
@@ -731,6 +723,12 @@ impl Engine {
                 .release
                 .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty())
             else {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Verified ordinary activity; no enforceable release authority was found.",
+                ));
                 continue;
             };
             let current = run.account(account_id).await?;
@@ -739,6 +737,12 @@ impl Engine {
                 || current.account_id != account_id
                 || !fraud::same_hold(row, &current, &freeze)
             {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Verified ordinary activity; City hold and account records did not agree.",
+                ));
                 continue;
             }
             let trace = incoming(case, bank, account_id);
@@ -752,6 +756,12 @@ impl Engine {
             )
             .await?;
             if !proof.missing.is_empty() {
+                reviews.push((
+                    id,
+                    bank,
+                    "HELD",
+                    "Verified ordinary activity; required bank release proof is unavailable.",
+                ));
                 continue;
             }
             let purpose = format!(
@@ -762,6 +772,28 @@ impl Engine {
             queue(run,case,bank,&purpose,json!({"type":"RELEASE_FREEZE","account_id":account_id,
                 "freeze_id":id,"amount":freeze.amount,"basis":rule.basis,"evidence":proof.ids,
                 "assessment":assessment.key,"reason":"Bank records from reassessment do not support retaining our hold."})).await?;
+            reviews.push((
+                id,
+                bank,
+                "QUEUED",
+                "Verified ordinary activity and current bank rule support releasing our hold.",
+            ));
+        }
+        for (id, bank, result, reason) in reviews
+            .into_iter()
+            .map(|(id, bank, result, reason)| (id.to_owned(), bank.to_owned(), result, reason))
+            .collect::<Vec<_>>()
+        {
+            case.step(
+                &format!("hold-release:{id}:{reason}"),
+                &clock.at.to_rfc3339(),
+                &bank,
+                "HOLD_REVIEW",
+                "Hold reviewed for release",
+                result,
+                reason,
+                None,
+            );
         }
         Ok(())
     }
