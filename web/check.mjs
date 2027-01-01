@@ -22,8 +22,11 @@ try {
   const other={id:'Related',status:'CLOSED',outcome:'REJECTED',banks:['DOEL'],llm_cost_usd:0}
   const record={id:'Review',run:'Offline preview',status:'OPEN',urgent:true,unsure:true,banks:['DOEL','SKY'],
     steps:[{n:1,title:'Check transfer',kind:'TRACE',bank:'DOEL',result:'WAITING',reason:'Waiting for confirmation.',documents:['Policy'],evidence:['Receipt'],unsure:'Recipient not verified.'}],
-    money:[{from_bank:'DOEL',to_bank:'SKY',amount:731}],freezes:[{bank:'SKY',status:'ACTIVE',amount:217}],
-    callers:[{language:'bn',message:'নথি পরীক্ষা করুন। <img src=x>'}],stolen:731,frozen:217,cash_out:0,
+    money:[{from_bank:'DOEL',to_bank:'SKY',amount:731,from:'Local source',at:'08:41'},
+      {from_bank:'SKY',to_bank:'DOEL',amount:514,to:'Local receiver',at:'08:44'},
+      {from_bank:'DOEL',to_bank:'DOEL',amount:231,from:'Local receiver',to:'Local branch',ref:'Receipt',at:'08:46'}],
+    freezes:[{bank:'SKY',status:'ACTIVE',amount:217}],
+    callers:[{language:'bn',message:'নথি পরীক্ষা করুন।'},{message:''}],stolen:731,frozen:217,cash_out:0,
     linked:['Related'],llm_cost_usd:0.0007,corrections:[]}
   await page.route('**/*',async route=>{
     const req=route.request()
@@ -43,7 +46,7 @@ try {
     if(path==='/api/cases/Review')return ok(record)
     if(path==='/api/cases/Related')return ok(other)
     if(path==='/api/cases/Review/corrections'){record.corrections.push({...data,bank:bank.bank});return ok(data)}
-    if(path==='/api/documents')return ok({documents:[{title:'Rules',issuer:'CITY',body:null}]})
+    if(path==='/api/documents')return ok({documents:[{id:'Policy',title:'Rules',issuer:'CITY',body:null}]})
     if(path.startsWith('/api/notices')){
       if(method==='GET')return ok({notices})
       notices=method==='DELETE'?[]:[{id:7,...data}]
@@ -71,15 +74,26 @@ try {
     await page.setViewportSize({width,height:820})
     await page.locator('#filter').selectOption('Unsure')
     await page.locator('.case').first().click()
-    await see('Decision timeline')
+    await page.locator('#timeline').waitFor()
+    await see('BDT 731')
     await shot('bank'+width)
     assert.equal(await page.locator('img').count(),0)
     if(width<901)await click('Back to cases')
     else await click('Cases')
   }
+  record.callers[0].message='<img src=x>'
   await page.locator('.case').first().click()
+  await see('<img src=x>')
+  assert.equal(await page.locator('img').count(),0)
+  await click('Review decisions')
+  assert(await page.locator('#timeline').evaluate(h=>h===document.activeElement))
+  await click('Policy')
+  await see('No text available for this reference.')
+  await click('Close')
+  await click('Receipt')
+  assert(await page.locator('#source-2').evaluate(h=>h===document.activeElement))
   await click('Related')
-  await page.getByRole('heading',{name:'Related'}).waitFor()
+  await page.getByRole('heading',{name:'DOEL',exact:true}).waitFor()
   await click('Back to cases')
   await page.locator('.case').first().click()
   await page.getByLabel('Why was it wrong?').fill('Missing evidence')
@@ -112,7 +126,7 @@ try {
   assert.equal(status,'suspended')
   await click('Failures')
   await click('Review')
-  await see('Decision timeline')
+  await page.locator('#timeline').waitFor()
   empty=true
   await click('Cases')
   await see('No cases recorded yet.')
@@ -125,7 +139,7 @@ try {
   await see('No cases recorded yet.')
   user=null
   await click('Refresh')
-  await see('Access denied.')
+  await see('Your session ended. Sign in again.')
   assert.deepEqual(errors,[])
   console.log('Browser checks passed')
 } finally {await browser.close()}

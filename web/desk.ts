@@ -6,12 +6,13 @@ import './desk.css'
 type Session = {role: 'admin'|'bank', bank: string|null, status: string, email: string}
 type Bank = Session & {id:number}
 type Notice = {id:number,title:string,body:string}
+type Documents = {documents:{id:string,title:string,issuer:string,body:string|null}[]}
 type Step = {n:number,at:string,kind:string,title:string,result:string,reason:string,documents:string[],evidence:string[],unsure?:string,model?:string,cost_usd?:number,bank?:string}
 type RecordView = {
   id:string, run:string, status:string, outcome:string|null, urgent:boolean, unsure:boolean,
   banks:string[], stolen:number, frozen:number, cash_out:number, llm_cost_usd:number,
   callers:{name:string,bank:string,message:string,language:string}[], steps:Step[],
-  freezes:{id?:string,bank:string,account?:string,amount:number,status:string,basis?:string,kind?:string}[],
+  freezes:{id?:string,bank:string,account?:string,amount:number,status:string,basis?:string,kind?:string,at?:string}[],
   money:{from?:string,to?:string,from_bank?:string,to_bank?:string,amount:number,at:string,ref?:string}[],
   linked:string[], corrections:{bank:string,reason:string}[]
 }
@@ -19,9 +20,14 @@ type Queue = {cases:RecordView[], total_cost_usd:number, failures?:{case_id?:str
 const main = document.querySelector('main')!
 const brand = '<strong class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#163f3b"/><path d="M5 17h16M7 14a6 6 0 0 1 12 0M13 5v2" stroke="#ffca60" stroke-width="2" fill="none"/></svg>Golden Hour</strong>'
 const esc = (v:unknown) => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
-const words = (v:unknown) => esc(v).replaceAll('_',' ').toLowerCase()
+const words = (v:unknown) => esc(String(v??'').replaceAll('_',' ').toLowerCase())
 const cost = (n?:number) => Number.isFinite(n) ? '$'+Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:8}) : 'Not reported'
-const amount = (n:number) => Number.isFinite(n) ? '৳'+n.toLocaleString('en-IN') : 'Not reported'
+const amount = (n:unknown) => typeof n==='number' && Number.isFinite(n) ? 'BDT '+n.toLocaleString('en-IN') : 'Not reported'
+function title(c:RecordView){
+  const first=c.money?.[0]
+  const route=first?.from_bank&&first.to_bank ? first.from_bank+' to '+first.to_bank : c.banks?.join(' / ')
+  return esc(route||c.id)+(c.stolen>0?' · '+amount(c.stolen):'')
+}
 const hint = (s:string) => `<p class="hint">${s}</p>`
 const button = (action:string,label:string,value:unknown='',cls='') => `<button type="button" class="${cls}" data-do="${action}" value="${esc(value)}">${esc(label)}</button>`
 const url = (id:string) => '/cases/'+encodeURIComponent(id)
@@ -55,6 +61,7 @@ function signIn(join=false){
     ${join?'<label>Bank<select name="bank" required><option value="">Select a bank</option><option value="BCB">Byte City Bank</option><option value="DOEL">Doel Wallet</option><option value="NEON">Neon Bank</option><option value="OHB">Old Harbour Bank</option><option value="SKY">Skyline Bank</option></select></label>':''}
     <label>Email<input type="email" name="email" autocomplete="username" required></label>
     <label>Password<input type="password" name="password" autocomplete="${join?'new':'current'}-password" required></label>
+    ${join?hint('Password length: 12 to 128 bytes.'):''}
     <div role="alert"></div><button class="primary">${join?'Request approval':'Sign in'}</button>
     </form>${button(join?'login':'signup',join?'Back to sign in':'Request bank access','','link')}
     </section></div>`
@@ -75,11 +82,12 @@ async function load(){
   if(user?.status!=='approved')return
   if(page==='Banks'){
     const {banks}=await api<{banks:Bank[]}>('/banks')
+    banks.sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending'))
     view().innerHTML=`<article><h1>Bank access</h1>${hint('Suspending access signs officers out. Case handling continues.')}
     ${banks.map(b=>`<section class="row"><div><b>${esc(b.bank)}</b> · ${esc(b.status)}<br>${esc(b.email)}</div>
       ${b.status==='approved'?button('suspend','Suspend',b.id):button('approve','Approve',b.id,'primary')}</section>`).join('')||hint('No banks have requested access.')}</article>`
   }else if(page==='Documents'){
-    const {documents}=await api<{documents:{id:string,title:string,issuer:string,body:string|null}[]}>('/documents')
+    const {documents}=await api<Documents>('/documents')
     view().innerHTML=`<article><h1>Bank documents</h1>${hint('Read only. Issued by the banks and the city.')}
       ${documents.map(d=>`<details><summary>${esc(d.issuer)} · ${esc(d.id)} · ${esc(d.title)}</summary><p class="copy">${esc(d.body||'Only the document details are available.')}</p></details>`).join('')||hint('No documents available.')}</article>`
   }else if(page==='Notices'){
@@ -122,9 +130,10 @@ async function inbox(id=''){
     <div class="tools"><label>Filter cases<select id="filter">${choices.map(t=>`<option value="${esc(t)}" ${t===filter?'selected':''}>${esc(t)}</option>`).join('')}</select></label>
     <small>${rows.length} of ${all.length} cases${user?.role==='admin'?' · Total AI '+cost(queue.total_cost_usd):''}</small></div>
     ${rows.map(c=>`<button data-do="case" value="${esc(c.id)}" class="case ${c.id===id?'current':''}">
-      <span><b>${esc(c.id)}</b> ${flags(c)}</span>
-      <span>${esc(c.banks?.join(' / '))} · ${words(c.outcome||c.status)}</span>
-      <small>AI ${cost(c.llm_cost_usd)}</small></button>`).join('')||hint(all.length?'No matching cases.':'No cases recorded yet.')}</section>
+      <b>${title(c)}</b>
+      <span class="status">${flags(c)} <span>${words(c.outcome||c.status)}</span></span>
+      <span>Frozen: ${amount(c.frozen)}</span>
+      <small>${esc(c.id)} · AI ${cost(c.llm_cost_usd)}</small></button>`).join('')||hint(all.length?'No matching cases.':'No cases recorded yet.')}</section>
     <div id="detail">${id?button('back','Back to cases','','back')+hint('Loading case…'):hint(rows.length?'Choose a case to review the decisions and money trail.':'')}</div></div>`
   if(id){
     const c=await api<RecordView>(url(id))
@@ -134,25 +143,35 @@ async function inbox(id=''){
 
 function detail(c:RecordView){
   const steps=c.steps||[]
-  return `<article><small>Run ${esc(c.run)} · ${esc(c.banks?.join(' / '))}</small>
-    <h1>${esc(c.id)}</h1>${flags(c)} ${words(c.status)} ${words(c.outcome)} · AI cost <b>${cost(c.llm_cost_usd)}</b>
+  const messages=c.callers?.filter(a=>a.message?.trim())||[]
+  const last=steps.at(-1)
+  const doubt=c.unsure?[...steps].reverse().find(s=>s.unsure):null
+  const remote=user?.bank?c.banks?.filter(b=>b!==user?.bank):[]
+  const evidence=[...(c.money||[]).map(m=>m.ref),...(c.freezes||[]).map(f=>f.id)]
+  return `<article><small>Run ${esc(c.run)} · ${esc(c.id)}</small>
+    <h1>${title(c)}${c.frozen>0?' · '+amount(c.frozen)+' frozen':''}</h1><div class="status">${flags(c)} <span>${words(c.status)} ${words(c.outcome)}</span>
+    <span>${user?.role==='bank'?'Bank':'Total'} AI cost <b>${cost(c.llm_cost_usd)}</b></span></div>
+    ${last?`<p class="latest"><b>Latest: ${esc(last.title||last.kind)}</b> · ${words(last.result)}</p><p>${esc(last.reason)}</p>`:''}
+    ${doubt?`<p class="unsure">Step ${esc(doubt.n)}: ${esc(typeof doubt.unsure==='string'?doubt.unsure:doubt.reason)}</p>`:''}
+    <div class="jump">${button('timeline','Review decisions')}${button('freezes','Check freezes')}</div>
     ${c.linked?.length?`<p>Linked cases ${c.linked.map(id=>button('case',id,id)).join(' ')}</p>`:''}
     <h2>Money map</h2>
-    <dl>${[['Stolen',c.stolen],['Frozen',c.frozen],['Cashed out',c.cash_out]].map(([k,v])=>`<div><dt>${k}</dt><dd>${amount(Number.isFinite(v)?Number(v):NaN)}</dd></div>`).join('')}</dl>
-    ${c.money?.map(m=>`<div class="leg">
+    ${remote?.length?hint('Shared by '+esc(remote.join(', '))+': amount, time and status only.'):''}
+    <dl>${[['Stolen',c.stolen],['Frozen',c.frozen],['Cashed out',c.cash_out]].map(([k,v])=>`<div><dt>${k}</dt><dd>${amount(v)}</dd></div>`).join('')}</dl>
+    ${c.money?.map((m,i)=>`<div class="leg" id="source-${i}" tabindex="-1">
       <div>${esc(m.from_bank)}<b>${esc(m.from||'Private')}</b></div>
-      <div class="arrow">${amount(m.amount)}<i aria-label="to"></i></div>
+      <div class="arrow"><small>${m.to==='CASH'?'Cashed out':'Moved'}</small>${amount(m.amount)}<i aria-label="to"></i></div>
       <div>${esc(m.to_bank)}<b>${esc(m.to||'Private')}</b></div>
       <small>${esc(m.at)} ${esc(m.ref)}</small></div>`).join('')||hint('No transfers recorded.')}
-    <h3>Freezes</h3>${c.freezes?.map(f=>`<p><b>${esc(f.bank)} ${esc(f.account)} · ${amount(f.amount)}</b> ${words(f.status)} ${words(f.kind)}<br><small>${esc(f.id)} ${esc(f.basis)}</small></p>`).join('')||hint('No freezes recorded.')}
-    ${c.callers?.length?'<h2>Caller messages</h2>'+c.callers.map(a=>`<p><b>${esc(a.bank)} ${esc(a.name)}</b></p><p class="copy" lang="${esc(a.language)}">${esc(a.message)}</p>`).join(''):''}
-    <h2>Decision timeline</h2>
-    <ol>${steps.map(s=>`<li><small>${esc(s.n)} · ${esc(s.at)} ${esc(s.bank)} · ${esc(s.kind)}</small>
-      <h3>${esc(s.title)} · ${esc(s.result)}</h3><p class="copy">${esc(s.reason)}</p>
-      ${s.unsure?`<p class="unsure">Unsure: ${esc(s.unsure)}</p>`:''}
-      ${s.documents?.length?hint('Documents: '+esc(s.documents.join(', '))):''}
-      ${s.evidence?.length?hint('Evidence: '+esc(s.evidence.join(', '))):''}
+    <h3 id="freezes" tabindex="-1">Freezes</h3>${c.freezes?.map((f,i)=>`<p id="source-${(c.money?.length||0)+i}" tabindex="-1"><b>${esc(f.bank)} ${esc(f.account)} · ${amount(f.amount)}</b> ${f.status==='ACTIVE'?'held':words(f.status)} ${words(f.kind)}<br><small>${esc(f.at)} ${esc(f.id)} ${esc(f.basis)}</small></p>`).join('')||hint('No freezes recorded.')}
+    <h2 id="timeline" tabindex="-1">Decision timeline</h2>
+    <ol>${steps.map(s=>`<li><small>${esc(s.n)} · ${esc(s.at)} ${esc(s.bank)} · ${words(s.kind)}</small>
+      <h3>${esc(s.title)} <span class="result">${words(s.result)}</span></h3><p class="copy">${esc(s.reason)}</p>
+      ${s.unsure?`<p class="unsure">Unsure${typeof s.unsure==='string'?': '+esc(s.unsure):''}</p>`:''}
+      ${s.documents?.length?hint('Documents: '+s.documents.map(d=>button('document',d,d)).join(' ')):''}
+      ${s.evidence?.length?hint('Evidence: '+s.evidence.map(id=>evidence.includes(id)?button('source',id,evidence.indexOf(id)):esc(id)).join(', ')):''}
       ${s.model||s.cost_usd!=null?hint(esc(s.model)+' '+cost(s.cost_usd)):''}</li>`).join('')||hint('No steps visible yet.')}</ol>
+    ${messages.length?'<h2>Caller messages</h2>'+messages.map(a=>`<p><b>${esc(a.bank)} ${esc(a.name)}</b></p><p class="copy" lang="${esc(a.language)}">${esc(a.message)}</p>`).join(''):''}
     <h2>Officer corrections</h2>${c.corrections?.map(x=>`<p class="copy">${esc(x.bank)} · ${esc(x.reason)}</p>`).join('')||hint('No corrections recorded.')}
     ${user?.role==='bank'&&steps.length?`<form id="correction"><label>Wrong decision<select name="step" required>${steps.map(s=>`<option value="${esc(s.n)}">${esc(s.n)} · ${esc(s.title||s.kind)}</option>`).join('')}</select></label>
       <label>Why was it wrong?<textarea required name="reason"></textarea></label><button class="primary">Record correction</button></form>`:''}</article>`
@@ -172,9 +191,13 @@ async function action(work:()=>Promise<void>,initial=false){
   try{await work()}
   catch(e){
     const status=e instanceof Failure?e.status:0
+    const hadSession=!!user
     if(!main.querySelector('[role=alert]')||status===403||(status===401&&user))signIn()
+    else if(view()?.firstElementChild?.classList.contains('hint'))view().innerHTML=hint('Refresh to try again.')
+    else if(status===404&&selected){selected='';await inbox()}
     if(status===401&&initial)return
-    alertText(e instanceof Failure?e.message:'Could not reach the portal. Check your connection and try again.')
+    alertText(status===401?(hadSession?'Your session ended. Sign in again.':'Check your email and password.'):
+      e instanceof Failure?e.message:'Could not reach the portal. Check your connection and try again.')
   }finally{
     main.inert=false
     main.removeAttribute('aria-busy')
@@ -185,8 +208,23 @@ main.onclick=e=>{
   const b=(e.target as Element).closest<HTMLButtonElement>('button[data-do]')
   if(!b)return
   const id=b.value
+  if(b.dataset.do==='timeline'||b.dataset.do==='freezes'||b.dataset.do==='source'){
+    const h=document.getElementById(b.dataset.do==='source'?'source-'+id:b.dataset.do)!
+    h.focus()
+    h.scrollIntoView({block:'start'})
+    return
+  }
   void action(async()=>{
     switch(b.dataset.do){
+      case 'document':{
+        const d=(await api<Documents>('/documents')).documents.find(d=>d.id===id)
+        const dialog=document.createElement('dialog')
+        dialog.innerHTML=`<form method="dialog"><button>Close</button></form><h2>${esc(id)} ${esc(d?.title)}</h2><p class="copy">${esc(d?.body||'No text available for this reference.')}</p>`
+        dialog.onclose=()=>dialog.remove()
+        main.append(dialog)
+        dialog.showModal()
+        return
+      }
       case 'signup':return signIn(true)
       case 'login':return signIn()
       case 'logout':await api('/logout','POST');return signIn()
@@ -216,6 +254,7 @@ main.onchange=e=>{
   if(s.id==='filter'){filter=s.value;void action(()=>inbox())}
 }
 main.onsubmit=e=>{
+  if((e.target as HTMLFormElement).method==='dialog')return
   e.preventDefault()
   const form=e.target as HTMLFormElement
   const data=Object.fromEntries(new FormData(form)) as Record<string,string>

@@ -27,6 +27,16 @@ textarea{min-height:110px;resize:vertical}
 .surface>[role=alert]{padding:12px 24px;background:#fff1eb}
 .unsure{color:#875000}
 .urgent,.unsure{font-weight:600}
+.status,.jump{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.status span:first-of-type{text-transform:capitalize}
+.latest{margin-top:16px}
+.result{font-size:15px;background:#e2ebe7;color:#163f3b;padding:1px 6px;border-radius:4px;font-weight:550}
+dialog{width:min(640px,92%);max-height:80dvh;border:1px solid var(--line);border-radius:10px;padding:24px}
+dialog::backdrop{background:#10282355}
+dialog form{margin:0;justify-content:end}
+.jump{margin:10px 0}
+.jump button{border:none;padding:4px 0;color:#175b51;text-decoration:underline;text-underline-offset:3px}
+h2,h3{scroll-margin:16px}
 h1,h2,h3,p{margin:0}
 h1{font-size:27px;line-height:1.2;margin:4px 0 8px}
 h2{margin:30px 0 12px;font-size:20px}
@@ -92,6 +102,7 @@ li:last-child{border-color:transparent}
  .opened .list,.split:not(.opened) #detail{display:none}
  .back{display:block;margin:14px 20px 0}
  article{padding-top:18px}
- .leg{gap:8px;font-size:14px}
- .arrow{font-size:13px}
+ .leg{gap:8px}
+ small,.arrow,dd,header button{font-size:16px}
+ dl{gap:10px}
 }
