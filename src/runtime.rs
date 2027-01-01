@@ -76,6 +76,13 @@ enum ClockLoad {
 }
 
 pub(crate) async fn worker(city: CityClient, engine: Engine) {
+    tokio::join!(
+        poll_runs(city.clone(), engine.clone()),
+        engine.read_rule_changes(city)
+    );
+}
+
+async fn poll_runs(city: CityClient, engine: Engine) {
     let mut active = HashSet::new();
     let mut clocks = HashMap::<i64, ClockSync>::new();
     let mut jobs = JoinSet::new();
@@ -98,7 +105,9 @@ pub(crate) async fn worker(city: CityClient, engine: Engine) {
                 let rows = sqlx::query_as::<_, (i64, String)>(
                     "SELECT r.id, r.external_run_id FROM city_runs r
                      WHERE city_url=$1 AND city_instance=$2 AND (ended_at IS NULL OR EXISTS(
-                         SELECT 1 FROM city_events e WHERE e.run_id=r.id AND e.n<=r.replay_cursor AND processed_at IS NULL))
+                         SELECT 1 FROM city_events e WHERE e.run_id=r.id AND e.n<=r.replay_cursor AND processed_at IS NULL)
+                         OR EXISTS (SELECT 1 FROM engine_rule_reads j WHERE j.run_id=r.id
+                                    AND j.status IN ('ready','failed') AND j.reported_at IS NULL))
                      ORDER BY ended_at NULLS FIRST, id DESC LIMIT 8",
                 ).bind(&city.source.city_url).bind(&city.source.city_instance).fetch_all(&city.pool).await;
                 let Ok(rows) = rows else { eprintln!("Engine could not read run queue"); continue; };
@@ -159,8 +168,11 @@ async fn poll(run: &CityRun, engine: &Engine, sync: &mut ClockSync) -> Result<()
         .execute(&run.city.pool)
         .await?;
     }
-    if let Some(clock) = clock.filter(|clock| !clock.ended()) {
-        engine.advance(run, &clock).await?;
+    if let Some(clock) = clock {
+        engine.report_rule_changes(run, &clock).await?;
+        if !clock.ended() {
+            engine.advance(run, &clock).await?;
+        }
     }
     lock.commit().await?;
     Ok(())

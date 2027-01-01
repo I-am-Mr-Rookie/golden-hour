@@ -18,8 +18,6 @@ mod product {
 }
 use product::{ai, assistance, city, engine, hydrate, intake, portal, rules, runtime, trace};
 
-use std::sync::Arc;
-
 use axum::{Json, Router, http::StatusCode, routing::post};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -31,10 +29,17 @@ async fn synthetic_case_closes_on_meta_fallback(pool: PgPool) {
         .route(
             "/primary",
             post(|| async {
-                (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({"error":{"code":"insufficient_quota"}})),
-                )
+                let claim = json!({
+                    "intent":"theft", "transfer_id":null, "amount":null, "time":null,
+                    "recipient":null, "account":null, "language":"en",
+                    "confidence":0.55, "quotes":["I do not recognize this payment"],
+                });
+                Json(json!({
+                    "status":"completed", "usage":{"input_tokens":1000,"output_tokens":2048},
+                    "output":[{"type":"message","role":"assistant","content":[
+                        {"type":"output_text","text":claim.to_string()}
+                    ]}]
+                }))
             }),
         )
         .route(
@@ -74,16 +79,23 @@ async fn synthetic_case_closes_on_meta_fallback(pool: PgPool) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let key = || reqwest::header::HeaderValue::from_static("Bearer synthetic");
-    let mut engine = engine::Engine::new(pool.clone());
-    engine.ai = Some(Arc::new(ai::AiClient::synthetic(
+    let engine = engine::Engine::new(
         pool.clone(),
-        format!("{base}/primary").parse().unwrap(),
-        key(),
-        Some((format!("{base}/backup").parse().unwrap(), key())),
-    )));
+        Some(ai::AiClient::synthetic(
+            pool.clone(),
+            format!("{base}/primary").parse().unwrap(),
+            key(),
+            Some((format!("{base}/backup").parse().unwrap(), key())),
+        )),
+    );
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO city_runs (city_url,city_instance,external_run_id) VALUES ($1,'synthetic','synthetic-run') RETURNING id",
     ).bind(&base).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO ai_spend (kind,bucket,subject,micros) VALUES ('run',0,$1,1487000)")
+        .bind(id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     let run = city::CityClient::new(
         pool.clone(),
         intake::Source {
@@ -123,14 +135,24 @@ async fn synthetic_case_closes_on_meta_fallback(pool: PgPool) {
         .unwrap();
     assert_eq!(record["status"], "CLOSED");
     assert_eq!(record["outcome"], "REJECTED");
-    let read = &record["steps"][0]["usage"];
+    let read = &record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["key"] == "read:1:retry")
+        .unwrap()["usage"];
     assert_eq!(read["provider"], "meta");
-    assert_eq!(read["fallback_cause"], "no_credit");
+    assert_eq!(read["fallback_cause"], "openai_cap");
     assert_eq!(read["cost_microusd"], 548);
     let durable: Value =
-        sqlx::query_scalar("SELECT usage FROM ai_provider_calls WHERE outcome = 'completed'")
+        sqlx::query_scalar("SELECT usage FROM ai_provider_calls WHERE outcome = 'completed' AND usage->>'provider' = 'meta'")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(durable, *read);
+    let charged: i64 = sqlx::query_scalar("SELECT micros FROM ai_spend WHERE kind = 'run'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, 1_496_966);
 }

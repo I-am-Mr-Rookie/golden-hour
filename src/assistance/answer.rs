@@ -39,7 +39,7 @@ fn confirmed<'a>(choice: &'a Passage, sources: &[Source<'_>]) -> Option<(&'a str
     }
     let id = choice.id.as_deref()?;
     let quote = choice.quote.as_deref()?;
-    if quote != quote.trim() || !(8..=480).contains(&quote.len()) {
+    if quote != quote.trim() || !(8..=480).contains(&quote.chars().count()) {
         return None;
     }
     let mut matching = sources.iter().filter(|source| source.id == id);
@@ -79,11 +79,13 @@ fn documents_for<'a>(bank: &str, documents: &'a [Value]) -> Vec<Source<'a>> {
         .collect()
 }
 
-async fn notices_for(pool: &PgPool, bank: &str) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, title, body FROM notices WHERE bank = $1 ORDER BY id DESC LIMIT 20")
-        .bind(bank)
-        .fetch_all(pool)
-        .await
+async fn notices_for(pool: &PgPool, bank: &str) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title || chr(10) || body FROM notices WHERE bank = $1 ORDER BY id DESC LIMIT 20",
+    )
+    .bind(bank)
+    .fetch_all(pool)
+    .await
 }
 
 fn abstain(language: Language, usage: Option<Usage>, reason: &'static str) -> AiResult<String> {
@@ -161,7 +163,7 @@ pub async fn question(
     };
     let notices = notices
         .iter()
-        .map(|(id, _, body)| Source {
+        .map(|(id, body)| Source {
             id: format!("notice:{id}"),
             body,
         })
@@ -251,6 +253,27 @@ mod tests {
         assert!(abstain(Language::Bn, None, "No current source").uncertain);
     }
 
+    #[test]
+    fn confirms_bengali_lines_by_character_count() {
+        let long = "আগামী বৃহস্পতিবার ব্যাংকের শাখা সকাল দশটায় খুলবে এবং গ্রাহকরা দুপুর পর্যন্ত সেবা পাবেন। সেদিন কাউন্টার খোলা থাকবে এবং কর্মীরা জমা, উত্তোলন ও অন্যান্য সাধারণ সেবা দেবেন। বিশেষ সহায়তার জন্য শাখার তথ্যকেন্দ্রে যোগাযোগ করুন।";
+        let short = "বনল";
+        assert!(long.len() > 480 && (8..=480).contains(&long.chars().count()));
+        assert!(short.len() >= 8 && short.chars().count() == 3);
+        let body = format!("{long}\n{short}");
+        let sources = [Source {
+            id: "fixture".into(),
+            body: &body,
+        }];
+        let mut choice = Passage {
+            match_type: Match::Supported,
+            id: Some("fixture".into()),
+            quote: Some(long.into()),
+        };
+        assert_eq!(confirmed(&choice, &sources), Some(("fixture", long)));
+        choice.quote = Some(short.into());
+        assert_eq!(confirmed(&choice, &sources), None);
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL connection"]
     async fn notices_are_tenant_local_and_reads_see_replacements_and_deletions() {
@@ -264,26 +287,54 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO notices VALUES (1,'FIXTURE','Hours','Old'), (2,'OTHER','Hours','Foreign')",
+            "INSERT INTO notices VALUES
+                (1,'FIXTURE','Thursday opening hours: 10 AM','See the lobby schedule.'),
+                (2,'OTHER','Hours','Foreign'),
+                (3,'FIXTURE','Lost cards','Visit the front desk.')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            notices_for(&pool, "FIXTURE").await.unwrap(),
-            [(1, "Hours".into(), "Old".into())]
+        let notices = notices_for(&pool, "FIXTURE").await.unwrap();
+        assert_eq!(notices.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3, 1]);
+        let sources = bounded(
+            "Thursday opening hours",
+            notices
+                .iter()
+                .map(|(id, body)| Source {
+                    id: format!("notice:{id}"),
+                    body,
+                })
+                .collect(),
         );
-        sqlx::query("UPDATE notices SET body = 'New' WHERE id = 1")
+        let payload = json!({ "sources": sources });
+        assert_eq!(payload["sources"][0]["id"], "notice:1");
+        assert_eq!(
+            payload["sources"][0]["body"],
+            "Thursday opening hours: 10 AM\nSee the lobby schedule.",
+        );
+        for line in ["Thursday opening hours: 10 AM", "See the lobby schedule."] {
+            let choice = Passage {
+                match_type: Match::Supported,
+                id: Some("notice:1".into()),
+                quote: Some(line.into()),
+            };
+            assert_eq!(confirmed(&choice, &sources), Some(("notice:1", line)));
+        }
+        sqlx::query("UPDATE notices SET title = 'New hours', body = 'Updated' WHERE id = 1")
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(notices_for(&pool, "FIXTURE").await.unwrap()[0].2, "New");
-        sqlx::query("DELETE FROM notices WHERE id = 1")
+        assert_eq!(
+            notices_for(&pool, "FIXTURE").await.unwrap()[1],
+            (1, "New hours\nUpdated".to_owned())
+        );
+        sqlx::query("DELETE FROM notices WHERE bank = 'FIXTURE'")
             .execute(&pool)
             .await
             .unwrap();
         assert!(notices_for(&pool, "FIXTURE").await.unwrap().is_empty());
-        assert_eq!(notices_for(&pool, "OTHER").await.unwrap()[0].2, "Foreign");
+        assert_eq!(notices_for(&pool, "OTHER").await.unwrap()[0].1, "Hours\nForeign");
         pool.close().await;
     }
 }

@@ -1,7 +1,9 @@
 mod actions;
 mod casework;
 mod fraud;
+mod judgments;
 mod policies;
+mod rule_change;
 
 use crate::{
     ai::{AiClient, Language, Usage},
@@ -17,14 +19,16 @@ use std::sync::Arc;
 pub(crate) struct Engine {
     pub(crate) ai: Option<Arc<AiClient>>,
     pub(crate) policies: policies::Policies,
+    judgments: Arc<judgments::Jobs>,
 }
 
 impl Engine {
-    pub(crate) fn new(pool: PgPool) -> Self {
-        let ai = AiClient::from_env(pool.clone()).ok().map(Arc::new);
+    pub(crate) fn new(pool: PgPool, ai: Option<AiClient>) -> Self {
+        let ai = ai.map(Arc::new);
         Self {
             ai,
             policies: policies::Policies::new(pool),
+            judgments: Default::default(),
         }
     }
 
@@ -50,6 +54,7 @@ impl Engine {
                     case.caller_evidence(
                         string(event, "message_id")?,
                         string(event, "info")?,
+                        string(event, "at")?,
                         event,
                     );
                     case.step(
@@ -87,7 +92,22 @@ impl Engine {
             "FREEZE_LAPSED" => {
                 let freeze = string(event, "freeze_id")?;
                 for mut case in cases(run, false).await? {
-                    if case.mark_freeze(freeze, "LAPSED") {
+                    if let Some(row) = case.record["freezes"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                        .find(|row| {
+                            row["id"] == freeze
+                                && row["account"] == event["account_id"]
+                                && row["amount"] == event["amount"]
+                                && row["kind"] == "TEMPORARY"
+                                && matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+                        })
+                    {
+                        row["lapsed_at"] = event["at"].clone();
+                        row["status"] = json!("LAPSED");
+                        case.next_hold_review = Some(string(event, "at")?.to_owned());
+                        case.update_frozen();
                         let bank = case.freeze_bank(freeze).to_owned();
                         case.step(
                             &format!("event:{n}"),
@@ -104,9 +124,6 @@ impl Engine {
                 }
             }
             "RULE_CHANGE" => {
-                self.policies
-                    .change(run, n, event, self.ai.as_deref())
-                    .await?;
                 let bank = string(event, "bank")?;
                 for mut case in cases(run, false).await? {
                     if case.record["banks"]
@@ -121,7 +138,9 @@ impl Engine {
                         .flatten()
                         .filter_map(Value::as_str)
                     {
-                        case.mark_freeze(freeze, "UNDER_REVIEW");
+                        if case.freeze_bank(freeze) == bank {
+                            case.mark_freeze(freeze, "UNDER_REVIEW");
+                        }
                     }
                     case.step(
                         &format!("event:{n}"),
@@ -129,12 +148,19 @@ impl Engine {
                         bank,
                         "RULE_CHANGE",
                         "The bank changed its rule",
-                        "RECHECK",
-                        "Further requests must use the rules now in force.",
+                        "HELD",
+                        "The old basis is withdrawn. The replacement is being checked.",
                         None,
                     );
                     case.save(run, true).await?;
                 }
+                sqlx::query(
+                    "INSERT INTO engine_rule_reads(run_id,n) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                )
+                .bind(run.id)
+                .bind(n)
+                .execute(&run.city.pool)
+                .await?;
             }
             "RUN_ENDED" => {
                 for mut case in cases(run, true).await? {
@@ -168,28 +194,32 @@ impl Engine {
         }
         let near_end = clock.closing();
         let pending: Vec<Value> = sqlx::query_scalar(
-            "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed AND EXISTS (
+            "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed
+                 AND (state->>'next_judge_review' IS NULL OR (state->>'next_judge_review')::timestamptz <= $3::timestamptz)
+                 AND EXISTS (
                  SELECT 1 FROM engine_actions a WHERE a.case_id=engine_cases.id AND request->>'type'='WATCH_ACCOUNT'
                  AND summary->>'expiry_checked' IS NULL
                  AND summary->>'ends_at' IS NOT NULL AND (summary->>'ends_at')::timestamptz <= $3::timestamptz
                  AND NOT EXISTS (SELECT 1 FROM engine_actions b WHERE b.case_id=a.case_id AND b.id>a.id
                     AND b.request->>'type'='WATCH_ACCOUNT' AND b.request->>'account_id'=a.request->>'account_id')
-             )) OR (NOT closed AND COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false)))
-             ORDER BY NOT closed DESC, id LIMIT 8",
+             )) OR COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false)
+                 OR (NOT closed AND COALESCE((state->>'next_judge_review')::timestamptz <= $3::timestamptz,false)))
+             ORDER BY COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false) DESC,
+               NOT closed DESC, id LIMIT 8",
         ).bind(run.id).bind(near_end).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for raw in pending {
             if clock.ended() {
                 break;
             }
             let mut case = Case::decode(raw)?;
-            if case.closed {
-                if !clock.closing() {
-                    self.confirm(run, &mut case, clock).await?;
-                    case.save(run, false).await?;
+            if clock.closing() {
+                if !case.closed {
+                    self.collect_judgments(run, &mut case, clock).await?;
+                    self.finish(run, &mut case, clock).await?;
                 }
-            } else if clock.closing() {
-                self.finish(run, &mut case, clock).await?;
-            } else if let Err(error) = self.investigate(run, &mut case, clock).await {
+                continue;
+            }
+            if let Err(error) = self.investigate(run, &mut case, clock).await {
                 if matches!(error, Error::Storage) {
                     return Err(error);
                 }
@@ -204,7 +234,10 @@ impl Engine {
                     None,
                 );
                 case.assessments.clear();
+                case.next_judge_review =
+                    Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
                 case.save(run, false).await?;
+                continue;
             }
             sqlx::query("UPDATE engine_actions SET summary=summary || '{\"expiry_checked\":true}'::jsonb
                 WHERE case_id=$1 AND request->>'type'='WATCH_ACCOUNT' AND summary->>'expiry_checked' IS NULL
@@ -242,6 +275,8 @@ struct Case {
     #[serde(default)]
     next_hold_review: Option<String>,
     #[serde(default)]
+    next_judge_review: Option<String>,
+    #[serde(default)]
     intent_conflict: bool,
     closed: bool,
     record: Value,
@@ -274,6 +309,8 @@ struct Assessment {
     key: String,
     tier: AssessmentTier,
     model_involved: bool,
+    #[serde(default)]
+    independent_signals: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -358,12 +395,49 @@ impl Case {
         }
     }
 
-    fn caller_evidence(&mut self, message: &str, info: &str, result: &Value) {
+    fn talk(&mut self, at: &str, bank: &str, from: &str, text: &str, evidence: &[&str]) {
+        let turns = self
+            .record
+            .as_object_mut()
+            .expect("case projection shape")
+            .entry("talk")
+            .or_insert_with(|| json!([]));
+        turns
+            .as_array_mut()
+            .expect("case conversation shape")
+            .push(json!({"at":at,"bank":bank,"from":from,"text":text,"evidence":evidence}));
+    }
+
+    fn caller_evidence(&mut self, message: &str, info: &str, at: &str, result: &Value) {
         let Some(id) = result["evidence_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
         if self.evidence.iter().any(|entry| entry.id == id) {
             return;
+        }
+        let bank = self.record["callers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|caller| caller["message_id"] == message)
+            .and_then(|caller| caller["bank"].as_str())
+            .or_else(|| (message == self.message).then_some(self.bank.as_str()));
+        if let Some(bank) = bank.map(str::to_owned) {
+            if info == "ONE_TIME_CODE" {
+                self.talk(
+                    at,
+                    &bank,
+                    "CALLER",
+                    "One-time code submitted (hidden).",
+                    &[],
+                );
+            } else {
+                let text = result["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("Caller supplied evidence without a written answer.");
+                self.talk(at, &bank, "CALLER", text, &[id]);
+            }
         }
         let files = result["attachments"]
             .as_array()
@@ -408,6 +482,30 @@ impl Case {
             .fold(0, i64::saturating_add);
         self.record["frozen"] =
             json!(qualifying.min(self.record["stolen"].as_i64().unwrap_or_default()));
+        self.update_account_frozen();
+    }
+
+    fn update_account_frozen(&mut self) {
+        let Some(accounts) = self.record.get_mut("accounts") else {
+            return;
+        };
+        let mut accounts = accounts.take();
+        let freezes = self.record["freezes"]
+            .as_array()
+            .expect("case freezes shape");
+        for account in accounts.as_array_mut().expect("case accounts shape") {
+            let frozen = freezes
+                .iter()
+                .filter(|freeze| {
+                    freeze["bank"] == account["bank"]
+                        && freeze["account"] == account["account"]
+                        && matches!(freeze["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+                })
+                .filter_map(|freeze| freeze["amount"].as_i64())
+                .fold(0, i64::saturating_add);
+            account["frozen"] = json!(frozen);
+        }
+        self.record["accounts"] = accounts;
     }
 
     fn freeze_bank(&self, id: &str) -> &str {

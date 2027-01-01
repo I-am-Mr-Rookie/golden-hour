@@ -2,11 +2,17 @@ use super::{Assessment, AssessmentTier, Case};
 use crate::{
     city::{Account, AccountTransfers, AccountView, Freeze},
     runtime::parse_time,
-    trace::{AccountTrace, Route},
+    trace::{AccountTrace, RiskAssessment, Route},
 };
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::Value;
 
-pub(super) fn tier(row: &AccountTrace, current: &Account, source_sim: bool) -> AssessmentTier {
+pub(super) fn tier(
+    row: &AccountTrace,
+    current: &Account,
+    source_sim: bool,
+    direct_theft_claim: bool,
+) -> AssessmentTier {
     let risk = &row.risk;
     let business = is_business(current);
     if risk.route == Route::Honest || risk.prior_relationship_days > 0 || risk.prior_deal_hint {
@@ -27,8 +33,11 @@ pub(super) fn tier(row: &AccountTrace, current: &Account, source_sim: bool) -> A
     {
         return AssessmentTier::Uncertain;
     }
-    if risk.route == Route::Involved {
+    if risk.route == Route::Involved || direct_theft_claim && risk.prior_pass_through.len() >= 2 {
         return AssessmentTier::Involved;
+    }
+    if risk.prior_pass_through.len() >= 2 || risk.dormant_outlier {
+        return AssessmentTier::Suspected;
     }
     let unusual = risk.reasons.iter().any(|reason| {
         matches!(
@@ -76,17 +85,113 @@ pub(super) fn can_freeze(
     assessment: &Assessment,
     temporary: bool,
     has_temporary_rule: bool,
+    reversible: bool,
 ) -> bool {
+    if !temporary && has_temporary_rule {
+        return can_confirm(assessment, reversible);
+    }
     match assessment.tier {
         AssessmentTier::Involved => true,
-        AssessmentTier::Suspected => temporary || !has_temporary_rule && assessment.model_involved,
+        AssessmentTier::Suspected => temporary || assessment.model_involved,
         AssessmentTier::Uncertain | AssessmentTier::Honest => false,
     }
 }
 
-pub(super) fn can_confirm(assessment: &Assessment) -> bool {
-    assessment.tier == AssessmentTier::Involved
-        || assessment.tier == AssessmentTier::Suspected && assessment.model_involved
+pub(super) fn can_confirm(assessment: &Assessment, reversible: bool) -> bool {
+    (assessment.model_involved && assessment.independent_signals >= 1
+        || reversible && assessment.independent_signals >= 2)
+        && matches!(
+            assessment.tier,
+            AssessmentTier::Involved | AssessmentTier::Suspected
+        )
+}
+
+pub(super) fn independent_signals(risk: &RiskAssessment, source_sim: bool) -> u8 {
+    let unusual = risk.reasons.iter().any(|reason| {
+        matches!(
+            *reason,
+            "one credit exceeded the median full month's incoming total"
+                | "one credit exceeded the documented bank range"
+        )
+    });
+    let concentrated_recent_inflow = unusual
+        || risk
+            .account_age_days
+            .is_some_and(|days| (0..=30).contains(&days));
+    [
+        risk.rapid_share_percent >= 50 || risk.prior_pass_through.len() >= 2,
+        concentrated_recent_inflow || risk.dormant_outlier,
+        risk.linked_source_accounts > 1,
+        source_sim,
+    ]
+    .into_iter()
+    .map(u8::from)
+    .sum()
+}
+
+pub(super) fn credible_expiry(
+    row: &Value,
+    rule_minutes: Option<u32>,
+) -> Option<DateTime<FixedOffset>> {
+    let accepted = parse_time(row["at"].as_str()?).ok()?;
+    let observed = row["observed_seconds"].as_i64().filter(|value| *value > 0);
+    let printed = rule_minutes
+        .map(i64::from)
+        .into_iter()
+        .chain(
+            row["rule_minutes"]
+                .as_i64()
+                .filter(|minutes| (1..=1440).contains(minutes)),
+        )
+        .min()
+        .map(|minutes| minutes * 60);
+    let reported = row["expires_at"]
+        .as_str()
+        .and_then(|at| parse_time(at).ok())
+        .filter(|reported| *reported >= accepted);
+    observed
+        .into_iter()
+        .chain(printed)
+        .filter_map(|seconds| {
+            TimeDelta::try_seconds(seconds).and_then(|d| accepted.checked_add_signed(d))
+        })
+        .chain(reported)
+        .min()
+}
+
+pub(super) fn next_review(case: &Case, now: DateTime<FixedOffset>) -> Option<String> {
+    case.record["freezes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            if row["kind"] != "TEMPORARY"
+                || !matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+            {
+                return None;
+            }
+            let minutes = row["rule_minutes"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            let regular = now + TimeDelta::minutes(2);
+            let mut targets = [None; 2];
+            targets[0] =
+                credible_expiry(row, minutes).map(|expiry| expiry - TimeDelta::minutes(11));
+            targets[1] = minutes.and_then(|minutes| {
+                let accepted = parse_time(row["at"].as_str()?).ok()?;
+                Some(accepted + TimeDelta::seconds(i64::from(minutes) * 30))
+            });
+            // Keep reviewing even when a receipt or duration is unavailable.
+            Some(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .filter(|target| *target > now)
+                    .fold(regular, |at, target| at.min(target)),
+            )
+        })
+        .min()
+        .map(|at| at.to_rfc3339())
 }
 
 pub(super) fn earlier_deal(
@@ -117,8 +222,8 @@ pub(super) fn earlier_deal(
 }
 
 pub(super) fn same_hold(row: &Value, current: &Account, freeze: &Freeze) -> bool {
-    if freeze.status != "ACTIVE"
-        || row["status"] != "ACTIVE"
+    if !matches!(freeze.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
+        || !matches!(row["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
         || row["id"] != freeze.freeze_id
         || row["account"] != freeze.account_id
         || row["bank"] != current.bank
@@ -138,20 +243,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temporary_suspicion_never_falls_through_to_permanent() {
+    fn escalation_requires_a_current_judgment_or_a_safe_undo_path() {
         let mut assessment = Assessment {
             bank: "SYN".into(),
             account: "A".into(),
             key: "verified".into(),
             tier: independent(64, false, Some(500), 1, false),
             model_involved: false,
+            independent_signals: 1,
         };
         assert_eq!(assessment.tier, AssessmentTier::Suspected);
-        assert!(can_freeze(&assessment, true, true));
-        assert!(!can_freeze(&assessment, false, false));
+        assert!(can_freeze(&assessment, true, true, false));
+        assert!(!can_freeze(&assessment, false, false, false));
+        assert!(!can_confirm(&assessment, true));
         assessment.model_involved = true;
-        assert!(!can_freeze(&assessment, false, true));
-        assert!(can_freeze(&assessment, false, false));
+        assert!(can_freeze(&assessment, false, true, false));
+        assert!(can_freeze(&assessment, false, false, false));
+        assert!(can_confirm(&assessment, false));
+        assessment.independent_signals = 2;
+        assessment.model_involved = false;
+        assert!(can_confirm(&assessment, true));
+        assert!(can_freeze(&assessment, false, true, true));
+        assert!(!can_confirm(&assessment, false));
+        assert!(!can_freeze(&assessment, false, true, false));
+        assessment.tier = AssessmentTier::Honest;
+        assert!(!can_confirm(&assessment, true));
+        assert!(!can_freeze(&assessment, false, true, true));
+        assert!(!can_freeze(&assessment, true, true, true));
     }
 
     #[test]

@@ -44,7 +44,8 @@ impl Engine {
             "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
              JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.state IN ('queued','pending')
              AND a.retry_at<=clock_timestamp() AND (a.ready_city IS NULL OR a.ready_city::timestamptz <= $2::timestamptz)
-             ORDER BY a.id LIMIT 12",
+             ORDER BY CASE WHEN a.city_action IS NULL AND a.request->>'type' IN ('CONFIRM_FREEZE','RELEASE_FREEZE') THEN 0
+                 WHEN a.city_action IS NULL AND a.request->>'type'='REQUEST_FREEZE' THEN 1 ELSE 2 END, a.id LIMIT 12",
         ).bind(run.id).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for mut action in actions {
             if clock.closing() {
@@ -61,7 +62,10 @@ impl Engine {
                     && state.action_id == *id
                     && let Some(result) = state.result
                 {
-                    self.apply_result(run, action, &clock.at.to_rfc3339(), &result)
+                    let start = crate::runtime::parse_time(&state.started_at)?
+                        .min(clock.at)
+                        .to_rfc3339();
+                    self.apply_result(run, action, &clock.at.to_rfc3339(), Some(&start), &result)
                         .await?;
                 } else {
                     defer(run, action.id, 2).await?;
@@ -71,8 +75,25 @@ impl Engine {
             let intent = format!("engine-action:{}", action.id);
             let mut case = Case::decode(action.case_state.clone())?;
             let request = &action.request;
+            let evidence: Vec<&str> = request["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let Ok(payload) = to_city(request, &evidence) else {
+                self.abort_action(
+                    run,
+                    &action,
+                    &mut case,
+                    clock,
+                    "The queued request is invalid.",
+                )
+                .await?;
+                continue;
+            };
             let kind = string(request, "type")?;
-            if dirty && !case.closed && request.get("assessment").is_some() {
+            if dirty && request.get("assessment").is_some() {
                 continue;
             }
             let state: Option<String> =
@@ -127,13 +148,6 @@ impl Engine {
                     }
                 }
             }
-            let evidence: Vec<&str> = request["evidence"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let payload = to_city(request, &evidence)?;
             if clock.ended_before_write(run).await? || clock.closing() {
                 break;
             }
@@ -169,6 +183,30 @@ impl Engine {
                         None,
                     );
                     action_citations(&mut case, &key, request);
+                    if let ActionRequest::AskCaller { info, .. } = payload {
+                        let question = match info {
+                            CallerInfo::TransactionId => "Can you share the transfer reference?",
+                            CallerInfo::AmountAndTime => {
+                                "What was the amount and time of the transfer?"
+                            }
+                            CallerInfo::Recipient => "Who received the transfer?",
+                            CallerInfo::SourceOfMoney => "Where did the money come from?",
+                            CallerInfo::HowItHappened => "Can you describe what happened?",
+                            CallerInfo::PaymentProof => "Can you share proof of the payment?",
+                            CallerInfo::PoliceReport => "Can you share the police report?",
+                            CallerInfo::OneTimeCode => "Please provide the one-time code.",
+                            CallerInfo::RecentActivity => {
+                                "Can you describe recent activity on your account?"
+                            }
+                        };
+                        case.talk(&at, &action.bank, "US", question, &[]);
+                    }
+                    if let Some(step) = case.record["steps"]
+                        .as_array_mut()
+                        .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
+                    {
+                        step["ready_at"] = json!(ack.ready_at);
+                    }
                     case.store(run.id, dirty, &mut tx).await?;
                     tx.commit().await?;
                 }
@@ -243,7 +281,7 @@ impl Engine {
             &format!("action:{}:held", action.id),
             &clock.at.to_rfc3339(),
             &action.bank,
-            string(&action.request, "type")?,
+            action.request["type"].as_str().unwrap_or("ACTION"),
             "The guard withheld the request",
             "HELD",
             reason,
@@ -265,7 +303,8 @@ impl Engine {
              JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.city_action=$2 AND a.state='pending'",
         ).bind(run.id).bind(string(event, "action_id")?).fetch_optional(&run.city.pool).await?;
         if let Some(action) = row {
-            self.apply_result(run, action, string(event, "at")?, &event["result"])
+            let at = string(event, "at")?;
+            self.apply_result(run, action, at, None, &event["result"])
                 .await?;
         }
         Ok(())
@@ -276,6 +315,7 @@ impl Engine {
         run: &CityRun,
         action: Action,
         at: &str,
+        poll_started_at: Option<&str>,
         result: &Value,
     ) -> Result<(), Error> {
         let mut case = Case::decode(action.case_state)?;
@@ -290,7 +330,7 @@ impl Engine {
                         .as_str()
                         .unwrap_or(&case.message)
                         .to_owned();
-                    case.caller_evidence(&message, string(&action.request, "info")?, result);
+                    case.caller_evidence(&message, string(&action.request, "info")?, at, result);
                 }
                 result_label = match status {
                     "AVAILABLE" => "AVAILABLE",
@@ -305,16 +345,54 @@ impl Engine {
                     Some("TEMPORARY") => "TEMPORARY",
                     _ => "UNKNOWN",
                 };
+                // A case may learn the freeze ID only after the withdrawal event was applied.
+                let review: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM city_events e JOIN city_runs r ON r.id=e.run_id
+                     WHERE e.run_id=$1 AND e.kind='RULE_CHANGE' AND e.n<=r.replay_cursor
+                       AND e.payload->>'bank'=$2 AND e.payload->>'withdrawn'=$3
+                       AND e.payload->'freezes_under_review' ? $4)",
+                )
+                .bind(run.id)
+                .bind(&action.bank)
+                .bind(action.request["basis"].as_str())
+                .bind(freeze)
+                .fetch_one(&run.city.pool)
+                .await?;
+                let freeze_status = if review { "UNDER_REVIEW" } else { "ACTIVE" };
                 let freezes = case.record["freezes"]
                     .as_array_mut()
                     .expect("case projection shape");
+                let stamped = result["accepted_at"]
+                    .as_str()
+                    .and_then(|value| crate::runtime::parse_time(value).ok());
+                let accepted = stamped.map_or_else(
+                    || poll_started_at.unwrap_or(at).to_owned(),
+                    |value| value.to_rfc3339(),
+                );
+                let expiry = result["expires_at"]
+                    .as_str()
+                    .or_else(|| result["ends_at"].as_str())
+                    .and_then(|value| crate::runtime::parse_time(value).ok())
+                    .map(|value| value.to_rfc3339());
                 if let Some(row) = freezes.iter_mut().find(|row| row["id"] == freeze) {
-                    row["at"] = json!(at);
-                    row["status"] = json!("ACTIVE");
+                    if row["status"] == "ACTIVE" && row["expires_at"].is_null() {
+                        row["expires_at"] = json!(expiry);
+                    }
+                    if review
+                        && row["status"] == "ACTIVE"
+                        && row["basis"] == action.request["basis"]
+                    {
+                        row["status"] = json!(freeze_status);
+                    }
                 } else {
                     freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
                         "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
-                        "status":"ACTIVE","at":at}));
+                        "status":freeze_status,"at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"],
+                        "observed_seconds":action.request["observed_seconds"],
+                        "accepted_time_verified":stamped.is_some() || poll_started_at.is_none()}));
+                }
+                if actual_kind == "TEMPORARY" {
+                    case.next_hold_review = Some(at.to_owned());
                 }
                 case.update_frozen();
                 result_label = "ACCEPTED";
@@ -439,6 +517,9 @@ fn to_city<'a>(request: &'a Value, evidence: &'a [&'a str]) -> Result<ActionRequ
         "ASK_CALLER" => ActionRequest::AskCaller {
             info: match text("info")? {
                 "TRANSACTION_ID" => CallerInfo::TransactionId,
+                "AMOUNT_AND_TIME" => CallerInfo::AmountAndTime,
+                "RECIPIENT" => CallerInfo::Recipient,
+                "SOURCE_OF_MONEY" => CallerInfo::SourceOfMoney,
                 "HOW_IT_HAPPENED" => CallerInfo::HowItHappened,
                 "PAYMENT_PROOF" => CallerInfo::PaymentProof,
                 "POLICE_REPORT" => CallerInfo::PoliceReport,

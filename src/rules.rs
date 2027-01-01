@@ -4,7 +4,7 @@ mod extract;
 mod model;
 
 pub use cache::{Cache, Rejection};
-pub use extract::extract;
+pub use extract::{ReadError, RuleText, extract, extract_prepared, prepare_rule_text};
 pub use model::*;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};

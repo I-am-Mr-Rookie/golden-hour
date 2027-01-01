@@ -198,6 +198,7 @@ pub(super) enum RetryCause {
     Unavailable,
     RateLimit,
     NoCredit,
+    OpenAiCap,
 }
 
 impl RetryCause {
@@ -208,6 +209,7 @@ impl RetryCause {
             Self::Unavailable => "unavailable",
             Self::RateLimit => "rate_limit",
             Self::NoCredit => "no_credit",
+            Self::OpenAiCap => "openai_cap",
         }
     }
 }

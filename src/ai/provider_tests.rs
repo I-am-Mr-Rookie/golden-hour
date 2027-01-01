@@ -210,6 +210,7 @@ async fn synthetic_provider_routes(pool: PgPool) {
         &pool,
         client.caps,
         BudgetScope { caller: run, run },
+        Wallet::OpenAi,
         seed,
         0,
     )

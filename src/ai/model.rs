@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use super::budget::{self, Caps, positive};
+use super::budget::{self, Caps, Denied, Wallet, positive};
 use super::transport::{Provider, RetryCause, http};
 use super::{AiError, BudgetScope, Metered, ModelTier, Usage, env_text};
 
@@ -41,30 +41,34 @@ impl Model {
             return Err(AiError::new("Invalid AI model setting"));
         }
         let number = |suffix| {
-            let name = format!("AI_{prefix}_{suffix}");
-            positive(
-                &env_text(&name)?
-                    .ok_or_else(|| AiError::new("Missing AI model pricing or context"))?,
-            )
+            env_text(&format!("AI_{prefix}_{suffix}"))?
+                .map(|value| positive(&value))
+                .transpose()
         };
-        let context = match id.as_str() {
-            "gpt-5.4-mini" | "gpt-5.4-mini-2026-03-17" => 400_000,
-            _ => number("CONTEXT_TOKENS")?,
+        let required = |suffix, default| {
+            number(suffix)?
+                .or(default)
+                .ok_or_else(|| AiError::new("Missing AI model pricing or context"))
         };
-        let input_rate = number("INPUT_NANOUSD")?;
-        let cached_rate = env_text(&format!("AI_{prefix}_CACHED_NANOUSD"))?
-            .map(|value| positive(&value))
-            .transpose()?
-            .or(match id.as_str() {
-                "gpt-5.4-mini" | "gpt-5.4-mini-2026-03-17" if input_rate == 750 => Some(75),
-                "gpt-5.4" | "gpt-5.4-2026-03-05" if input_rate == 2500 => Some(250),
-                _ => None,
-            });
+        // Standard short-context pricing; long-context requests use higher rates.
+        let known = [
+            ("gpt-6-luna", 100, 10, 500),
+            ("gpt-6.1-terra", 1_000, 50, 5_000),
+            ("gpt-6.2-sol", 2_000, 100, 10_000),
+        ]
+        .into_iter()
+        .find(|(base, ..)| model_family(&id, base));
+        // PDF requests reserve this entire window, not just the measured input.
+        let context = required("CONTEXT_TOKENS", known.map(|_| 272_000))?;
+        let input_rate = required("INPUT_NANOUSD", known.map(|(_, rate, ..)| rate))?;
+        let cached_rate = number("CACHED_NANOUSD")?.or(known
+            .filter(|&(_, rate, ..)| rate == input_rate)
+            .map(|(_, _, cached, _)| cached));
         let result = Self {
             id,
             input_rate,
             cached_rate,
-            output_rate: number("OUTPUT_NANOUSD")?,
+            output_rate: required("OUTPUT_NANOUSD", known.map(|(_, _, _, rate)| rate))?,
             context,
         };
         if context < PDF_TEXT_TOKENS
@@ -77,14 +81,16 @@ impl Model {
     }
 
     fn meta(id: String) -> Result<Self, AiError> {
-        if !matches!(id.as_str(), "muse-spark-1.1" | "muse-spark-1.2") {
-            return Err(AiError::new("Invalid standard Meta model setting"));
-        }
+        let (input_rate, cached_rate, output_rate) = match id.as_str() {
+            "muse-ember-1.1" => (70, None, 350),
+            "muse-spark-1.1" | "muse-spark-1.2" => (1_250, Some(150), 4_250),
+            _ => return Err(AiError::new("Invalid standard Meta model setting")),
+        };
         Ok(Self {
             id,
-            input_rate: 1250,
-            cached_rate: Some(150),
-            output_rate: 4250,
+            input_rate,
+            cached_rate,
+            output_rate,
             context: 1_048_576,
         })
     }
@@ -100,6 +106,11 @@ impl Model {
             .checked_add(i128::from(output) * i128::from(self.output_rate))?;
         i64::try_from((nano + 999) / 1000).ok()
     }
+}
+
+fn model_family(id: &str, base: &str) -> bool {
+    id.strip_prefix(base)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
 }
 
 fn model_id(id: &str) -> bool {
@@ -145,7 +156,7 @@ impl AiClient {
         };
         let small = Model::from_env(
             "SMALL",
-            env_text("AI_SMALL_MODEL")?.unwrap_or_else(|| "gpt-5.4-mini".to_owned()),
+            env_text("AI_SMALL_MODEL")?.unwrap_or_else(|| "gpt-6-luna".to_owned()),
         )?;
         let strong = env_text("AI_STRONG_MODEL")?
             .map(|id| Model::from_env("STRONG", id))
@@ -158,6 +169,27 @@ impl AiClient {
             small,
             strong,
             backup,
+        })
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "enabled": true,
+            "primary": {
+                "provider": "openai",
+                "mode": if self.primary.benchmark.is_some() { "benchmark" } else { "official" },
+                "small_model": self.small.id,
+                "strong_model": self.strong.as_ref().map(|model| &model.id),
+            },
+            "backup": self.backup.as_ref().map(|(_, model)| json!({"provider":"meta","model":model.id})),
+            "limits_microusd": {
+                "openai_run": self.caps.run,
+                "openai_pre": self.caps.pre,
+                "openai_judging": self.caps.judge,
+                "caller_daily": self.caps.caller,
+                "meta_total": self.caps.meta,
+            },
+            "judging_start_unix": self.caps.judge_at,
         })
     }
 
@@ -248,62 +280,18 @@ impl AiClient {
         tier: ModelTier,
         request: &Request,
     ) -> Result<Metered<T>, AiError> {
-        let mut chosen = None;
-        if tier == ModelTier::Strong
-            && let Some(model) = &self.strong
-        {
-            chosen = self
-                .hold(
-                    scope,
-                    model,
-                    request.input_bound(model),
-                    request.output,
-                    STRONG_HEADROOM,
-                )
-                .await?
-                .map(|(hold, input)| (model, hold, input));
-        }
-        let routing_down = tier == ModelTier::Strong && chosen.is_none();
-        let (model, hold, input) = match chosen {
-            Some(chosen) => chosen,
-            None => {
-                let (hold, input) = self
-                    .hold(
-                        scope,
-                        &self.small,
-                        request.input_bound(&self.small),
-                        request.output,
-                        0,
-                    )
-                    .await?
-                    .ok_or_else(|| AiError::new("AI spend limit reached"))?;
-                (&self.small, hold, input)
-            }
-        };
         let generation_timeout = request.document.then_some(DOCUMENT_ATTEMPT_TIMEOUT);
-        let primary = self
-            .attempt(
-                &self.primary,
-                request.body(model, tier == ModelTier::Strong && !routing_down),
-                Reservation {
-                    model,
-                    hold,
-                    input,
-                    output: request.output,
-                    routed_down: routing_down,
-                },
-                None,
-                generation_timeout,
-            )
-            .await;
-        let primary = match primary {
+        let primary = match self
+            .primary_attempt(scope, tier, request, generation_timeout)
+            .await
+        {
             Ok(answer) => return Ok(answer),
             Err(err) => err,
         };
         let (Some(cause), Some((provider, model))) = (primary.fallback, &self.backup) else {
             return Err(*primary.error);
         };
-        let mut body = request.body(model, false);
+        let mut body = request.body(model);
         body["reasoning"] = json!({"effort":"low"});
         let input = if request.has_pdf {
             self.count_pdf(provider, &body, model, request.output)
@@ -315,10 +303,10 @@ impl AiClient {
         } else {
             request.input_bound(model)
         };
-        let (hold, input) = self
-            .hold(scope, model, input, request.output, 0)
+        let hold = self
+            .hold(scope, Wallet::Meta, model, input, request.output, 0)
             .await
-            .and_then(|reserved| reserved.ok_or_else(|| AiError::new("AI spend limit reached")))
+            .and_then(|reserved| reserved.map_err(|_| AiError::new("AI spend limit reached")))
             .map_err(|mut err| {
                 err.usage = primary.error.usage;
                 err
@@ -331,13 +319,68 @@ impl AiClient {
                 hold,
                 input,
                 output: request.output,
-                routed_down: routing_down,
+                routed_down: tier == ModelTier::Strong,
             },
             Some(cause.label()),
             generation_timeout,
         )
         .await
         .map_err(|err| *err.error)
+    }
+
+    async fn primary_attempt<T: DeserializeOwned>(
+        &self,
+        scope: BudgetScope<'_>,
+        tier: ModelTier,
+        request: &Request,
+        generation_timeout: Option<Duration>,
+    ) -> Result<Metered<T>, AttemptError> {
+        let mut chosen = None;
+        if tier == ModelTier::Strong
+            && let Some(model) = &self.strong
+        {
+            chosen = self
+                .hold(
+                    scope,
+                    Wallet::OpenAi,
+                    model,
+                    request.input_bound(model),
+                    request.output,
+                    STRONG_HEADROOM,
+                )
+                .await?
+                .ok()
+                .map(|hold| (model, hold, request.input_bound(model)));
+        }
+        let routing_down = tier == ModelTier::Strong && chosen.is_none();
+        let (model, hold, input) = match chosen {
+            Some(chosen) => chosen,
+            None => {
+                let input = request.input_bound(&self.small);
+                let hold = self
+                    .hold(scope, Wallet::OpenAi, &self.small, input, request.output, 0)
+                    .await?
+                    .map_err(|denial| AttemptError {
+                        error: Box::new(AiError::new("AI spend limit reached")),
+                        fallback: (denial == Denied::Provider).then_some(RetryCause::OpenAiCap),
+                    })?;
+                (&self.small, hold, input)
+            }
+        };
+        self.attempt(
+            &self.primary,
+            request.body(model),
+            Reservation {
+                model,
+                hold,
+                input,
+                output: request.output,
+                routed_down: routing_down,
+            },
+            None,
+            generation_timeout,
+        )
+        .await
     }
 
     async fn count_pdf(
@@ -444,21 +487,21 @@ impl AiClient {
     async fn hold<'a>(
         &self,
         scope: BudgetScope<'a>,
+        wallet: Wallet,
         model: &Model,
         input: i64,
         output: i64,
         headroom: i64,
-    ) -> Result<Option<(budget::Hold<'a>, i64)>, AiError> {
+    ) -> Result<Result<budget::Hold<'a>, Denied>, AiError> {
         let cost = model
             .cost(input, output, 0)
             .ok_or_else(|| AiError::new("Invalid AI reservation cost"))?;
         tokio::time::timeout(
             BUDGET_TIMEOUT,
-            budget::reserve(&self.pool, self.caps, scope, cost, headroom),
+            budget::reserve(&self.pool, self.caps, scope, wallet, cost, headroom),
         )
         .await
         .map_err(|_| AiError::new("AI budget reservation timed out"))?
-        .map(|hold| hold.map(|hold| (hold, input)))
     }
 }
 
@@ -526,7 +569,7 @@ impl Request {
         }
     }
 
-    fn body(&self, model: &Model, strong: bool) -> Value {
+    fn body(&self, model: &Model) -> Value {
         let mut body = json!({
             "model": model.id,
             "instructions": self.instructions,
@@ -541,8 +584,8 @@ impl Request {
                 "schema": self.schema,
             }},
         });
-        if model.id == "gpt-5.4" || model.id.starts_with("gpt-5.4-") {
-            body["reasoning"] = json!({"effort": if strong { "low" } else { "none" }});
+        if model.id.starts_with("gpt-6") {
+            body["reasoning"] = json!({"effort": "low"});
         }
         body
     }
@@ -603,6 +646,119 @@ mod tests {
     use super::*;
     use crate::ai::{CallerAccess, Language, caller_receipt};
 
+    #[tokio::test]
+    async fn gpt6_model_configuration() {
+        // Isolate environment overrides from other tests and the host's provider settings.
+        if std::env::var_os("TEST_GPT6_MODEL_CONFIGURATION").is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::gpt6_model_configuration");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env_clear()
+                .env("TEST_GPT6_MODEL_CONFIGURATION", "1")
+                .env("OPENAI_API_KEY", "synthetic")
+                .env("META_API_KEY", "synthetic")
+                .env("META_MODEL", "muse-ember-1.1")
+                .env("AI_OVERRIDE_CONTEXT_TOKENS", "8192")
+                .env("AI_OVERRIDE_INPUT_NANOUSD", "200")
+                .env("AI_OVERRIDE_CACHED_NANOUSD", "25")
+                .env("AI_OVERRIDE_OUTPUT_NANOUSD", "900")
+                .env("AI_CUSTOM_INPUT_NANOUSD", "200")
+                .env("AI_BAD_CONTEXT_CONTEXT_TOKENS", "8191")
+                .env("AI_BAD_CACHE_CACHED_NANOUSD", "101")
+                .env("AI_OVERFLOW_CONTEXT_TOKENS", i64::MAX.to_string())
+                .env("AI_OVERFLOW_INPUT_NANOUSD", i64::MAX.to_string())
+                .env("AI_LEGACY_INPUT_NANOUSD", "750")
+                .env("AI_LEGACY_OUTPUT_NANOUSD", "4500")
+                .env("AI_LEGACY_WITH_CONTEXT_CONTEXT_TOKENS", "400000")
+                .env("AI_LEGACY_WITH_CONTEXT_INPUT_NANOUSD", "750")
+                .env("AI_LEGACY_WITH_CONTEXT_OUTPUT_NANOUSD", "4500")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let pool = PgPool::connect_lazy("postgres://synthetic@127.0.0.1:1/unavailable").unwrap();
+        let status = AiClient::from_env(pool).unwrap().status();
+        assert_eq!(status["primary"]["small_model"], "gpt-6-luna");
+        assert_eq!(status["backup"]["model"], "muse-ember-1.1");
+
+        for (base, input, cached, output) in [
+            ("gpt-6-luna", 100, 10, 500),
+            ("gpt-6.1-terra", 1_000, 50, 5_000),
+            ("gpt-6.2-sol", 2_000, 100, 10_000),
+        ] {
+            for id in [base.to_owned(), format!("{base}-2026-12-01")] {
+                let model = Model::from_env("SMALL", id.clone()).unwrap();
+                assert_eq!(model.context, 272_000, "{id}");
+                assert_eq!(model.cost(1_000, 0, 0), Some(input), "{id}");
+                assert_eq!(model.cost(1_000, 0, 1_000), Some(cached), "{id}");
+                assert_eq!(model.cost(0, 1_000, 0), Some(output), "{id}");
+            }
+        }
+
+        let luna = |prefix| Model::from_env(prefix, "gpt-6-luna".into());
+        let model = luna("OVERRIDE").unwrap();
+        assert_eq!(model.context, 8_192);
+        assert_eq!(model.cost(1_000, 1_000, 0), Some(1_100));
+        assert_eq!(model.cost(1_000, 0, 1_000), Some(25));
+        let model = luna("CUSTOM").unwrap();
+        assert_eq!(model.cached_rate, None);
+        assert_eq!(model.cost(1_000, 0, 1_000), Some(200));
+        for prefix in ["BAD_CONTEXT", "BAD_CACHE", "OVERFLOW"] {
+            assert!(luna(prefix).is_err(), "{prefix}");
+        }
+
+        let legacy = || "gpt-5.4-mini".into();
+        assert!(Model::from_env("LEGACY", legacy()).is_err());
+        let model = Model::from_env("LEGACY_WITH_CONTEXT", legacy()).unwrap();
+        assert_eq!(model.cached_rate, None);
+    }
+
+    #[test]
+    fn ember_charges_full_input_rate_for_cached_tokens() {
+        let model = Model::meta("muse-ember-1.1".into()).unwrap();
+        assert_eq!(model.context, 1_048_576);
+        assert_eq!(model.cached_rate, None);
+        assert_eq!(model.cost(1_000, 0, 0), Some(70));
+        assert_eq!(model.cost(1_000, 0, 1_000), Some(70));
+        assert_eq!(model.cost(0, 1_000, 0), Some(350));
+    }
+
+    #[test]
+    fn gpt6_requests_use_low_reasoning() {
+        let request = Request::new(
+            "Read.",
+            &json!({}),
+            None,
+            super::super::object_schema(json!({"text":{"type":"string"}})),
+            OUTPUT_TOKENS,
+        )
+        .unwrap();
+        let mut model = Model::meta("muse-spark-1.2".into()).unwrap();
+        for id in [
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-2026-12-01",
+            "gpt-6.3-astra",
+        ] {
+            model.id = id.into();
+            assert_eq!(request.body(&model)["reasoning"]["effort"], "low", "{id}");
+        }
+        for id in ["gpt-5.4", "gpt-5.4-mini", "gpt-5.4-2026-03-05"] {
+            model.id = id.into();
+            assert!(request.body(&model).get("reasoning").is_none(), "{id}");
+        }
+    }
+
     #[test]
     fn unknown_provider_content_refusal_and_invalid_json_fail_closed() {
         let mut envelope = json!({
@@ -638,7 +794,7 @@ mod tests {
             output_rate: 4500,
             context: 400_000,
         };
-        let body = request.body(&model, false);
+        let body = request.body(&model);
         assert_eq!(body["input"][0]["role"], "user");
         assert!(
             body["input"][0]["content"][0]["text"]

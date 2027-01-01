@@ -107,6 +107,15 @@ fn fields(row: &Value, keys: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
+fn strings(row: &Value, key: &str) -> Value {
+    Value::Array(
+        items(row, key)
+            .filter(|value| value.is_string())
+            .cloned()
+            .collect(),
+    )
+}
+
 fn code<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
     row.get(key)
         .and_then(Value::as_str)
@@ -144,7 +153,46 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
         Value::Array(
             items(record, "callers")
                 .filter(|entry| mine(entry))
-                .map(|entry| Value::Object(fields(entry, &["name", "bank", "message", "language"])))
+                .map(|entry| {
+                    Value::Object(fields(
+                        entry,
+                        &["name", "bank", "message", "language", "at"],
+                    ))
+                })
+                .collect(),
+        ),
+    );
+    output.insert(
+        "talk".into(),
+        Value::Array(
+            items(record, "talk")
+                .filter(|entry| mine(entry))
+                .map(|entry| {
+                    let mut turn = fields(entry, &["at", "bank", "from", "text"]);
+                    turn.insert("evidence".into(), strings(entry, "evidence"));
+                    Value::Object(turn)
+                })
+                .collect(),
+        ),
+    );
+    output.insert(
+        "accounts".into(),
+        Value::Array(
+            items(record, "accounts")
+                .filter_map(|entry| {
+                    if mine(entry) {
+                        let mut account = fields(entry, &["bank", "account", "role", "frozen"]);
+                        account.insert("why".into(), strings(entry, "why"));
+                        account.insert("evidence".into(), strings(entry, "evidence"));
+                        return Some(Value::Object(account));
+                    }
+                    let bank = code(entry, "bank")?;
+                    let role = entry.get("role")?.as_str()?;
+                    if !matches!(role, "CALLER" | "SUSPECTED" | "PASSED" | "ORDINARY" | "UNSURE") {
+                        return None;
+                    }
+                    Some(json!({"bank":bank,"role":role,"frozen":entry["frozen"].as_u64().unwrap_or_default()}))
+                })
                 .collect(),
         ),
     );
@@ -170,16 +218,11 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
                     "cost_usd",
                 ],
             );
+            if let Some(count) = entry.get("repeat_count").filter(|value| value.is_u64()) {
+                step.insert("repeat_count".into(), count.clone());
+            }
             for key in ["documents", "evidence"] {
-                step.insert(
-                    key.into(),
-                    Value::Array(
-                        items(entry, key)
-                            .filter(|value| value.is_string())
-                            .cloned()
-                            .collect(),
-                    ),
-                );
+                step.insert(key.into(), strings(entry, key));
             }
             Value::Object(step)
         })
