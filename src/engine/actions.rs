@@ -1,0 +1,454 @@
+use super::{Case, Engine, string};
+use crate::{
+    city::{ActionRequest, CallerInfo, CityRun, Error, ErrorCode, FreezeChannel},
+    runtime::Clock,
+};
+use serde_json::{Value, json};
+use sqlx::FromRow;
+
+#[derive(FromRow)]
+struct Action {
+    id: i64,
+    case_id: String,
+    bank: String,
+    request: Value,
+    city_action: Option<String>,
+    case_state: Value,
+}
+
+pub(super) async fn queue(
+    run: &CityRun,
+    case: &Case,
+    bank: &str,
+    purpose: &str,
+    request: Value,
+) -> Result<(), Error> {
+    sqlx::query("INSERT INTO engine_actions (case_id,purpose,bank,request) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+        .bind(&case.id).bind(purpose).bind(bank).bind(request).execute(&run.city.pool).await?;
+    Ok(())
+}
+
+pub(super) async fn case_for_action(
+    run: &CityRun,
+    id: &str,
+) -> Result<Option<(Case, Value)>, Error> {
+    let row: Option<(Value, Value)> = sqlx::query_as("SELECT c.state,a.request FROM engine_cases c JOIN engine_actions a ON a.case_id=c.id WHERE c.run_id=$1 AND a.city_action=$2")
+        .bind(run.id).bind(id).fetch_optional(&run.city.pool).await?;
+    row.map(|(state, request)| Ok((Case::decode(state)?, request)))
+        .transpose()
+}
+
+impl Engine {
+    pub(super) async fn dispatch(&self, run: &CityRun, clock: &Clock) -> Result<(), Error> {
+        let actions: Vec<Action> = sqlx::query_as(
+            "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
+             JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.state IN ('queued','pending')
+             AND a.retry_at<=clock_timestamp() AND (a.ready_city IS NULL OR a.ready_city::timestamptz <= $2::timestamptz)
+             ORDER BY a.id LIMIT 12",
+        ).bind(run.id).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
+        for mut action in actions {
+            let (case_state, dirty): (Value, bool) =
+                sqlx::query_as("SELECT state,dirty FROM engine_cases WHERE id=$1")
+                    .bind(&action.case_id)
+                    .fetch_one(&run.city.pool)
+                    .await?;
+            action.case_state = case_state;
+            if let Some(id) = &action.city_action {
+                if let Ok(state) = run.action_state(id).await
+                    && state.action_id == *id
+                    && let Some(result) = state.result
+                {
+                    self.apply_result(run, action, &clock.at.to_rfc3339(), &result)
+                        .await?;
+                } else {
+                    defer(run, action.id, 2).await?;
+                }
+                continue;
+            }
+            let intent = format!("engine-action:{}", action.id);
+            let mut case = Case::decode(action.case_state.clone())?;
+            let request = &action.request;
+            let kind = string(request, "type")?;
+            let state: Option<String> =
+                sqlx::query_scalar("SELECT state FROM city_writes WHERE run_id=$1 AND intent=$2")
+                    .bind(run.id)
+                    .bind(&intent)
+                    .fetch_optional(&run.city.pool)
+                    .await?;
+            let fresh = state.as_deref().is_none_or(|state| state == "ready");
+            if fresh
+                && ((case.closed && kind != "CONFIRM_FREEZE")
+                    || (clock.end - clock.at).num_minutes() <= 2)
+            {
+                self.abort_action(
+                    run,
+                    &action,
+                    &mut case,
+                    clock,
+                    "No time remains for this request.",
+                )
+                .await?;
+                continue;
+            }
+            if state.as_deref() != Some("finished")
+                && matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE")
+            {
+                match self
+                    .authorize_dispatch(run, &case, &action.bank, request, action.id, clock)
+                    .await
+                {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        if fresh {
+                            self.abort_action(
+                                run,
+                                &action,
+                                &mut case,
+                                clock,
+                                "The current balance or bank rule no longer permits this request.",
+                            )
+                            .await?;
+                        } else {
+                            defer(run, action.id, 3).await?;
+                        }
+                        continue;
+                    }
+                    Err(Error::Storage) => return Err(Error::Storage),
+                    Err(_) => {
+                        defer(run, action.id, 2).await?;
+                        continue;
+                    }
+                }
+            }
+            let evidence: Vec<&str> = request["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let payload = to_city(request, &evidence)?;
+            let key = format!("action:{}:sent", action.id);
+            let at = clock.at.to_rfc3339();
+            match run.action(&intent, &case.city_case, &payload).await {
+                Ok(ack) => {
+                    crate::runtime::parse_time(&ack.ready_at)?;
+                    let mut tx = run.city.pool.begin().await?;
+                    sqlx::query("UPDATE engine_actions SET state='pending',city_action=$2,ready_city=$3 WHERE id=$1")
+                        .bind(action.id).bind(&ack.action_id).bind(&ack.ready_at).execute(&mut *tx).await?;
+                    case.step(
+                        &key,
+                        &at,
+                        &action.bank,
+                        kind,
+                        "City accepted the request for processing",
+                        "PENDING",
+                        "An acknowledgment is not a decision from the bank.",
+                        None,
+                    );
+                    action_citations(&mut case, &key, request);
+                    case.store(run.id, dirty, &mut tx).await?;
+                    tx.commit().await?;
+                }
+                Err(Error::Rejected { status, code })
+                    if (400..500).contains(&status)
+                        && !matches!(status, 401 | 429)
+                        && !matches!(
+                            code,
+                            ErrorCode::RunNotStarted | ErrorCode::BankNotConnected
+                        ) =>
+                {
+                    let mut tx = run.city.pool.begin().await?;
+                    sqlx::query("UPDATE engine_actions SET state='done' WHERE id=$1")
+                        .bind(action.id)
+                        .execute(&mut *tx)
+                        .await?;
+                    case.step(
+                        &key,
+                        &at,
+                        &action.bank,
+                        kind,
+                        "City declined the request",
+                        "REJECTED",
+                        "The request did not take effect.",
+                        None,
+                    );
+                    action_citations(&mut case, &key, request);
+                    case.store(run.id, dirty, &mut tx).await?;
+                    tx.commit().await?;
+                }
+                Err(Error::Storage) => return Err(Error::Storage),
+                Err(error) => {
+                    let delay = if matches!(error, Error::Ambiguous) {
+                        2
+                    } else {
+                        1
+                    };
+                    defer(run, action.id, delay).await?;
+                    if !matches!(error, Error::InProgress) {
+                        case.step(
+                            &format!("action:{}:retry", action.id),
+                            &at,
+                            &action.bank,
+                            kind,
+                            "Bank did not finish the request",
+                            "RETRYING",
+                            "The worker will reuse the original request identity.",
+                            None,
+                        );
+                        case.save(run, dirty).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn abort_action(
+        &self,
+        run: &CityRun,
+        action: &Action,
+        case: &mut Case,
+        clock: &Clock,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let mut tx = run.city.pool.begin().await?;
+        sqlx::query("UPDATE engine_actions SET state='done' WHERE id=$1")
+            .bind(action.id)
+            .execute(&mut *tx)
+            .await?;
+        case.step(
+            &format!("action:{}:held", action.id),
+            &clock.at.to_rfc3339(),
+            &action.bank,
+            string(&action.request, "type")?,
+            "The guard withheld the request",
+            "HELD",
+            reason,
+            None,
+        );
+        case.store(run.id, true, &mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn action_event(
+        &self,
+        run: &CityRun,
+        _n: i64,
+        event: &Value,
+    ) -> Result<(), Error> {
+        let row = sqlx::query_as::<_, Action>(
+            "SELECT a.id,a.case_id,a.bank,a.request,a.city_action,c.state AS case_state FROM engine_actions a
+             JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.city_action=$2 AND a.state='pending'",
+        ).bind(run.id).bind(string(event, "action_id")?).fetch_optional(&run.city.pool).await?;
+        if let Some(action) = row {
+            self.apply_result(run, action, string(event, "at")?, &event["result"])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_result(
+        &self,
+        run: &CityRun,
+        action: Action,
+        at: &str,
+        result: &Value,
+    ) -> Result<(), Error> {
+        let mut case = Case::decode(action.case_state)?;
+        let kind = string(&action.request, "type")?;
+        let status = result["status"].as_str().unwrap_or_default();
+        let mut result_label = "RECEIVED";
+        let dirty = true;
+        match kind {
+            "ASK_CALLER" => {
+                if status == "AVAILABLE" {
+                    let message = action.request["message_id"]
+                        .as_str()
+                        .unwrap_or(&case.message)
+                        .to_owned();
+                    case.caller_evidence(&message, string(&action.request, "info")?, result);
+                }
+                result_label = match status {
+                    "AVAILABLE" => "AVAILABLE",
+                    "LATER" => "LATER",
+                    _ => "MISSING",
+                };
+            }
+            "REQUEST_FREEZE" if status == "ACCEPTED" => {
+                let freeze = string(result, "freeze_id")?;
+                let actual_kind = match result["kind"].as_str() {
+                    Some("PERMANENT") => "PERMANENT",
+                    Some("TEMPORARY") => "TEMPORARY",
+                    _ => "UNKNOWN",
+                };
+                let freezes = case.record["freezes"]
+                    .as_array_mut()
+                    .expect("case projection shape");
+                if let Some(row) = freezes.iter_mut().find(|row| row["id"] == freeze) {
+                    row["accepted_at"] = json!(at);
+                    row["status"] = json!("ACTIVE");
+                } else {
+                    freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
+                        "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
+                        "status":"ACTIVE","accepted_at":at}));
+                }
+                case.update_frozen();
+                result_label = "ACCEPTED";
+            }
+            "CONFIRM_FREEZE" if status == "ACCEPTED" => {
+                let freeze = string(&action.request, "freeze_id")?;
+                if let Some(row) = case.record["freezes"]
+                    .as_array_mut()
+                    .and_then(|rows| rows.iter_mut().find(|row| row["id"] == freeze))
+                {
+                    row["kind"] = json!("PERMANENT");
+                    row["basis"] = action.request["basis"].clone();
+                }
+                case.mark_freeze(freeze, "ACTIVE");
+                result_label = "ACCEPTED";
+            }
+            "RELEASE_FREEZE" if status == "ACCEPTED" => {
+                let freeze = string(&action.request, "freeze_id")?;
+                for mut original in super::cases(run, false).await? {
+                    if original.id != action.case_id && original.mark_freeze(freeze, "RELEASED") {
+                        original.save(run, true).await?;
+                    }
+                }
+                case.record["release_accepted"] = json!(true);
+                result_label = "ACCEPTED";
+            }
+            "WATCH_ACCOUNT" => {
+                result_label = "WATCHING";
+            }
+            "ESCALATE" => {
+                result_label = if status == "APPROVED" {
+                    "APPROVED"
+                } else {
+                    "REFUSED"
+                };
+            }
+            "REQUEST_FREEZE" | "CONFIRM_FREEZE" | "RELEASE_FREEZE" => {
+                if let (Some(reason), Some(basis)) =
+                    (result["reason"].as_str(), action.request["basis"].as_str())
+                {
+                    self.policies
+                        .rejection(run, &action.bank, basis, action.id, reason)
+                        .await?;
+                }
+                result_label = "REJECTED";
+            }
+            _ => (),
+        }
+        let key = format!("action:{}:result", action.id);
+        case.step(
+            &key,
+            at,
+            &action.bank,
+            kind,
+            "City returned a result",
+            result_label,
+            rejection_reason(result["reason"].as_str()),
+            None,
+        );
+        action_citations(&mut case, &key, &action.request);
+        let mut tx = run.city.pool.begin().await?;
+        let stored = match kind {
+            "ESCALATE" if result_label == "APPROVED" => json!({"approval":result["evidence_id"]}),
+            "WATCH_ACCOUNT" => json!({"ends_at":result["ends_at"]}),
+            _ => json!({"status":result_label}),
+        };
+        sqlx::query("UPDATE engine_actions SET state='done',summary=$2 WHERE id=$1")
+            .bind(action.id)
+            .bind(stored)
+            .execute(&mut *tx)
+            .await?;
+        case.store(run.id, dirty, &mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn defer(run: &CityRun, id: i64, sec: i32) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE engine_actions SET retry_at=clock_timestamp()+$2*interval '1 second' WHERE id=$1",
+    )
+    .bind(id)
+    .bind(sec)
+    .execute(&run.city.pool)
+    .await?;
+    Ok(())
+}
+
+fn action_citations(case: &mut Case, key: &str, request: &Value) {
+    let basis: Vec<_> = request["basis"].as_str().into_iter().collect();
+    // A cross-bank action can rely on testimony elsewhere in the case; portal
+    // steps show only documents here, not another bank's evidence IDs.
+    case.cite(key, &basis, &[], None);
+}
+
+fn rejection_reason(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("BASIS_INVALID") => "The bank did not recognize the cited rule.",
+        Some("EVIDENCE_MISSING" | "POLICE_REPORT_REQUIRED") => "The bank needs more evidence.",
+        Some("OVER_LIMIT" | "DUPLICATE_REQUEST") => "Bank limits prevented the request.",
+        Some("WRONG_CHANNEL") => "The bank rejected the dispatch channel.",
+        Some("INSUFFICIENT_BALANCE") => "The bank did not see enough unfrozen money.",
+        Some("FREEZE_ENDED") => "The lock had already ended.",
+        _ => "The outcome came from the City API.",
+    }
+}
+
+fn to_city<'a>(request: &'a Value, evidence: &'a [&'a str]) -> Result<ActionRequest<'a>, Error> {
+    let text = |key| string(request, key);
+    let amount = || {
+        request["amount"]
+            .as_i64()
+            .filter(|amount| *amount > 0)
+            .ok_or(Error::InvalidResponse)
+    };
+    Ok(match text("type")? {
+        "WATCH_ACCOUNT" => ActionRequest::WatchAccount {
+            account_id: text("account_id")?,
+            minutes: 30,
+        },
+        "ASK_CALLER" => ActionRequest::AskCaller {
+            info: match text("info")? {
+                "TRANSACTION_ID" => CallerInfo::TransactionId,
+                "HOW_IT_HAPPENED" => CallerInfo::HowItHappened,
+                "PAYMENT_PROOF" => CallerInfo::PaymentProof,
+                "POLICE_REPORT" => CallerInfo::PoliceReport,
+                "ONE_TIME_CODE" => CallerInfo::OneTimeCode,
+                "RECENT_ACTIVITY" => CallerInfo::RecentActivity,
+                _ => return Err(Error::InvalidResponse),
+            },
+            message_id: request["message_id"].as_str(),
+        },
+        "SEND_CODE" => ActionRequest::SendCode {
+            account_id: text("account_id")?,
+        },
+        "ESCALATE" => ActionRequest::Escalate {
+            account_id: text("account_id")?,
+            amount: amount()?,
+            evidence,
+        },
+        "REQUEST_FREEZE" => ActionRequest::RequestFreeze {
+            account_id: text("account_id")?,
+            amount: amount()?,
+            basis: text("basis")?,
+            evidence,
+            channel: (request["channel"] == "NIGHT").then_some(FreezeChannel::Night),
+        },
+        "CONFIRM_FREEZE" => ActionRequest::ConfirmFreeze {
+            freeze_id: text("freeze_id")?,
+            basis: text("basis")?,
+            evidence,
+        },
+        "RELEASE_FREEZE" => ActionRequest::ReleaseFreeze {
+            freeze_id: text("freeze_id")?,
+            reason: text("reason")?,
+            evidence,
+        },
+        _ => return Err(Error::InvalidResponse),
+    })
+}

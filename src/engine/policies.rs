@@ -1,0 +1,609 @@
+use super::{Case, Engine, actions::queue, string};
+use crate::{
+    ai::{AiClient, BudgetScope},
+    city::{Account, AccountView, CityRun, Error, RunStatus},
+    rules::{self, Cache, EffectiveRules, Evidence, Rejection},
+    runtime::{Clock, parse_time},
+};
+use chrono::{DateTime, FixedOffset};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+#[derive(Clone)]
+pub(crate) struct Policies(Cache);
+
+impl Policies {
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self(Cache::new(pool))
+    }
+
+    pub(super) async fn at(
+        &self,
+        run: &CityRun,
+        bank: &str,
+        at: DateTime<FixedOffset>,
+    ) -> Result<EffectiveRules, Error> {
+        let scope = run.id.to_string();
+        let mut book = self.0.base_book().await.map_err(rule_error)?;
+        let changes: Vec<Value> = sqlx::query_scalar(
+            "SELECT e.payload FROM city_events e JOIN city_runs r ON r.id=e.run_id WHERE e.run_id=$1
+             AND e.kind='RULE_CHANGE' AND e.n<=r.replay_cursor AND e.payload->>'bank'=$2 ORDER BY e.n",
+        ).bind(run.id).bind(bank).fetch_all(&run.city.pool).await?;
+        for change in changes {
+            let document: rules::Document = serde_json::from_value(change["document"].clone())
+                .map_err(|_| Error::InvalidResponse)?;
+            let card = if document.body.is_some() {
+                self.0
+                    .load(Some(&scope), &document, None)
+                    .await
+                    .map_err(rule_error)?
+            } else {
+                None
+            };
+            book.apply_change(
+                &scope,
+                parse_time(string(&change, "at")?)?,
+                bank,
+                string(&change, "withdrawn")?,
+                &document,
+                card,
+            )
+            .map_err(rule_error)?;
+        }
+        self.0
+            .load_basis_feedback(run.id, &mut book)
+            .await
+            .map_err(rule_error)?;
+        Ok(book.at(&scope, bank, at))
+    }
+
+    pub(super) async fn question_documents(
+        &self,
+        run: &CityRun,
+        bank: &str,
+        at: DateTime<FixedOffset>,
+    ) -> Result<Vec<Value>, Error> {
+        let rules = self.at(run, bank, at).await?;
+        if rules.blocked {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = [
+            rules.permanent.map(|r| r.basis),
+            rules.temporary.map(|r| r.basis),
+            rules.confirm.map(|r| r.basis),
+            rules.release.map(|r| r.basis),
+            rules.channel.map(|r| r.basis),
+            rules.ranges.map(|r| r.basis),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT jsonb_build_object('id',id,'issuer',issuer,'title',title,'body',body) FROM portal_documents
+              WHERE issuer=$1 AND id=ANY($2)
+             UNION
+             SELECT payload->'document' FROM city_events
+              WHERE run_id=$3 AND kind='RULE_CHANGE' AND payload->>'bank'=$1
+              AND payload->'document'->>'id'=ANY($2) AND (payload->>'at')::timestamptz <= $4::timestamptz",
+        ).bind(bank).bind(&ids).bind(run.id).bind(at.to_rfc3339()).fetch_all(&run.city.pool).await?)
+    }
+
+    pub(super) async fn change(
+        &self,
+        run: &CityRun,
+        n: i64,
+        event: &Value,
+        ai: Option<&AiClient>,
+    ) -> Result<(), Error> {
+        let scope = run.id.to_string();
+        let document: rules::Document = serde_json::from_value(event["document"].clone())
+            .map_err(|_| Error::InvalidResponse)?;
+        if document.issuer != string(event, "bank")? || document.body.is_none() {
+            return Ok(());
+        }
+        if self
+            .0
+            .load(Some(&scope), &document, None)
+            .await
+            .map_err(rule_error)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Some(ai) = ai {
+            let caller = format!("rules:{}", document.id);
+            if let Ok((card, usage)) = rules::extract(
+                ai,
+                BudgetScope {
+                    caller: &caller,
+                    run: &scope,
+                },
+                &document,
+                None,
+                None,
+            )
+            .await
+            {
+                sqlx::query("INSERT INTO engine_rule_usage(run_id,n,usage) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+                    .bind(run.id).bind(n).bind(json!(usage)).execute(&run.city.pool).await?;
+                self.0
+                    .store(Some(&scope), &document, None, &card)
+                    .await
+                    .map_err(rule_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn rejection(
+        &self,
+        run: &CityRun,
+        bank: &str,
+        basis: &str,
+        action: i64,
+        reason: &str,
+    ) -> Result<(), Error> {
+        if let Some(reason) = Rejection::from_api(reason) {
+            self.0
+                .record_rejection(
+                    run.id,
+                    bank,
+                    basis,
+                    &format!("engine-action:{action}"),
+                    reason,
+                )
+                .await
+                .map_err(rule_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn rule_error(error: rules::RuleError) -> Error {
+    match error {
+        rules::RuleError::Database => Error::Storage,
+        _ => Error::InvalidResponse,
+    }
+}
+
+impl Engine {
+    pub(super) async fn plan_freeze(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        account: &Account,
+        retained: i64,
+        trace_ids: &[String],
+        clock: &Clock,
+    ) -> Result<(), Error> {
+        let bank = &account.bank;
+        let rules = self.policies.at(run, bank, clock.at).await?;
+        let key = format!("guard:{}:{}", account.account_id, clock.at);
+        let at = clock.at.to_rfc3339();
+        let free = free_balance(account).saturating_sub(reserved(run, account, None).await?);
+        let left = retained.saturating_sub(held(case, &account.account_id));
+        let available = left.min(free);
+        if rules.blocked || trace_ids.is_empty() || available <= 0 {
+            return Ok(());
+        }
+        let (pending, accepted): (bool, i64) = sqlx::query_as("SELECT COALESCE(bool_or(state IN ('queued','pending')),false),
+            count(*) FILTER (WHERE summary->>'status'='ACCEPTED') FROM engine_actions WHERE case_id=$1
+            AND request->>'type'='REQUEST_FREEZE' AND request->>'account_id'=$2")
+            .bind(&case.id).bind(&account.account_id).fetch_one(&run.city.pool).await?;
+        if pending {
+            return Ok(());
+        }
+        let mut selected = None;
+        for (rule, temporary) in [
+            (rules.permanent.as_ref(), false),
+            (rules.temporary.as_ref(), true),
+        ] {
+            let Some(rule) = rule else {
+                continue;
+            };
+            let Some(amount) = rule.rule.next_amount(available, accepted > 0) else {
+                continue;
+            };
+            let required = rule.rule.requirements(amount);
+            let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
+            if !proof.missing.is_empty() {
+                ask_for_missing(run, case, account, amount, trace_ids, &proof.missing).await?;
+                continue;
+            }
+            selected = Some((&rule.basis, amount, proof.ids, temporary));
+            break;
+        }
+        if let Some((basis, amount, evidence, temporary)) = selected {
+            let channel = rules.channel.as_ref().map(|r| r.rule.name.as_str());
+            // The key is the bank-affecting intent, not the observation time.
+            let body = json!({"type":"REQUEST_FREEZE","account_id":account.account_id,"amount":amount,
+                "basis":basis,"evidence":evidence,"channel":channel,"temporary":temporary,
+                "retained":retained,"checked_at":at});
+            let purpose = format!(
+                "freeze:{}:{accepted}:{amount}:{basis}:{}:{}",
+                account.account_id,
+                channel.unwrap_or_default(),
+                evidence.join(",")
+            );
+            queue(run, case, bank, &purpose, body).await?;
+            case.step(
+                &key,
+                &at,
+                bank,
+                "GUARD",
+                "The guard queued a freeze",
+                "QUEUED",
+                "Current trace, balance and required evidence support the requested amount.",
+                None,
+            );
+            case.cite(&key, &[basis], &[], None);
+        } else {
+            case.step(
+                &key,
+                &at,
+                bank,
+                "GUARD",
+                "No freeze request yet",
+                "HELD",
+                "No current rule with complete evidence supports the amount.",
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn confirm(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        clock: &Clock,
+    ) -> Result<(), Error> {
+        let Some(freezes) = case.record["freezes"].as_array() else {
+            return Ok(());
+        };
+        for row in freezes {
+            if !(row["status"] == "UNDER_REVIEW"
+                || (row["status"] == "ACTIVE" && row["kind"] == "TEMPORARY"))
+            {
+                continue;
+            }
+            let bank = string(row, "bank")?;
+            let rules = self.policies.at(run, bank, clock.at).await?;
+            if rules.blocked {
+                continue;
+            }
+            let Some(rule) = rules.confirm else {
+                continue;
+            };
+            let account = run.account(string(row, "account")?).await?;
+            let amount = row["amount"].as_i64().ok_or(Error::InvalidResponse)?;
+            let proof = proof_for(
+                run,
+                case,
+                &account,
+                &incoming(case, bank, &account.account_id),
+                amount,
+                &rule.rule.requirements(amount),
+            )
+            .await?;
+            if !proof.missing.is_empty() {
+                if !case.closed {
+                    ask_for_missing(
+                        run,
+                        case,
+                        &account,
+                        amount,
+                        &incoming(case, bank, &account.account_id),
+                        &proof.missing,
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            let id = string(row, "id")?;
+            let real = run.freeze(id).await?;
+            if !matches!(real.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
+                || real.account_id != account.account_id
+            {
+                continue;
+            }
+            let at = parse_time(string(row, "accepted_at")?)?;
+            if real.kind == "TEMPORARY"
+                && rule.rule.before_expiry
+                && rules
+                    .temporary
+                    .as_ref()
+                    .and_then(|temp| temp.rule.expires_at(at))
+                    .is_none_or(|expiry| (expiry - clock.at).num_minutes() <= 3)
+            {
+                continue;
+            }
+            let purpose = format!("confirm:{id}:{}:{}", rule.basis, proof.ids.join(","));
+            queue(run, case, bank, &purpose, json!({"type":"CONFIRM_FREEZE","freeze_id":id,
+                "account_id":account.account_id,"basis":rule.basis,"evidence":proof.ids,"amount":amount})).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn authorize_dispatch(
+        &self,
+        run: &CityRun,
+        case: &Case,
+        bank: &str,
+        request: &Value,
+        id: i64,
+        clock: &Clock,
+    ) -> Result<bool, Error> {
+        let kind = string(request, "type")?;
+        let account = run.account(string(request, "account_id")?).await?;
+        if account.bank != bank || request["account_id"] != account.account_id {
+            return Ok(false);
+        }
+        let history = if kind == "REQUEST_FREEZE" {
+            Some(
+                run.account_transfers(&account.account_id, None, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let state = run.run_state().await?;
+        if state.status != RunStatus::Running || state.run_id != run.external_id() {
+            return Ok(false);
+        }
+        let at = parse_time(&state.at)?;
+        let rules = self.policies.at(run, bank, at).await?;
+        if rules.blocked {
+            return Ok(false);
+        }
+        let basis = request["basis"].as_str();
+        let amount = request["amount"].as_i64().unwrap_or_default();
+        let evidence: Vec<_> = request["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut trace = incoming(case, bank, &account.account_id);
+        let required = match kind {
+            "REQUEST_FREEZE" => {
+                if at >= clock.end || amount <= 0 {
+                    return Ok(false);
+                }
+                let temporary = request["temporary"].as_bool().unwrap_or(false);
+                let Some(rule) = (if temporary {
+                    rules.temporary
+                } else {
+                    rules.permanent
+                }) else {
+                    return Ok(false);
+                };
+                if basis != Some(rule.basis.as_str())
+                    || request["channel"].as_str()
+                        != rules.channel.as_ref().map(|r| r.rule.name.as_str())
+                {
+                    return Ok(false);
+                }
+                let history = history.ok_or(Error::InvalidResponse)?;
+                if history.account_id != account.account_id {
+                    return Ok(false);
+                }
+                let checked_at = parse_time(string(request, "checked_at")?)?;
+                let mut newer_out = 0_i64;
+                for transfer in history.transfers {
+                    if matches!(transfer.dir, crate::city::Direction::Out)
+                        && parse_time(&transfer.at)? >= checked_at
+                        && !case.record["money"].as_array().is_some_and(|money| {
+                            money.iter().any(|edge| edge["ref"] == transfer.reference)
+                        })
+                    {
+                        newer_out = newer_out.saturating_add(transfer.amount.max(0));
+                    }
+                }
+                let uncommitted =
+                    free_balance(&account).saturating_sub(reserved(run, &account, Some(id)).await?);
+                let available = request["retained"]
+                    .as_i64()
+                    .unwrap_or_default()
+                    .saturating_sub(newer_out)
+                    .saturating_sub(held(case, &account.account_id))
+                    .min(uncommitted);
+                let prior = held(case, &account.account_id) > 0;
+                if rule
+                    .rule
+                    .next_amount(available, prior)
+                    .is_none_or(|allowed| amount > allowed)
+                {
+                    return Ok(false);
+                }
+                rule.rule.requirements(amount)
+            }
+            "CONFIRM_FREEZE" => {
+                let Some(rule) = rules.confirm else {
+                    return Ok(false);
+                };
+                let freeze = run.freeze(string(request, "freeze_id")?).await?;
+                if basis != Some(rule.basis.as_str())
+                    || freeze.amount != amount
+                    || freeze.account_id != account.account_id
+                    || !matches!(freeze.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
+                {
+                    return Ok(false);
+                }
+                rule.rule.requirements(amount)
+            }
+            "RELEASE_FREEZE" => {
+                let Some(rule) = rules.release else {
+                    return Ok(false);
+                };
+                if basis != Some(rule.basis.as_str())
+                    || !rule.rule.conditions.is_empty()
+                    || !case.source_accounts.contains(&account.account_id)
+                    || !case.record["steps"].as_array().is_some_and(|steps| {
+                        steps
+                            .iter()
+                            .rev()
+                            .find(|step| step["kind"] == "RELEASE")
+                            .is_some_and(|step| step["result"] == "QUEUED")
+                    })
+                {
+                    return Ok(false);
+                }
+                let id = string(request, "freeze_id")?;
+                let freeze = run.freeze(id).await?;
+                if freeze.freeze_id != id
+                    || freeze.account_id != account.account_id
+                    || freeze.amount != amount
+                    || freeze.status != "ACTIVE"
+                    || !matches!(&account.view,AccountView::Full {customer_id,freezes,..} if customer_id==&case.customer
+                        && freezes.iter().any(|item|item.freeze_id==id && item.account_id==freeze.account_id && item.amount==freeze.amount
+                            && item.status==freeze.status && item.basis==freeze.basis && item.kind==freeze.kind))
+                {
+                    return Ok(false);
+                }
+                let Some(original) = super::casework::release_source(run, id, &account).await?
+                else {
+                    return Ok(false);
+                };
+                if !super::casework::release_verified_error(&original, &account) {
+                    return Ok(false);
+                }
+                trace = incoming(&original, bank, &account.account_id);
+                rule.rule.evidence
+            }
+            _ => return Ok(false),
+        };
+        let proof = proof_for(run, case, &account, &trace, amount, &required).await?;
+        Ok(proof.missing.is_empty() && proof.ids.iter().all(|id| evidence.contains(&id.as_str())))
+    }
+}
+
+pub(super) fn incoming(case: &Case, bank: &str, account: &str) -> Vec<String> {
+    case.record["money"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|edge| {
+            edge["to_bank"] == bank && edge["to"] == account && edge["uncertain"] != true
+        })
+        .filter_map(|edge| edge["ref"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn held(case: &Case, account: &str) -> i64 {
+    case.record["freezes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|freeze| {
+            freeze["account"] == account
+                && matches!(freeze["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+        })
+        .filter_map(|freeze| freeze["amount"].as_i64())
+        .fold(0, i64::saturating_add)
+}
+
+fn free_balance(account: &Account) -> i64 {
+    let AccountView::Full {
+        balance, freezes, ..
+    } = &account.view
+    else {
+        return 0;
+    };
+    freezes
+        .iter()
+        .filter(|freeze| {
+            matches!(
+                freeze.status.as_str(),
+                "ACTIVE" | "STARTING" | "UNDER_REVIEW"
+            )
+        })
+        .fold(*balance, |free, freeze| {
+            free.saturating_sub(freeze.amount.max(0))
+        })
+        .max(0)
+}
+
+async fn reserved(run: &CityRun, account: &Account, ignore: Option<i64>) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(SUM((a.request->>'amount')::bigint),0)::bigint FROM engine_actions a
+        JOIN engine_cases c ON c.id=a.case_id WHERE c.run_id=$1 AND a.bank=$2 AND a.request->>'account_id'=$3
+        AND a.request->>'type'='REQUEST_FREEZE' AND a.state IN ('queued','pending') AND ($4::bigint IS NULL OR a.id<>$4)")
+        .bind(run.id).bind(&account.bank).bind(&account.account_id).bind(ignore).fetch_one(&run.city.pool).await?)
+}
+
+pub(super) struct Proof {
+    pub ids: Vec<String>,
+    pub missing: Vec<Evidence>,
+}
+
+pub(super) async fn proof_for(
+    run: &CityRun,
+    case: &Case,
+    account: &Account,
+    trace_ids: &[String],
+    amount: i64,
+    required: &[Evidence],
+) -> Result<Proof, Error> {
+    let mut result = Proof {
+        ids: trace_ids.to_vec(),
+        missing: Vec::new(),
+    };
+    for &item in required {
+        let id = match item {
+            Evidence::Trace if !trace_ids.is_empty() => continue,
+            Evidence::Trace => None,
+            Evidence::AccountCheck => Some(account.account_id.clone()),
+            Evidence::Statement => case.evidence.iter().find(|item| item.info == "HOW_IT_HAPPENED" && item.message == case.message && item.id.starts_with("ST-")).map(|item| item.id.clone()),
+            Evidence::PoliceReport => case.evidence.iter().find(|item| item.info == "POLICE_REPORT" && item.message == case.message && item.checked_file==Some(true))
+                .and_then(|item| item.files.first()).cloned(),
+            Evidence::Approval => sqlx::query_scalar::<_, String>("SELECT summary->>'approval' FROM engine_actions WHERE case_id=$1
+                AND bank=$2 AND request->>'type'='ESCALATE' AND request->>'account_id'=$3 AND request->>'amount'=$4
+                AND summary->>'approval' LIKE 'AP-%' LIMIT 1")
+                .bind(&case.id).bind(&account.bank).bind(&account.account_id).bind(amount.to_string()).fetch_optional(&run.city.pool).await?,
+        };
+        if let Some(id) = id {
+            result.ids.push(id);
+        } else {
+            result.missing.push(item);
+        }
+    }
+    result.ids.sort_unstable();
+    result.ids.dedup();
+    Ok(result)
+}
+
+async fn ask_for_missing(
+    run: &CityRun,
+    case: &Case,
+    account: &Account,
+    amount: i64,
+    trace: &[String],
+    missing: &[Evidence],
+) -> Result<(), Error> {
+    for item in missing {
+        match item {
+            Evidence::Statement => ask(run, case, "HOW_IT_HAPPENED").await?,
+            Evidence::PoliceReport => ask(run, case, "POLICE_REPORT").await?,
+            Evidence::Approval if !trace.is_empty() => {
+                queue(run, case, &account.bank, &format!("approve:{}:{amount}",account.account_id),
+                    json!({"type":"ESCALATE","account_id":account.account_id,"amount":amount,"evidence":trace})).await?;
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn ask(run: &CityRun, case: &Case, info: &str) -> Result<(), Error> {
+    queue(
+        run,
+        case,
+        &case.bank,
+        &format!("ask:{}:{info}", case.message),
+        json!({"type":"ASK_CALLER","info":info,"message_id":case.message}),
+    )
+    .await
+}

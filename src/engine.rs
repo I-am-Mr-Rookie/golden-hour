@@ -1,0 +1,432 @@
+mod actions;
+mod casework;
+mod policies;
+
+use crate::{
+    ai::{AiClient, Language, Usage},
+    city::{CityRun, Error},
+    runtime::Clock,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) struct Engine {
+    pub(crate) ai: Option<Arc<AiClient>>,
+    pub(crate) policies: policies::Policies,
+}
+
+impl Engine {
+    pub(crate) fn new(pool: PgPool) -> Self {
+        let ai = AiClient::from_env(pool.clone()).ok().map(Arc::new);
+        Self {
+            ai,
+            policies: policies::Policies::new(pool),
+        }
+    }
+
+    pub(crate) async fn event(
+        &self,
+        run: &CityRun,
+        n: i64,
+        kind: &str,
+        event: &Value,
+        clock: Option<&Clock>,
+    ) -> Result<(), Error> {
+        if matches!(kind, "BANK_JOINED" | "RUN_STARTED") {
+            return Ok(());
+        }
+        let Some(clock) = clock else {
+            return Err(Error::InvalidResponse);
+        };
+        match kind {
+            "MESSAGE" => self.message(run, n, event, clock).await?,
+            "ACTION_RESULT" => self.action_event(run, n, event).await?,
+            "CALLER_UPDATE" => {
+                if let Some(mut case) = case_for_message(run, string(event, "message_id")?).await? {
+                    case.caller_evidence(
+                        string(event, "message_id")?,
+                        string(event, "info")?,
+                        event,
+                    );
+                    case.step(
+                        &format!("event:{n}"),
+                        string(event, "at")?,
+                        &case.bank.clone(),
+                        "CALLER_UPDATE",
+                        "Caller supplied an answer",
+                        "RECEIVED",
+                        "Caller evidence is a claim until checked.",
+                        None,
+                    );
+                    case.save(run, true).await?;
+                }
+            }
+            "TRANSFER_SEEN" => {
+                if let Some((mut case, request)) =
+                    actions::case_for_action(run, string(event, "action_id")?).await?
+                    && request["type"] == "WATCH_ACCOUNT"
+                    && request["account_id"] == event["account_id"]
+                {
+                    case.step(
+                        &format!("event:{n}"),
+                        string(event, "at")?,
+                        &case.bank.clone(),
+                        "TRACE",
+                        "New transfer on a watched account",
+                        "RECHECK",
+                        "The trace will be rebuilt from bank records.",
+                        None,
+                    );
+                    case.save(run, true).await?;
+                }
+            }
+            "FREEZE_LAPSED" => {
+                let freeze = string(event, "freeze_id")?;
+                for mut case in cases(run, false).await? {
+                    if case.mark_freeze(freeze, "LAPSED") {
+                        let bank = case.freeze_bank(freeze).to_owned();
+                        case.step(
+                            &format!("event:{n}"),
+                            string(event, "at")?,
+                            &bank,
+                            "FREEZE",
+                            "Temporary freeze ended",
+                            "LAPSED",
+                            "The bank removed the temporary lock.",
+                            None,
+                        );
+                        case.save(run, true).await?;
+                    }
+                }
+            }
+            "RULE_CHANGE" => {
+                self.policies
+                    .change(run, n, event, self.ai.as_deref())
+                    .await?;
+                let bank = string(event, "bank")?;
+                for mut case in cases(run, false).await? {
+                    if case.record["banks"]
+                        .as_array()
+                        .is_none_or(|banks| !banks.iter().any(|item| item == bank))
+                    {
+                        continue;
+                    }
+                    for freeze in event["freezes_under_review"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        case.mark_freeze(freeze, "UNDER_REVIEW");
+                    }
+                    case.step(
+                        &format!("event:{n}"),
+                        string(event, "at")?,
+                        bank,
+                        "RULE_CHANGE",
+                        "The bank changed its rule",
+                        "RECHECK",
+                        "Further requests must use the rules now in force.",
+                        None,
+                    );
+                    case.save(run, true).await?;
+                }
+            }
+            "RUN_ENDED" => {
+                for mut case in cases(run, true).await? {
+                    case.record["status"] = json!("RUN_ENDED");
+                    case.record["urgent"] = json!(false);
+                    case.record["unsure"] = json!(true);
+                    case.step(
+                        &format!("event:{n}"),
+                        string(event, "at")?,
+                        &case.bank.clone(),
+                        "CLOSE",
+                        "City clock ended",
+                        "NOT_CLOSED",
+                        "No close acknowledgment was received before the run ended.",
+                        None,
+                    );
+                    case.save(run, false).await?;
+                }
+            }
+            _ => return Err(Error::InvalidResponse),
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn advance(&self, run: &CityRun, clock: &Clock) -> Result<(), Error> {
+        self.dispatch(run, clock).await?;
+        let near_end = (clock.end - clock.at).num_minutes() <= 2;
+        let pending: Vec<Value> = sqlx::query_scalar(
+            "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed AND EXISTS (
+                 SELECT 1 FROM engine_actions a WHERE a.case_id=engine_cases.id AND request->>'type'='WATCH_ACCOUNT'
+                 AND summary->>'ends_at' IS NOT NULL AND (summary->>'ends_at')::timestamptz <= $3::timestamptz
+                 AND NOT EXISTS (SELECT 1 FROM engine_actions b WHERE b.case_id=a.case_id AND b.id>a.id
+                    AND b.request->>'type'='WATCH_ACCOUNT' AND b.request->>'account_id'=a.request->>'account_id')
+             ))) ORDER BY NOT closed DESC, id LIMIT 8",
+        ).bind(run.id).bind(near_end).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
+        for raw in pending {
+            let mut case = Case::decode(raw)?;
+            if case.closed {
+                self.confirm(run, &mut case, clock).await?;
+                case.save(run, false).await?;
+            } else if near_end {
+                self.finish(run, &mut case, clock).await?;
+            } else if let Err(error) = self.investigate(run, &mut case, clock).await {
+                if matches!(error, Error::Storage) {
+                    return Err(error);
+                }
+                case.step(
+                    "investigation-unavailable",
+                    &clock.at.to_rfc3339(),
+                    &case.bank.clone(),
+                    "TRACE",
+                    "Investigation paused",
+                    "HELD",
+                    "A lookup failed; no new action is justified.",
+                    None,
+                );
+                case.save(run, false).await?;
+            }
+        }
+        self.dispatch(run, clock).await
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Case {
+    id: String,
+    city_case: String,
+    opened_n: i64,
+    bank: String,
+    customer: String,
+    message: String,
+    language: Language,
+    intent: crate::ai::Intent,
+    source_accounts: Vec<String>,
+    reference: Option<String>,
+    root: Option<String>,
+    receiver: Option<String>,
+    amount_claim: Option<i64>,
+    claim_time: Option<String>,
+    claim_recipient: Option<String>,
+    release_account: Option<String>,
+    evidence: Vec<EvidenceEntry>,
+    closed: bool,
+    record: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EvidenceEntry {
+    message: String,
+    info: String,
+    id: String,
+    files: Vec<String>,
+    checked_file: Option<bool>,
+}
+
+impl Case {
+    fn decode(raw: Value) -> Result<Self, Error> {
+        serde_json::from_value(raw).map_err(|_| Error::Storage)
+    }
+
+    fn add_bank(&mut self, bank: &str) {
+        if matches!(bank, "BCB" | "DOEL" | "NEON" | "OHB" | "SKY") {
+            let banks = self.record["banks"]
+                .as_array_mut()
+                .expect("case projection shape");
+            if !banks.iter().any(|value| value == bank) {
+                banks.push(json!(bank));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        key: &str,
+        at: &str,
+        bank: &str,
+        kind: &str,
+        title: &str,
+        result: &str,
+        reason: &str,
+        usage: Option<&Usage>,
+    ) {
+        let steps = self.record["steps"]
+            .as_array_mut()
+            .expect("case projection shape");
+        if steps.iter().any(|step| step["key"] == key) {
+            return;
+        }
+        let cost = usage.map_or(0.0, |u| u.cost_microusd as f64 / 1_000_000.0);
+        steps.push(json!({"key":key,"n":steps.len()+1,"at":at,"bank":bank,"kind":kind,
+            "title":title,"result":result,"reason":reason,"documents":[],"evidence":[],
+            "model":usage.map(|u| &u.model), "input_tokens":usage.map(|u| u.input_tokens),
+            "output_tokens":usage.map(|u| u.output_tokens),"cached_tokens":usage.map(|u|u.cached_tokens),
+            "estimated":usage.map(|u|u.estimated),"cost_usd":cost}));
+        self.record["llm_cost_usd"] =
+            json!(self.record["llm_cost_usd"].as_f64().unwrap_or_default() + cost);
+    }
+
+    fn cite(&mut self, key: &str, documents: &[&str], evidence: &[&str], unsure: Option<&str>) {
+        if let Some(step) = self.record["steps"]
+            .as_array_mut()
+            .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
+        {
+            step["documents"] = json!(documents);
+            step["evidence"] = json!(evidence);
+            step["unsure"] = json!(unsure);
+        }
+    }
+
+    fn caller_evidence(&mut self, message: &str, info: &str, result: &Value) {
+        let Some(id) = result["evidence_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.evidence.iter().any(|entry| entry.id == id) {
+            return;
+        }
+        let files = result["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file["id"].as_str().map(str::to_owned))
+            .collect();
+        self.evidence.push(EvidenceEntry {
+            message: message.into(),
+            info: info.into(),
+            id: id.into(),
+            files,
+            checked_file: None,
+        });
+        if self.reference.is_none() && message == self.message && info == "TRANSACTION_ID" {
+            self.reference = result["text"]
+                .as_str()
+                .and_then(transfer_reference)
+                .map(str::to_owned);
+        }
+    }
+
+    fn mark_freeze(&mut self, id: &str, status: &str) -> bool {
+        let Some(freeze) = self.record["freezes"]
+            .as_array_mut()
+            .and_then(|rows| rows.iter_mut().find(|freeze| freeze["id"] == id))
+        else {
+            return false;
+        };
+        freeze["status"] = json!(status);
+        self.update_frozen();
+        true
+    }
+
+    fn update_frozen(&mut self) {
+        let qualifying: i64 = self.record["freezes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|freeze| freeze["status"] == "ACTIVE" && freeze["kind"] == "PERMANENT")
+            .filter_map(|freeze| freeze["amount"].as_i64())
+            .fold(0, i64::saturating_add);
+        self.record["frozen"] =
+            json!(qualifying.min(self.record["stolen"].as_i64().unwrap_or_default()));
+    }
+
+    fn freeze_bank(&self, id: &str) -> &str {
+        self.record["freezes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["id"] == id)
+            .and_then(|f| f["bank"].as_str())
+            .unwrap_or(&self.bank)
+    }
+
+    async fn save(&self, run: &CityRun, dirty: bool) -> Result<(), Error> {
+        let mut tx = run.city.pool.begin().await?;
+        self.store(run.id, dirty, &mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn store(
+        &self,
+        run: i64,
+        dirty: bool,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), Error> {
+        let state = serde_json::to_value(self).map_err(|_| Error::Storage)?;
+        sqlx::query(
+            "INSERT INTO engine_cases (id,run_id,city_case,root_ref,receiver,dirty,closed,state)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET
+                     root_ref=$4,receiver=$5,dirty=$6,closed=$7,state=$8",
+        )
+        .bind(&self.id)
+        .bind(run)
+        .bind(&self.city_case)
+        .bind(&self.root)
+        .bind(&self.receiver)
+        .bind(dirty)
+        .bind(self.closed)
+        .bind(state)
+        .execute(&mut **tx)
+        .await?;
+        project(run, &self.id, &self.record, tx).await?;
+        Ok(())
+    }
+}
+
+async fn project(
+    run: i64,
+    id: &str,
+    record: &Value,
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO case_records (run_id,id,record) VALUES ($1,$2,$3)
+                 ON CONFLICT (id) DO UPDATE SET record=$3,updated_at=clock_timestamp()",
+    )
+    .bind(run)
+    .bind(id)
+    .bind(record)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn cases(run: &CityRun, open_only: bool) -> Result<Vec<Case>, Error> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT state FROM engine_cases WHERE run_id=$1 AND (NOT $2 OR NOT closed) ORDER BY id",
+    )
+    .bind(run.id)
+    .bind(open_only)
+    .fetch_all(&run.city.pool)
+    .await?;
+    rows.into_iter().map(Case::decode).collect()
+}
+
+async fn case_for_message(run: &CityRun, id: &str) -> Result<Option<Case>, Error> {
+    let row: Option<Value> = sqlx::query_scalar("SELECT c.state FROM engine_cases c JOIN engine_callers m ON m.case_id=c.id WHERE m.run_id=$1 AND m.message_id=$2")
+        .bind(run.id).bind(id).fetch_optional(&run.city.pool).await?;
+    row.map(Case::decode).transpose()
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+    value[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or(Error::InvalidResponse)
+}
+
+fn transfer_reference(text: &str) -> Option<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .find(|token| {
+            token.strip_prefix("TX-").is_some_and(|id| {
+                !id.is_empty() && id.len() <= 64 && id.bytes().any(|b| b.is_ascii_alphanumeric())
+            })
+        })
+}

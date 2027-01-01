@@ -1,6 +1,14 @@
+pub mod ai;
+mod assistance;
 pub mod city;
+mod engine;
+mod hydrate;
 mod intake;
+mod portal;
 mod replay;
+pub mod rules;
+mod runtime;
+pub mod trace;
 
 use std::{env, sync::Arc, time::Duration};
 
@@ -38,7 +46,7 @@ async fn serve() -> Result<(), &'static str> {
         .map_err(|_| "DATABASE_URL must be a PostgreSQL connection URL")?
         .disable_statement_logging();
     let pool = PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(10)
         .acquire_timeout(Duration::from_secs(2))
         .connect_with(database_options)
         .await
@@ -53,16 +61,35 @@ async fn serve() -> Result<(), &'static str> {
         .run(&pool)
         .await
         .map_err(|_| "could not apply database migrations")?;
+    if env::args().nth(1).as_deref() == Some("hydrate") {
+        return hydrate::run(&city, &pool).await;
+    }
+    portal::bootstrap(&pool).await?;
     let state = State {
-        pool,
+        pool: pool.clone(),
         source,
         key: Arc::from(key.into_bytes()),
     };
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
         .map_err(|_| "could not bind PORT")?;
-    tokio::spawn(replay::worker(city));
-    axum::serve(listener, intake::router(state))
+    let readiness_city = city.clone();
+    tokio::spawn(replay::worker(city.clone()));
+    tokio::spawn(runtime::worker(city, engine::Engine::new(pool.clone())));
+    let ready = move || {
+        let city = readiness_city.clone();
+        async move {
+            if matches!(hydrate::ready(&city, &city.pool).await, Ok(true)) {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    };
+    let app = intake::router(state)
+        .merge(portal::router(pool))
+        .route("/readyz", axum::routing::get(ready));
+    axum::serve(listener, app)
         .await
         .map_err(|_| "HTTP server stopped")
 }
