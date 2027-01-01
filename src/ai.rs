@@ -192,8 +192,27 @@ impl AiClient {
         text: &str,
         pdf: Option<&[u8]>,
     ) -> AiResult<Claim> {
+        self.read_with_tier(scope, text, pdf, ModelTier::Small).await
+    }
+
+    pub async fn read_strong(
+        &self,
+        scope: BudgetScope<'_>,
+        text: &str,
+        pdf: Option<&[u8]>,
+    ) -> AiResult<Claim> {
+        self.read_with_tier(scope, text, pdf, ModelTier::Strong).await
+    }
+
+    async fn read_with_tier(
+        &self,
+        scope: BudgetScope<'_>,
+        text: &str,
+        pdf: Option<&[u8]>,
+        tier: ModelTier,
+    ) -> AiResult<Claim> {
         let result = self.structured::<Claim>(
-            scope, ModelTier::Small, READER, &json!({ "message": text }), pdf,
+            scope, tier, READER, &json!({ "message": text }), pdf,
             object_schema(json!({
                 "intent": names(&["theft","release_request","question","goods_dispute","spam","other"]),
                 "transfer_id": {"type":["string","null"]},

@@ -363,6 +363,31 @@ fn ordinary_merchant_has_prior_evidence_and_risk_output_has_no_private_fields() 
 }
 
 #[test]
+fn verified_transfer_supplies_an_omitted_amount_without_proving_involvement() {
+    let mut s = TraceState::default();
+    s.add_claim(
+        Claim {
+            ref_id: "verified".into(),
+            customer_id: "owner".into(),
+            from: key("SRC"),
+            to: None,
+            amount: None,
+        },
+        transfer("verified", "SRC", "MID", 963, 1),
+        &account("SRC", "owner", "PERSONAL", false),
+    )
+    .unwrap();
+    profile(&mut s, "MID", "PERSONAL");
+    let initial = s.snapshot(NOW).unwrap();
+    assert!(!initial.cases[0].money[0].uncertain);
+    assert_eq!(initial.cases[0].accounts[0].risk.route, Route::Uncertain);
+    observe(&mut s, "outflow", "MID", "CASH", 681, 3);
+    let after = s.snapshot(NOW).unwrap();
+    assert_eq!(after.cases[0].accounts[0].risk.route, Route::Involved);
+    conserved(&after.cases[0]);
+}
+
+#[test]
 fn one_signal_does_not_allow_involved_but_agreeing_signals_can() {
     let mut s = TraceState::default();
     claim(&mut s, "root-signal", "SRC", "MID", 963, 1);

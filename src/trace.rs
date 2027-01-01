@@ -422,7 +422,8 @@ impl Ledger {
                             root,
                             amount: room,
                             arrived: row.at,
-                            uncertain: !exact,
+                            // The bank verified the transfer and its owner, even without a quoted amount.
+                            uncertain: false,
                         },
                     ));
                 }

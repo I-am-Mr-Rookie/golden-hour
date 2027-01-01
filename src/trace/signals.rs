@@ -209,9 +209,6 @@ impl FlowStats {
         if self.simultaneous != 0 {
             uncertainty.push("same-time transfers have no verified order");
         }
-        if !exact {
-            uncertainty.push("caller did not supply an exact amount");
-        }
         if incomplete_case {
             uncertainty.push("part of the case is unresolved or overlaps another claim");
         }
@@ -244,6 +241,10 @@ impl FlowStats {
             }
             Route::Uncertain
         };
+
+        if !exact {
+            uncertainty.push("amount verified from the transfer, not supplied by the caller");
+        }
 
         fn display_amount(amount: u128) -> u64 {
             u64::try_from(amount).unwrap_or(u64::MAX)
