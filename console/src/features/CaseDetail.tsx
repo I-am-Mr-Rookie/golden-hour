@@ -41,7 +41,11 @@ export function CaseDetail({
 
   const stolen = typeof record.stolen === "number" && Number.isFinite(record.stolen) ? record.stolen : 0;
   const frozen = typeof record.frozen === "number" && Number.isFinite(record.frozen) ? record.frozen : 0;
-  const cashOut = typeof record.cash_out === "number" && Number.isFinite(record.cash_out) ? record.cash_out : 0;
+  const known = (n: number | null | undefined): n is number =>
+    typeof n === "number" && Number.isFinite(n) && n >= 0;
+  const cashOut = known(record.cash_out) ? record.cash_out : null;
+  const gap = known(record.stolen) && known(record.frozen) ? stolen - frozen : null;
+  const excess = gap !== null && cashOut !== null ? cashOut - gap : null;
   const pct = stolen > 0 ? (frozen / stolen) * 100 : 0;
   const caseBanks = record.banks ?? [];
   const linked = record.linked ?? [];
@@ -169,9 +173,9 @@ export function CaseDetail({
               <AlertTriangle size={18} />
             </span>
             <div>
-              <span className="kpi-label">Cash-out</span>
+              <span className="kpi-label">Not frozen</span>
               <strong className="kpi-num txt-red">
-                {formatMoney(cashOut)}
+                {gap === null || gap < 0 ? "Review" : formatMoney(gap)}
               </strong>
             </div>
           </div>
@@ -201,6 +205,19 @@ export function CaseDetail({
             freeze{freezes.length === 1 ? "" : "s"}
           </span>
         </div>
+        <p className="muted">
+          Traced cash withdrawals: {cashOut === null ? "Unavailable" : formatMoney(cashOut)}.
+          {" "}Withdrawals show account activity and may include other funds.
+          {" "}Do not add them to current freezes to calculate the loss.
+        </p>
+        {gap !== null && gap < 0 ? (
+          <p className="txt-red">Review holds: frozen funds exceed the report by {formatMoney(-gap)}.</p>
+        ) : excess !== null && excess > 0 ? (
+          <p className="txt-red">
+            Withdrawals exceed the unfrozen amount by {formatMoney(excess)}.
+            {" "}Check the bank records before attributing these withdrawals to the theft.
+          </p>
+        ) : null}
         <MoneyMap money={money} freezes={freezes} />
       </div>
 
