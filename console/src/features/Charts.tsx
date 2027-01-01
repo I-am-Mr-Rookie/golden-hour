@@ -272,17 +272,18 @@ export function MoneyMap({
   const colIndices = Array.from(cols.keys()).sort((a, b) => a - b);
   const maxRows = Math.max(...Array.from(cols.values()).map((l) => l.length), 1);
 
-  const nodeW = 200;
-  const nodeH = 86;
-  const colGap = 130;
-  const rowGap = 28;
-  const padX = 24;
-  const padY = 24;
+  const nodeW = 152;
+  const nodeH = 82;
+  const colGap = 92;
+  const rowGap = 24;
+  const padX = 20;
+  const padY = 20;
   const svgW = Math.max(
-    640,
+    600,
     padX * 2 + colIndices.length * nodeW + Math.max(0, colIndices.length - 1) * colGap,
   );
-  const svgH = Math.max(190, padY * 2 + maxRows * nodeH + (maxRows - 1) * rowGap);
+  const svgH = Math.max(180, padY * 2 + maxRows * nodeH + (maxRows - 1) * rowGap);
+  const minSvgW = colIndices.length >= 3 ? 720 : Math.min(svgW, 600);
 
   const pos = new Map<string, { x: number; y: number }>();
   colIndices.forEach((cIdx, visualCol) => {
@@ -297,6 +298,14 @@ export function MoneyMap({
     });
   });
 
+  function edgeCityTime(raw?: string) {
+    if (!raw) return "";
+    const iso = raw.match(/T(\d{2}:\d{2})/);
+    if (iso) return iso[1];
+    const hm = raw.match(/^(\d{2}:\d{2})(?::\d{2})?/);
+    return hm ? hm[1] : raw.trim();
+  }
+
   return (
     <div className="mm-shell" aria-label="Money map">
       <div className="mm-legend">
@@ -309,7 +318,7 @@ export function MoneyMap({
         <svg
           className="mm-svg"
           viewBox={`0 0 ${svgW} ${svgH}`}
-          style={{ minWidth: `${svgW}px`, height: `${svgH}px` }}
+          style={{ width: "100%", minWidth: `${minSvgW}px`, height: "auto" }}
         >
           <defs>
             <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -346,10 +355,19 @@ export function MoneyMap({
               : toNode && toNode.frozen > 0
                 ? "url(#arrow-green)"
                 : "url(#arrow-cyan)";
-            const label = `${formatMoney(e.amount)}${e.at ? ` · ${e.at}` : ""}`;
-            const pillW = Math.max(88, label.length * 6.6 + 16);
+            const shortAt = edgeCityTime(e.at);
+            const edgeLabel = `${formatMoney(e.amount)}${shortAt ? ` · ${shortAt}` : ""}`;
+            const fullEdgeText = [
+              formatMoney(e.amount),
+              e.at || "",
+              e.ref || "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const pillW = Math.max(76, edgeLabel.length * 5.7 + 14);
             return (
               <g key={idx}>
+                <title>{fullEdgeText}</title>
                 <path
                   d={d}
                   fill="none"
@@ -360,10 +378,10 @@ export function MoneyMap({
                 />
                 <rect
                   x={midX - pillW / 2}
-                  y={midY - 12}
+                  y={midY - 11}
                   width={pillW}
-                  height={22}
-                  rx={11}
+                  height={20}
+                  rx={10}
                   fill="#ffffff"
                   stroke={stroke}
                   strokeWidth="1.1"
@@ -375,7 +393,7 @@ export function MoneyMap({
                   className="mm-edge-txt"
                   fill={stroke}
                 >
-                  {label}
+                  {edgeLabel}
                 </text>
               </g>
             );
@@ -404,8 +422,18 @@ export function MoneyMap({
                 : n.isOrigin
                   ? `Outflow ${formatMoney(n.outAmount)}`
                   : `Received ${formatMoney(n.inAmount)}`;
+            const acctLabel =
+              n.account && !n.isCash
+                ? n.account.length > 13
+                  ? n.account.slice(0, 12) + "…"
+                  : n.account
+                : "";
+            const fullNodeText = [n.bank, n.account && !n.isCash ? n.account : "", title, sub]
+              .filter(Boolean)
+              .join(" · ");
             return (
               <g key={n.key} transform={`translate(${p.x}, ${p.y})`}>
+                <title>{fullNodeText}</title>
                 <rect
                   width={nodeW}
                   height={nodeH}
@@ -415,19 +443,19 @@ export function MoneyMap({
                   strokeWidth={n.frozen > 0 || n.isCash ? "1.6" : "1.1"}
                 />
                 <rect width={5} height={nodeH} rx={2.5} fill={accent} />
-                <rect x={16} y={12} width={44} height={20} rx={5} fill={accent} fillOpacity="0.14" />
-                <text x={38} y={26} textAnchor="middle" className="mm-code" fill={accent}>
+                <rect x={12} y={10} width={40} height={18} rx={5} fill={accent} fillOpacity="0.14" />
+                <text x={32} y={23} textAnchor="middle" className="mm-code" fill={accent}>
                   {n.bank}
                 </text>
-                {n.account && !n.isCash && (
-                  <text x={68} y={26} className="mm-acct">
-                    {n.account}
+                {acctLabel && (
+                  <text x={58} y={23} className="mm-acct">
+                    {acctLabel}
                   </text>
                 )}
-                <text x={16} y={50} className="mm-title">
+                <text x={12} y={46} className="mm-title">
                   {title}
                 </text>
-                <text x={16} y={70} className="mm-sub" fill={accent}>
+                <text x={12} y={66} className="mm-sub" fill={accent}>
                   {sub}
                 </text>
               </g>

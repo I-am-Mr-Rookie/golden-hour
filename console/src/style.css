@@ -1063,6 +1063,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 .mm-legend {
   display: flex;
@@ -1084,6 +1085,7 @@ textarea {
 }
 .mm-scroll {
   overflow-x: auto;
+  max-width: 100%;
   background: radial-gradient(#e4e4e7 1px, transparent 1px), #fafafa;
   background-size: 18px 18px;
   border: 1px solid var(--border);
@@ -1093,27 +1095,28 @@ textarea {
 .mm-svg {
   display: block;
   width: 100%;
+  height: auto;
 }
 .mm-edge-txt {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
 }
 .mm-code {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
 }
 .mm-acct {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 600;
   fill: #71717a;
 }
 .mm-title {
-  font-size: 13.5px;
+  font-size: 12px;
   font-weight: 700;
   fill: #18181b;
 }
 .mm-sub {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
 }
 
