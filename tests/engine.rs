@@ -423,7 +423,7 @@ async fn accepted_statement_reuses_matching_model_verdict_at_permanent_only_bank
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
 async fn expired_watch_on_empty_account_is_consumed_once(pool: PgPool) {
-    fraud_fixture(pool, FraudCase::ExpiredWatch, "UNCERTAIN", None).await;
+    fraud_fixture(pool, FraudCase::ExpiredWatch, "SUSPECTED", None).await;
 }
 
 #[ignore = "requires disposable PostgreSQL"]
@@ -713,6 +713,14 @@ async fn varied_fraud_fixture(
                 .iter()
                 .any(|action| action["type"] == "REQUEST_FREEZE")
         );
+        within(|| async {
+            posted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|action| action["type"] == "ASK_CALLER" && action["info"] == "HOW_IT_HAPPENED")
+        })
+        .await;
         let mut tx = lock_run(&pool).await;
         // Persist a successful judge result, exactly where a validated model response lands.
         // No model transport or provider credentials are used by this fixture.

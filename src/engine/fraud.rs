@@ -134,7 +134,16 @@ pub(super) fn credible_expiry(
 ) -> Option<DateTime<FixedOffset>> {
     let accepted = parse_time(row["at"].as_str()?).ok()?;
     let observed = row["observed_seconds"].as_i64().filter(|value| *value > 0);
-    let printed = rule_minutes.map(|minutes| i64::from(minutes) * 60);
+    let printed = rule_minutes
+        .map(i64::from)
+        .into_iter()
+        .chain(
+            row["rule_minutes"]
+                .as_i64()
+                .filter(|minutes| (1..=1440).contains(minutes)),
+        )
+        .min()
+        .map(|minutes| minutes * 60);
     let reported = row["expires_at"]
         .as_str()
         .and_then(|at| parse_time(at).ok())

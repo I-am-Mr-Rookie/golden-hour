@@ -422,6 +422,15 @@ impl Engine {
         if let Some(receiver) = case.receiver.clone() {
             link_receiver(run, case, &receiver).await?;
         }
+        let account_kinds: HashMap<_, _> = accounts
+            .values()
+            .map(|a| {
+                (
+                    (a.bank.as_str(), a.account_id.as_str()),
+                    a.account_type.as_str(),
+                )
+            })
+            .collect();
         for row in &report.accounts {
             let account = &row.key.account;
             let bank = &row.key.bank;
@@ -470,8 +479,7 @@ impl Engine {
                 )
             };
             if tier != AssessmentTier::Honest
-                && (row.retained == 0
-                    || trace_ids.is_empty()
+                && (trace_ids.is_empty()
                     || report.truncated
                     || case.intent_conflict
                     || matches!(
@@ -499,6 +507,27 @@ impl Engine {
                 .filter(|edge| edge.to_bank == *bank && edge.to.as_deref() == Some(account))
                 .map(|edge| edge.amount)
                 .max();
+            let after = parse_time(&transfer.at)? - chrono::TimeDelta::days(1);
+            let mut history: Vec<_> = histories
+                .get(&row.key)
+                .into_iter()
+                .flat_map(|h| &h.transfers)
+                .filter_map(|entry| parse_time(&entry.at).ok().map(|at| (at, entry)))
+                .filter(|(at, _)| *at >= after && *at <= clock.at)
+                .collect();
+            history.sort_unstable_by(|(a, ra), (b, rb)| {
+                a.cmp(b).then(ra.reference.cmp(&rb.reference))
+            });
+            let omitted_history = history.len().saturating_sub(32);
+            let recent_history: Vec<_> = history.into_iter().skip(omitted_history).map(|(at, transfer)| {
+                let kind = match transfer.other.as_deref() {
+                    Some("CASH") | None if transfer.other_bank == "CASH" => "CASH",
+                    Some(account) => account_kinds.get(&(transfer.other_bank.as_str(), account)).copied().unwrap_or("UNKNOWN"),
+                    None => "UNKNOWN",
+                };
+                json!({"id":transfer.reference,"at":at.to_rfc3339(),"direction":transfer.dir,
+                    "amount":transfer.amount,"counterparty_kind":kind,"dealt_before":transfer.dealt_before})
+            }).collect();
             let inputs = vec![
                 ai::Evidence {
                     id: "caller_claim".into(),
@@ -509,12 +538,13 @@ impl Engine {
                 ai::Evidence {
                     id: "current_trace".into(),
                     detail: json!({"verified_owner":true,
-                    "transfer_amount":transfer.amount,"retained":row.retained,"verified_incoming_count":trace_ids.len(),
+                    "transfer_amount":transfer.amount,"retained":row.retained,"verified_incoming":trace_ids,
                     "received":risk.received_taka,"onward":risk.onward_taka,"uncertain":risk.uncertainty}),
                 },
                 ai::Evidence {
                     id: "account_activity".into(),
-                    detail: json!({"account_type":current.account_type,
+                    detail: json!({"account_type":current.account_type,"age_days":risk.account_age_days,
+                    "monthly":current.monthly,"recent_transfers":recent_history,"older_recent_transfer_count":omitted_history,
                     "largest_traced_credit":largest,"median_monthly_in":risk.median_monthly_in,
                     "usual_bank_max":risk.usual_bank_max,"rapid_taka":risk.rapid_taka,"rapid_share_percent":risk.rapid_share_percent,
                     "prior_relationship_days":risk.prior_relationship_days,"prior_deal_hint":risk.prior_deal_hint,
@@ -553,6 +583,8 @@ impl Engine {
             });
             if model_veto {
                 tier = AssessmentTier::Uncertain;
+                case.step(&format!("veto:{key}"), &now, bank, "GUARD", "Freeze withheld", "HELD",
+                    "The judge cited current bank records consistent with ordinary activity; no new freeze is authorized.", None);
             } else if judge_needed && completed.is_none() && !clock.closing() {
                 self.start_judgment(
                     run,
@@ -649,6 +681,21 @@ impl Engine {
                 (verdict == "UNCERTAIN")
                     .then_some("The available activity does not establish involvement."),
             );
+            if tier == AssessmentTier::Suspected
+                && rules
+                    .is_some_and(|r| !r.blocked && r.temporary.is_none() && r.permanent.is_some())
+            {
+                ask(
+                    run,
+                    case,
+                    if story.trim().is_empty() {
+                        "AMOUNT_AND_TIME"
+                    } else {
+                        "HOW_IT_HAPPENED"
+                    },
+                )
+                .await?;
+            }
             if matches!(tier, AssessmentTier::Uncertain | AssessmentTier::Suspected) {
                 case.record["unsure"] = json!(true);
                 if tier == AssessmentTier::Uncertain && row.retained > 0 {
@@ -1365,12 +1412,12 @@ async fn conversation(run: &CityRun, case: &Case) -> Result<(String, bool), Erro
            SELECT e.n,'answer',e.payload->>'text' FROM city_events e
            JOIN engine_callers c ON c.run_id=e.run_id AND c.message_id=e.payload->>'message_id'
            WHERE e.run_id=$1 AND e.kind='CALLER_UPDATE' AND c.case_id=$2 AND e.processed_at IS NOT NULL
-             AND e.payload->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','PAYMENT_PROOF')
+             AND e.payload->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','AMOUNT_AND_TIME','PAYMENT_PROOF')
            UNION ALL
            SELECT e.n,'answer',e.payload->'result'->>'text'
            FROM city_events e JOIN engine_actions a ON a.city_action=e.payload->>'action_id'
            WHERE e.run_id=$1 AND e.kind='ACTION_RESULT' AND a.case_id=$2 AND a.state='done' AND e.processed_at IS NOT NULL
-             AND a.request->>'type'='ASK_CALLER' AND a.request->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','PAYMENT_PROOF')
+             AND a.request->>'type'='ASK_CALLER' AND a.request->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','AMOUNT_AND_TIME','PAYMENT_PROOF')
              AND e.payload->'result'->>'status'='AVAILABLE'
          ) turns WHERE text IS NOT NULL AND length(trim(text))>0 ORDER BY n",
     ).bind(run.id).bind(&case.id).fetch_all(&run.city.pool).await?;

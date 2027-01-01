@@ -440,14 +440,48 @@ impl Engine {
             );
             case.cite(&format!("guard:{purpose}"), &[basis], &[], None);
         } else {
+            let model_limited = assessment.tier == super::AssessmentTier::Suspected
+                && !assessment.model_involved
+                && rules.temporary.is_none()
+                && rules.permanent.is_some();
+            let reason = if model_limited {
+                let model_key = format!("model:{assessment_key}");
+                let judgment = case.record["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["key"] == model_key);
+                match judgment
+                    .map(|s| &s["model_decision"]["validation"])
+                    .and_then(Value::as_str)
+                {
+                    Some("WITHHELD_UNCERTAIN") => {
+                        "The judge did not corroborate involvement; no temporary hold is authorized."
+                    }
+                    Some("WITHHELD_MISSING_BANK_CITATIONS") => {
+                        "The judge did not cite the current bank records; no permanent hold was requested."
+                    }
+                    Some(_) => {
+                        "A usable judge assessment was unavailable; no temporary hold is authorized."
+                    }
+                    None if self.ai.is_some() => {
+                        "Permanent-only rule: waiting for a judge to corroborate involvement."
+                    }
+                    None => {
+                        "Permanent-only rule: no judge is configured to corroborate involvement."
+                    }
+                }
+            } else {
+                "No current rule with complete evidence supports the amount."
+            };
             case.step(
-                &format!("guard-held:{assessment_key}"),
+                &format!("guard-held:{assessment_key}:{reason}"),
                 &at,
                 bank,
                 "GUARD",
                 "No freeze request yet",
                 "HELD",
-                "No current rule with complete evidence supports the amount.",
+                reason,
                 None,
             );
         }
