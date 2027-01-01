@@ -234,8 +234,7 @@ fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
         .count();
     let cites_bank = match judge {
         Judge::Legacy => bank_citations == 2,
-        Judge::Decision => !verdict.evidence_ids.is_empty(),
-        Judge::Sol | Judge::Fallback => bank_citations >= 1,
+        Judge::Decision | Judge::Sol | Judge::Fallback => bank_citations >= 1,
     };
     let has_verdict = matches!(result.reason, JUDGE_VALIDATED | JUDGE_INVALID_CITATIONS);
     let verified_sol = result.usage.as_ref().is_some_and(|usage| {
@@ -302,6 +301,28 @@ mod tests {
         time::Duration,
     };
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn decision_citing_only_the_caller_claim_is_withheld() {
+        let data = model_data(
+            AiResult {
+                value: Verdict {
+                    disposition: Disposition::Involved,
+                    confidence: 0.95,
+                    evidence_ids: vec!["caller_claim".into()],
+                    reason: "Synthetic claim.".into(),
+                    uncertainty: None,
+                },
+                reason: JUDGE_VALIDATED,
+                uncertain: false,
+                usage: None,
+            },
+            Judge::Decision,
+        );
+        assert_eq!(data["validation"], "WITHHELD_MISSING_BANK_CITATIONS");
+        assert!(!validated(Some(&data), "involved"));
+        assert_eq!(data["provider_unavailable"], false);
+    }
 
     #[test]
     fn single_valid_citation_supports_decision_promotion_and_sol_honest_veto() {

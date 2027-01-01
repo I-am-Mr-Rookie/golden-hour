@@ -404,6 +404,8 @@ enum FraudCase {
     DecisionHonest,
     DecisionOutage,
     DecisionUnclear,
+    DecisionBothUnclear,
+    DecisionUnclearSolHonest,
     TwoSignals,
     StudentFee,
     NoRelease,
@@ -522,7 +524,9 @@ invented_cases! {
     unsure_sol_without_release_does_not_permanently_freeze: DecisionUnsureNoRelease, "SUSPECTED", None, 0;
     honest_sol_vetoes_permanent_even_when_release_is_available: DecisionHonest, "SUSPECTED", None, 0;
     unavailable_decision_model_preserves_sol_only_permanent_path: DecisionOutage, "SUSPECTED", None, 0;
-    an_unclear_decision_is_not_a_provider_outage: DecisionUnclear, "SUSPECTED", None, 0;
+    unclear_decision_uses_sol_for_permanent_freeze: DecisionUnclear, "SUSPECTED", None, 0;
+    unclear_decision_and_unclear_sol_do_not_freeze_permanently: DecisionBothUnclear, "SUSPECTED", None, 0;
+    unclear_decision_and_honest_sol_veto_permanent_freeze: DecisionUnclearSolHonest, "SUSPECTED", None, 0;
 }
 
 async fn fraud_fixture(pool: PgPool, scenario: FraudCase, tier: &str, expected: Option<i64>) {
@@ -553,6 +557,8 @@ async fn varied_fraud_fixture(
             | FraudCase::DecisionHonest
             | FraudCase::DecisionOutage
             | FraudCase::DecisionUnclear
+            | FraudCase::DecisionBothUnclear
+            | FraudCase::DecisionUnclearSolHonest
     );
     let captures = (
         posted.clone(),
@@ -1218,14 +1224,20 @@ async fn varied_fraud_fixture(
             async move {
                 let mut tx = lock_run(&pool).await;
                 let unavailable = verdict == "unavailable";
+                let validation = match verdict {
+                    "unavailable" => "WITHHELD_UNAVAILABLE",
+                    "unclear" => "WITHHELD_UNCERTAIN",
+                    _ => "VALIDATED",
+                };
                 sqlx::query("INSERT INTO engine_judgments(case_id,evidence_key,bank,requested_at,result)
                     SELECT id,$1,'BCB',$2,$3 FROM engine_cases")
                     .bind(requested).bind(CITY_NOW)
-                    .bind(json!({"validation":if unavailable {"WITHHELD_UNAVAILABLE"} else {"VALIDATED"},
-                        "verdict":verdict,"confidence":0.99,
-                        "outcome":verdict.to_ascii_uppercase(),"reason":"Stand-in judgment against verified records.",
-                        "citations":["current_trace","account_activity"],"sol_asked":sol_asked,
-                        "answered":!unavailable,
+                    .bind(json!({"validation":validation,
+                        "verdict":verdict,"confidence":if verdict == "unclear" {0.55} else {0.99},
+                        "outcome":if validation == "VALIDATED" {verdict.to_ascii_uppercase()} else {validation.into()},
+                        "reason":"Stand-in judgment against verified records.",
+                        "citations":["current_trace","account_activity"],"sol_asked":sol_asked && verdict != "honest",
+                        "answered":!unavailable && verdict != "honest",
                         "provider_unavailable":unavailable}))
                     .execute(&mut *tx).await.unwrap();
                 sqlx::query("UPDATE engine_cases SET dirty=true")
@@ -1252,7 +1264,9 @@ async fn varied_fraud_fixture(
         let decision = format!("decision:{before}");
         let decision_verdict = match scenario {
             FraudCase::DecisionOutage => "unavailable",
-            FraudCase::DecisionUnclear => "unclear",
+            FraudCase::DecisionUnclear
+            | FraudCase::DecisionBothUnclear
+            | FraudCase::DecisionUnclearSolHonest => "unclear",
             _ => "involved",
         };
         emit(decision.clone(), decision_verdict, false).await;
@@ -1270,7 +1284,7 @@ async fn varied_fraud_fixture(
                 FraudCase::DecisionDual
                 | FraudCase::DecisionOutage
                 | FraudCase::DecisionUnclear => "involved",
-                FraudCase::DecisionHonest => "honest",
+                FraudCase::DecisionHonest | FraudCase::DecisionUnclearSolHonest => "honest",
                 _ => "unclear",
             };
             emit(sol.clone(), verdict, true).await;
@@ -1278,8 +1292,10 @@ async fn varied_fraud_fixture(
         }
         if let Some(tier) = match scenario {
             FraudCase::DecisionOff => Some("UNCERTAIN"),
-            FraudCase::DecisionHonest => Some("HONEST"),
-            FraudCase::DecisionUnsureNoRelease | FraudCase::DecisionUnclear => Some("SUSPECTED"),
+            FraudCase::DecisionHonest | FraudCase::DecisionUnclearSolHonest => Some("HONEST"),
+            FraudCase::DecisionUnsureNoRelease | FraudCase::DecisionBothUnclear => {
+                Some("SUSPECTED")
+            }
             _ => None,
         } {
             assert_eq!(assessment().await.unwrap().flatten().as_deref(), Some(tier));

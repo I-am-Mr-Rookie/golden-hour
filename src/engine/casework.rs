@@ -610,6 +610,8 @@ impl Engine {
             let sol_answered = sol.is_some_and(|data| data["answered"] == true);
             let decision_unavailable =
                 decision.is_some_and(|data| data["provider_unavailable"] == true);
+            let decision_unsure =
+                decision.is_some_and(|data| data["validation"] == "WITHHELD_UNCERTAIN");
             let model_veto = judgments::validated(decision, "honest")
                 || judgments::validated(sol, "honest")
                 || self.decision_required
@@ -620,7 +622,7 @@ impl Engine {
                 if decision.is_none() {
                     Some((decision_key, Judge::Decision))
                 } else if baseline_candidate
-                    && decision_involved
+                    && (decision_involved || decision_unsure)
                     && independent_signals > 0
                     && rules.is_some_and(|rules| {
                         row.retained > 0 && rules.permanent.is_some()
@@ -706,7 +708,9 @@ impl Engine {
                 // An uncertain baseline promoted by one model remains temporary-only.
                 decision_involved: decision_involved && baseline_candidate,
                 sol_asked,
-                decision_fallback: baseline_candidate && decision_unavailable && sol_answered,
+                decision_fallback: baseline_candidate
+                    && (decision_unavailable || decision_unsure)
+                    && sol_answered,
                 independent_signals,
             });
             if corrections > 0 {
