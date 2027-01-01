@@ -30,6 +30,7 @@ impl Engine {
             return Ok(());
         }
         let bank = string(message, "bank")?;
+        let at = string(message, "at")?;
         let text = message["text"].as_str().ok_or(Error::InvalidResponse)?;
         let customer = string(&message["customer"], "id")?;
         let authorized = message["customer"]["accounts"]
@@ -141,16 +142,18 @@ impl Engine {
             assessments:Vec::new(), next_hold_review:None, next_judge_review:None, intent_conflict:false, closed:false,
             record:json!({"id":format!("c_{}_{}",run.id,n),"run":run.external_id(),"status":"OPEN",
                 "outcome":null,"urgent":intent==Intent::Theft,"unsure":true,"banks":[bank],"stolen":0,"frozen":0,
-                "cash_out":0,"llm_cost_usd":0,"callers":[],"steps":[],"freezes":[],"money":[],"linked":[],"corrections":[]}),
+                "cash_out":0,"llm_cost_usd":0,"callers":[],"accounts":[],"steps":[],"freezes":[],"money":[],"linked":[],"corrections":[]}),
         });
         case.add_bank(bank);
         case.record["callers"]
             .as_array_mut()
             .expect("case projection shape")
-            .push(json!({"bank":bank,"language":claim.language}));
+            .push(json!({"bank":bank,"language":claim.language,"name":message["customer"]["name"].as_str(),
+                "message":text,"at":at,"message_id":id}));
+        case.talk(at, bank, "CALLER", text, &[]);
         case.step(
             &format!("event:{n}"),
-            string(message, "at")?,
+            at,
             bank,
             "READ",
             "Caller report received",
@@ -160,13 +163,7 @@ impl Engine {
         );
         if let Some(reads) = reads.as_ref() {
             case.intent_conflict |= reads.conflicts();
-            record_reads(
-                &mut case,
-                &format!("read:{n}"),
-                string(message, "at")?,
-                bank,
-                reads,
-            );
+            record_reads(&mut case, &format!("read:{n}"), at, bank, reads);
         }
         let mut tx = run.city.pool.begin().await?;
         case.store(run.id, true, &mut tx).await?;
@@ -431,9 +428,17 @@ impl Engine {
                 )
             })
             .collect();
+        let mut nodes = vec![account_node(
+            &source.bank,
+            &source.account_id,
+            "CALLER",
+            &["Bank records verify the caller owns the transfer source."],
+            &[&reference],
+        )];
         for row in &report.accounts {
             let account = &row.key.account;
             let bank = &row.key.bank;
+            let caller_account = *account == source.account_id && *bank == source.bank;
             if row.retained > 0
                 && snapshot
                     .lookups
@@ -458,11 +463,20 @@ impl Engine {
                     .await?;
                 }
             }
+            let risk = &row.risk;
             let Some(current) = accounts.get(&row.key) else {
+                if !caller_account {
+                    nodes.push(account_node(
+                        bank,
+                        account,
+                        "UNSURE",
+                        &risk.uncertainty,
+                        &[],
+                    ));
+                }
                 continue;
             };
             let trace_ids = incoming(case, bank, account);
-            let risk = &row.risk;
             let mut tier = if histories
                 .get(&row.key)
                 .is_some_and(|history| fraud::earlier_deal(case, bank, account, history))
@@ -685,6 +699,35 @@ impl Engine {
                 (verdict == "UNCERTAIN")
                     .then_some("The available activity does not establish involvement."),
             );
+            if !caller_account {
+                let passed = tier == AssessmentTier::Uncertain
+                    && row.retained == 0
+                    && risk.onward_taka > 0
+                    && !trace_ids.is_empty()
+                    && report.money.iter().any(|edge| {
+                        edge.from_bank == *bank && edge.from == *account && !edge.uncertain
+                    });
+                let role = match tier {
+                    AssessmentTier::Involved | AssessmentTier::Suspected => "SUSPECTED",
+                    AssessmentTier::Honest => "ORDINARY",
+                    AssessmentTier::Uncertain if passed => "PASSED",
+                    AssessmentTier::Uncertain => "UNSURE",
+                };
+                let mut why = vec![reason];
+                if passed {
+                    why.push("The verified trace shows the attributed money moved onward.");
+                }
+                why.extend(risk.reasons.iter().copied().filter(|reason| {
+                    !matches!(*reason,
+                        "recent SIM change; this alone is not proof" |
+                        "a phone is shared with another observed customer; this alone is not proof")
+                }));
+                if tier == AssessmentTier::Uncertain {
+                    why.extend(risk.uncertainty.iter().copied());
+                }
+                let evidence: Vec<_> = risk.evidence.iter().map(String::as_str).collect();
+                nodes.push(account_node(bank, account, role, &why, &evidence));
+            }
             if tier == AssessmentTier::Suspected
                 && rules
                     .is_some_and(|r| !r.blocked && r.temporary.is_none() && r.permanent.is_some())
@@ -728,6 +771,8 @@ impl Engine {
                     && accounts.contains_key(&row.key)
             })
         });
+        case.record["accounts"] = Value::Array(nodes);
+        case.update_account_frozen();
         self.review_holds(run, case, clock).await?;
         self.confirm(run, case, clock).await?;
         case.save(run, false).await
@@ -1119,6 +1164,14 @@ impl Engine {
         case.record["status"] = json!("CLOSED");
         case.record["outcome"] = request["outcome"].clone();
         case.record["urgent"] = json!(false);
+        let bank = case.bank.clone();
+        case.talk(
+            &clock.at.to_rfc3339(),
+            &bank,
+            "US",
+            body.message_to_caller,
+            &[],
+        );
         case.step(
             "close",
             &clock.at.to_rfc3339(),
@@ -1301,6 +1354,10 @@ impl Engine {
         );
         case.save(run, false).await
     }
+}
+
+fn account_node(bank: &str, account: &str, role: &str, why: &[&str], evidence: &[&str]) -> Value {
+    json!({"bank":bank,"account":account,"role":role,"why":why,"evidence":evidence,"frozen":0})
 }
 
 pub(super) async fn release_source(

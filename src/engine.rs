@@ -53,6 +53,7 @@ impl Engine {
                     case.caller_evidence(
                         string(event, "message_id")?,
                         string(event, "info")?,
+                        string(event, "at")?,
                         event,
                     );
                     case.step(
@@ -387,12 +388,49 @@ impl Case {
         }
     }
 
-    fn caller_evidence(&mut self, message: &str, info: &str, result: &Value) {
+    fn talk(&mut self, at: &str, bank: &str, from: &str, text: &str, evidence: &[&str]) {
+        let turns = self
+            .record
+            .as_object_mut()
+            .expect("case projection shape")
+            .entry("talk")
+            .or_insert_with(|| json!([]));
+        turns
+            .as_array_mut()
+            .expect("case conversation shape")
+            .push(json!({"at":at,"bank":bank,"from":from,"text":text,"evidence":evidence}));
+    }
+
+    fn caller_evidence(&mut self, message: &str, info: &str, at: &str, result: &Value) {
         let Some(id) = result["evidence_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
         if self.evidence.iter().any(|entry| entry.id == id) {
             return;
+        }
+        let bank = self.record["callers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|caller| caller["message_id"] == message)
+            .and_then(|caller| caller["bank"].as_str())
+            .or_else(|| (message == self.message).then_some(self.bank.as_str()));
+        if let Some(bank) = bank.map(str::to_owned) {
+            if info == "ONE_TIME_CODE" {
+                self.talk(
+                    at,
+                    &bank,
+                    "CALLER",
+                    "One-time code submitted (hidden).",
+                    &[],
+                );
+            } else {
+                let text = result["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("Caller supplied evidence without a written answer.");
+                self.talk(at, &bank, "CALLER", text, &[id]);
+            }
         }
         let files = result["attachments"]
             .as_array()
@@ -437,6 +475,30 @@ impl Case {
             .fold(0, i64::saturating_add);
         self.record["frozen"] =
             json!(qualifying.min(self.record["stolen"].as_i64().unwrap_or_default()));
+        self.update_account_frozen();
+    }
+
+    fn update_account_frozen(&mut self) {
+        let Some(accounts) = self.record.get_mut("accounts") else {
+            return;
+        };
+        let mut accounts = accounts.take();
+        let freezes = self.record["freezes"]
+            .as_array()
+            .expect("case freezes shape");
+        for account in accounts.as_array_mut().expect("case accounts shape") {
+            let frozen = freezes
+                .iter()
+                .filter(|freeze| {
+                    freeze["bank"] == account["bank"]
+                        && freeze["account"] == account["account"]
+                        && matches!(freeze["status"].as_str(), Some("ACTIVE" | "UNDER_REVIEW"))
+                })
+                .filter_map(|freeze| freeze["amount"].as_i64())
+                .fold(0, i64::saturating_add);
+            account["frozen"] = json!(frozen);
+        }
+        self.record["accounts"] = accounts;
     }
 
     fn freeze_bank(&self, id: &str) -> &str {

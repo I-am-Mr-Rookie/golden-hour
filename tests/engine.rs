@@ -240,7 +240,20 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
             .iter()
             .any(|step| step["result"] == "AVAILABLE")
     );
-    assert!(!record.to_string().contains("synthetic private"));
+    assert_eq!(record["callers"][0]["name"], "Synthetic caller");
+    assert_eq!(record["talk"][0]["from"], "CALLER");
+    let talk = record["talk"].as_array().unwrap();
+    assert!(talk.iter().any(
+        |turn| turn["from"] == "US" && turn["text"] == "Can you share the transfer reference?"
+    ));
+    assert!(talk.iter().any(|turn| turn["from"] == "CALLER"
+        && turn["text"] == "synthetic private answer"
+        && turn["evidence"] == json!(["ST-fixture"])));
+    assert!(talk.iter().any(|turn| turn["from"] == "CALLER"
+        && turn["text"] == "synthetic private update"
+        && turn["evidence"] == json!(["ST-fixture-later"])));
+    assert_eq!(talk.last().unwrap()["from"], "US");
+    assert!(!record["steps"].to_string().contains("synthetic private"));
     assert_eq!(actions.load(Ordering::SeqCst), 4);
     assert_eq!(opened.load(Ordering::SeqCst), 1);
     drop(process);
@@ -760,6 +773,34 @@ async fn varied_fraud_fixture(
         .fetch_one(&pool)
     };
     let before = key().await.unwrap();
+    if scenario == FraudCase::FastOutflow && variation == 0 {
+        let nodes: Value = sqlx::query_scalar("SELECT record->'accounts' FROM case_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let nodes = nodes.as_array().unwrap();
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["account"] == "DW-source" && node["role"] == "CALLER")
+        );
+        let receiver = nodes
+            .iter()
+            .find(|node| node["account"] == "BC-target")
+            .unwrap();
+        assert_eq!(receiver["role"], "SUSPECTED");
+        assert!(receiver["why"].as_array().unwrap().iter().any(|why| {
+            why.as_str()
+                .is_some_and(|why| why.contains("left within five minutes"))
+        }));
+        assert!(
+            receiver["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == ROOT)
+        );
+    }
     if scenario == FraudCase::Statement {
         assert!(
             !posted
@@ -879,6 +920,15 @@ async fn varied_fraud_fixture(
             .unwrap_or(false)
         })
         .await;
+        let node_frozen: i64 = sqlx::query_scalar(
+            "SELECT (node->>'frozen')::bigint FROM case_records
+             CROSS JOIN LATERAL jsonb_array_elements(record->'accounts') node
+             WHERE node->>'account'='BC-target'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(Some(node_frozen), expected);
         let review = sqlx::query_scalar::<_, Option<String>>(
             "SELECT state->>'next_hold_review' FROM engine_cases",
         )

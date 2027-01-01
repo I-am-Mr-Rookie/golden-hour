@@ -183,6 +183,24 @@ impl Engine {
                         None,
                     );
                     action_citations(&mut case, &key, request);
+                    if let ActionRequest::AskCaller { info, .. } = payload {
+                        let question = match info {
+                            CallerInfo::TransactionId => "Can you share the transfer reference?",
+                            CallerInfo::AmountAndTime => {
+                                "What was the amount and time of the transfer?"
+                            }
+                            CallerInfo::Recipient => "Who received the transfer?",
+                            CallerInfo::SourceOfMoney => "Where did the money come from?",
+                            CallerInfo::HowItHappened => "Can you describe what happened?",
+                            CallerInfo::PaymentProof => "Can you share proof of the payment?",
+                            CallerInfo::PoliceReport => "Can you share the police report?",
+                            CallerInfo::OneTimeCode => "Please provide the one-time code.",
+                            CallerInfo::RecentActivity => {
+                                "Can you describe recent activity on your account?"
+                            }
+                        };
+                        case.talk(&at, &action.bank, "US", question, &[]);
+                    }
                     if let Some(step) = case.record["steps"]
                         .as_array_mut()
                         .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
@@ -312,7 +330,7 @@ impl Engine {
                         .as_str()
                         .unwrap_or(&case.message)
                         .to_owned();
-                    case.caller_evidence(&message, string(&action.request, "info")?, result);
+                    case.caller_evidence(&message, string(&action.request, "info")?, at, result);
                 }
                 result_label = match status {
                     "AVAILABLE" => "AVAILABLE",

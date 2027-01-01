@@ -337,7 +337,9 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     let record = json!({
         "id":shared,"run":"temporary-fixture","status":"OPEN","stolen":42,"frozen":12,
         "banks":["DOEL","OHB"],"llm_cost_usd":0.5,"linked":[own,hidden],
-        "callers":[{"bank":"DOEL","name":"Synthetic reporter"},{"bank":"OHB","name":tag}],
+        "callers":[{"bank":"DOEL","name":"Synthetic reporter","message":"Synthetic report","at":"08:00"},{"bank":"OHB","name":tag,"message":tag,"at":"08:01"}],
+        "talk":[{"bank":"DOEL","from":"CALLER","text":"Synthetic report","at":"08:00","evidence":["local-proof"]},{"bank":"OHB","from":"US","text":tag,"at":"08:02","evidence":[tag]}],
+        "accounts":[{"bank":"DOEL","account":"own-endpoint","role":"CALLER","why":["Verified owner"],"evidence":["local-proof"],"frozen":0},{"bank":"OHB","account":tag,"role":"SUSPECTED","why":[tag],"evidence":[tag],"frozen":12}],
         "steps":[{"bank":"DOEL","title":"Own step","input_tokens":5,"output_tokens":2,"cached_tokens":1,"estimated":true,"cost_usd":0.1,"repeat_count":3,"evidence":["synthetic-evidence",{"private":tag}]},{"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED","title":tag,"reason":tag,"cost_usd":0.4,"repeat_count":tag}],
         "money":[{"from_bank":"DOEL","to_bank":"OHB","from":"own-endpoint","to":tag,"amount":42,"at":"08:00","ref":tag}],
         "freezes":[{"bank":"OHB","account":tag,"id":tag,"amount":12,"status":"ACTIVE","basis":tag}],
@@ -360,6 +362,20 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     let details = first.payload("GET", &case, Value::Null).await;
     assert!(!details.to_string().contains(tag));
     assert_eq!(details["callers"][0]["name"], "Synthetic reporter");
+    assert_eq!(details["callers"].as_array().unwrap().len(), 1);
+    assert_eq!(details["callers"][0]["message"], "Synthetic report");
+    assert_eq!(details["callers"][0]["at"], "08:00");
+    assert_eq!(
+        details["talk"],
+        json!([{"bank":"DOEL","from":"CALLER","text":"Synthetic report","at":"08:00","evidence":["local-proof"]}])
+    );
+    assert_eq!(
+        details["accounts"],
+        json!([
+            {"bank":"DOEL","account":"own-endpoint","role":"CALLER","why":["Verified owner"],"evidence":["local-proof"],"frozen":0},
+            {"bank":"OHB","role":"SUSPECTED","frozen":12}
+        ])
+    );
     assert_eq!(details["steps"][0]["title"], "Own step");
     assert_eq!(details["steps"][0]["input_tokens"], 5);
     assert_eq!(details["steps"][0]["output_tokens"], 2);
@@ -367,6 +383,18 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     assert_eq!(details["steps"][0]["estimated"], true);
     assert_eq!(details["steps"][0]["repeat_count"], 3);
     let admin_details = admin.payload("GET", &case, Value::Null).await;
+    assert_eq!(
+        admin_details["callers"][1],
+        json!({"bank":"OHB","name":tag,"message":tag,"at":"08:01"})
+    );
+    assert_eq!(
+        admin_details["talk"][1],
+        json!({"bank":"OHB","from":"US","text":tag,"at":"08:02","evidence":[tag]})
+    );
+    assert_eq!(
+        admin_details["accounts"][1],
+        json!({"bank":"OHB","account":tag,"role":"SUSPECTED","why":[tag],"evidence":[tag],"frozen":12})
+    );
     assert!(admin_details["steps"][1].get("repeat_count").is_none());
     assert_eq!(
         details["steps"][0]["evidence"],
