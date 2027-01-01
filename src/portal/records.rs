@@ -57,8 +57,7 @@ pub(super) async fn cases(mut session: Session) -> Api<Value> {
                                WHERE cost_microusd >= 0), 0)
                     + COALESCE((SELECT SUM(CASE
                           WHEN jsonb_typeof(a) = 'object'
-                           AND a->'usage'->>'cost_microusd' ~ '^[0-9]+$'
-                           AND pg_input_is_valid(a->'usage'->>'cost_microusd', 'bigint')
+                           AND a->'usage'->>'cost_microusd' ~ '^[0-9]{1,18}$'
                           THEN (a->'usage'->>'cost_microusd')::bigint END)
                        FROM engine_rule_reads
                        CROSS JOIN LATERAL jsonb_array_elements(CASE
