@@ -144,7 +144,9 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     .await;
     let mut tx = lock_run(&pool).await;
     let money = json!([{"ref":"TX-synthetic","from":"BC-origin","to":"BC-synthetic","from_bank":"BCB","to_bank":"BCB"}]);
-    sqlx::query("UPDATE engine_cases SET state=jsonb_set(jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2),'{record,freezes}',$3)")
+    sqlx::query("UPDATE engine_cases SET state=jsonb_set(
+        jsonb_set(jsonb_set(jsonb_set(state,'{record,money}',$1),'{assessments}',$2),'{record,freezes}',$3),
+        '{record,unsure}','true')")
         .bind(money)
         .bind(json!([{"bank":"BCB","account":"BC-synthetic","key":"fixture-assessed","tier":"INVOLVED","model_involved":false,"model_checked":true,"independent_signals":2}]))
         .bind(json!([{"id":"fixture-freeze","account":"BC-synthetic","bank":"BCB","amount":4,"kind":"TEMPORARY",
@@ -225,6 +227,7 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
         .await
         .unwrap();
     assert_eq!(record["outcome"], "REJECTED");
+    assert_eq!(record["unsure"], false);
     assert!(
         record["freezes"]
             .as_array()
@@ -631,6 +634,8 @@ async fn varied_fraud_fixture(
                 let n = posted.len();
                 posted.push(body);
                 (200, json!({"action_id":format!("sandbox-act-{n}"),"ready_at":"2041-05-01T10:55:00Z"}))
+            } else if scenario == FraudCase::NormalWork && path.ends_with("/close") {
+                (200, json!({"case_id":"sandbox-case-0","outcome":"LOST"}))
             } else if path.ends_with("/inbox") {
                 (200, json!({"events":[]}))
             } else if path.ends_with(&format!("/transfers/{ROOT}")) {
@@ -1777,6 +1782,25 @@ async fn varied_fraud_fixture(
                     .iter()
                     .any(|id| id == "ST-sandbox")
         }));
+    }
+    if matches!(scenario, FraudCase::NormalWork | FraudCase::UnsupportedReport) {
+        let record = || sqlx::query_scalar::<_, Value>("SELECT record FROM case_records").fetch_one(&pool);
+        assert_eq!(record().await.unwrap()["unsure"], true);
+        let (event, status) = if scenario == FraudCase::NormalWork {
+            (json!({"run_id":"sandbox-run","n":3,"kind":"CALLER_UPDATE","at":"2041-05-01T10:59:00Z",
+                "message_id":"sandbox-message","info":"HOW_IT_HAPPENED","evidence_id":"ST-close","text":"","attachments":[]}),
+                "CLOSED")
+        } else {
+            (json!({"run_id":"sandbox-run","n":3,"kind":"RUN_ENDED","at":"2041-05-01T11:00:00Z"}),
+                "RUN_ENDED")
+        };
+        assert!(send(event).await.unwrap().status().is_success());
+        within(|| async { record().await.unwrap()["status"] == status }).await;
+        let settled = record().await.unwrap();
+        assert_eq!(settled["unsure"], true);
+        if status == "CLOSED" {
+            assert_eq!(settled["outcome"], "LOST");
+        }
     }
     drop(process);
     server.abort();

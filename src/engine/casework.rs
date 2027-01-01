@@ -1313,6 +1313,13 @@ impl Engine {
         case.record["status"] = json!("CLOSED");
         case.record["outcome"] = request["outcome"].clone();
         case.record["urgent"] = json!(false);
+        if matches!(
+            outcome,
+            Outcome::Rejected | Outcome::Released | Outcome::ReleaseRefused | Outcome::Duplicate
+        ) && !case.intent_conflict
+        {
+            case.record["unsure"] = json!(false);
+        }
         let bank = case.bank.clone();
         case.talk(
             &clock.at.to_rfc3339(),
