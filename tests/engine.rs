@@ -392,6 +392,7 @@ enum FraudCase {
     FastOutflow,
     ZeroRetained,
     HeldPassThrough,
+    OfficerCorrection,
     VagueBanglish,
     OrdinaryShop,
     PriorFriend,
@@ -545,6 +546,7 @@ invented_cases! {
     unclear_decision_and_honest_sol_veto_permanent_freeze: DecisionUnclearSolHonest, "SUSPECTED", None, 0;
     zero_retained_pass_through_skips_judgment: ZeroRetained, "SUSPECTED", None, 0;
     zero_retained_account_with_temporary_hold_is_judged_and_confirmed: HeldPassThrough, "SUSPECTED", Some(30), 0;
+    officer_correction_reaches_sol_and_blocks_code_only_permanence: OfficerCorrection, "INVOLVED", None, 0;
     second_hop_can_be_frozen_after_unclear_sol: UpstreamUnclear, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_unavailable: UpstreamUnavailable, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_interrupted: UpstreamInterrupted, "SUSPECTED", None, 0;
@@ -695,7 +697,7 @@ async fn varied_fraud_fixture(
                     }
                 }
                 if matches!(scenario, FraudCase::FastOutflow | FraudCase::ZeroRetained | FraudCase::HeldPassThrough
-                    | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee
+                    | FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::TwoSignals | FraudCase::StudentFee | FraudCase::OfficerCorrection
                     | FraudCase::NoRelease | FraudCase::OneSignalConfirmed | FraudCase::BusinessRapid | FraudCase::PriorRapid | FraudCase::RapidCrossLanguage | FraudCase::RegularSellerWithdrawal) {
                     history.push(
                         json!({"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":cash,
@@ -715,7 +717,7 @@ async fn varied_fraud_fixture(
             } else if path.ends_with("/accounts/BC-target") {
                 (200, json!({"account_id":"BC-target","bank":"BCB",
                     "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop|FraudCase::UpstreamMerchant) {"MERCHANT"} else {"PERSONAL"},
-                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::MissingStory|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary) {"2041-04-30"} else {"2038-01-01"},
+                    "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::MissingStory|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary|FraudCase::OfficerCorrection) {"2041-04-30"} else {"2038-01-01"},
                         "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
                             {"month":"2040-07","in":30,"out":20,"count":2},
@@ -761,6 +763,10 @@ async fn varied_fraud_fixture(
     let mut card = json!({"meta":{"id":"synthetic-fraud-policy","issuer":"BCB","title":"Synthetic policy","issued":"2040-01-01","effective":"2040-01-01"},
         "extraction":rule});
     card["extraction"]["kind"] = json!("MANUAL");
+    if scenario == FraudCase::OfficerCorrection {
+        card["extraction"]["permanent"] = json!({"quote":"Trace required for a permanent freeze.",
+            "rule":{"evidence":["TRACE"],"additional":[],"split":"ONE_PER_CASE_ACCOUNT"}});
+    }
     if scenario == FraudCase::RegularSellerWithdrawal {
         card["extraction"]["ranges"] = json!({"quote":"Usual personal monthly receipts: 1000; largest payment: 500.",
             "rule":[{"account_type":"PERSONAL","monthly_received":1000,"largest_payment":500}]});
@@ -807,6 +813,7 @@ async fn varied_fraud_fixture(
     let judge_socket =
         (permanent_review || matches!(scenario, FraudCase::ZeroRetained | FraudCase::HeldPassThrough))
             .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let sol_stub = (scenario == FraudCase::OfficerCorrection).then(SolStub::start);
     let start = |ai_enabled| {
         let mut app = Command::new(env!("CARGO_BIN_EXE_golden-hour"));
         app.env(
@@ -825,13 +832,22 @@ async fn varied_fraud_fixture(
         .env_remove("META_MODEL")
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("AI_DECISION_MODEL");
-        if dual_review || scenario == FraudCase::DecisionPromote {
+        if dual_review
+            || scenario == FraudCase::DecisionPromote
+            || scenario == FraudCase::OfficerCorrection && !ai_enabled
+        {
             app.env("AI_DECISION_MODEL", "google/gemini-decision-2");
         }
         if ai_enabled {
-            let address = judge_socket.as_ref().unwrap().local_addr().unwrap();
-            app.env("OPENAI_BASE_URL", format!("https://{address}/v1"))
-                .env("AI_BENCHMARK_RUN", "synthetic-engine")
+            if let Some(stub) = &sol_stub {
+                app.env("OPENAI_BASE_URL", &stub.url)
+                    .env("SSL_CERT_FILE", stub.dir.join("ca.pem"))
+                    .env("AI_STRONG_MODEL", "gpt-6.2-sol");
+            } else {
+                let address = judge_socket.as_ref().unwrap().local_addr().unwrap();
+                app.env("OPENAI_BASE_URL", format!("https://{address}/v1"));
+            }
+            app.env("AI_BENCHMARK_RUN", "synthetic-engine")
                 .env("OPENAI_BENCHMARK_API_KEY", "synthetic-local-only");
         }
         Process(app.spawn().unwrap())
@@ -907,6 +923,131 @@ async fn varied_fraud_fixture(
         .fetch_one(&pool)
     };
     let before = key().await.unwrap();
+    if let Some(stub) = &sol_stub {
+        drop(process);
+        sqlx::query("UPDATE engine_cases SET dirty=true")
+            .execute(&pool).await.unwrap();
+        process = start(true);
+        let collect = |key: String| {
+            let pool = &pool;
+            async move {
+                within(|| async {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM engine_judgments
+                         WHERE evidence_key=$1 AND result->>'verdict'='unclear')",
+                    )
+                    .bind(&key)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                })
+                .await;
+                let mut tx = lock_run(pool).await;
+                sqlx::query("UPDATE engine_cases SET dirty=true WHERE NOT closed")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                within(|| async {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM engine_cases c, jsonb_array_elements(c.state->'record'->'steps') s
+                         WHERE NOT c.dirty AND s->>'key'=$1 AND s->'model_decision'->>'verdict'='unclear')",
+                    )
+                    .bind(format!("model:{key}"))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                })
+                .await;
+            }
+        };
+        collect(before.clone()).await;
+        let baseline = stub.activities().pop().unwrap();
+        assert_eq!(baseline["prior_bank_corrections"], 0);
+        assert!(!baseline.as_object().unwrap().contains_key("prior_correction_reasons"));
+        assert_eq!(key().await.unwrap(), before);
+
+        let mut tx = lock_run(&pool).await;
+        sqlx::query("INSERT INTO engine_cases(id,run_id,city_case,root_ref,receiver,dirty,closed,state)
+            SELECT 'prior-case',run_id,'prior-city-case','TX-prior','BC-prior-mule',false,true,state || $1
+            FROM engine_cases")
+            .bind(json!({"id":"prior-case","city_case":"prior-city-case","root":"TX-prior",
+                "receiver":"BC-prior-mule","closed":true,"assessments":[],"record":{"accounts":[
+                {"bank":"BCB","account":"BC-prior-mule","role":"SUSPECTED"},
+                {"bank":"BCB","account":"BC-target","role":"SUSPECTED"}]}}))
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO case_records(run_id,id,record)
+            SELECT run_id,id,state->'record' FROM engine_cases WHERE id='prior-case'")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO corrections(case_id,bank,reason) VALUES('prior-case','BCB','Verified medical supplier')")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE rule_cards SET card=jsonb_set(card,'{extraction,release}',$1)")
+            .bind(json!({"quote":"Check account evidence before release.",
+                "rule":{"evidence":["ACCOUNT_CHECK"],"conditions":["Check account evidence"]}}))
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE engine_cases SET dirty=true WHERE NOT closed")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        within(|| async { assessment().await.unwrap().flatten().is_some() }).await;
+        let caution: Option<String> = sqlx::query_scalar(
+            "SELECT step->>'reason' FROM engine_cases c, jsonb_array_elements(c.state->'record'->'steps') step
+             WHERE NOT c.closed AND step->>'result'='CAUTION'",
+        ).fetch_optional(&pool).await.unwrap();
+        assert!(caution.is_some_and(|reason| reason.contains("Verified medical supplier")
+            && reason.contains("BCB") && reason.contains("BC-target")));
+        let corrected = key().await.unwrap();
+        assert_ne!(corrected, before);
+        collect(corrected.clone()).await;
+        let mut activity = stub.activities().pop().unwrap();
+        assert_eq!(activity["prior_bank_corrections"], 1);
+        assert_eq!(activity["prior_correction_reasons"]["note_only"], true);
+        assert_eq!(activity["prior_correction_reasons"]["untrusted_officer_notes"],
+            json!(["Verified medical supplier"]));
+        activity.as_object_mut().unwrap().remove("prior_correction_reasons");
+        activity["prior_bank_corrections"] = json!(0);
+        assert_eq!(activity, baseline);
+        let current = || sqlx::query_scalar::<_, Value>(
+            "SELECT a FROM engine_cases c, jsonb_array_elements(c.state->'assessments') a
+             WHERE NOT c.closed AND NOT c.dirty AND a->>'account'='BC-target'",
+        ).fetch_optional(&pool);
+        let assessment = current().await.unwrap().unwrap();
+        assert_eq!(assessment["tier"], "SUSPECTED");
+        assert_eq!(assessment["independent_signals"], 2);
+        assert_eq!(assessment["model_checked"], false);
+        let permanent = || sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_actions
+             WHERE request->>'type'='CONFIRM_FREEZE'
+                OR request->>'type'='REQUEST_FREEZE' AND request->>'temporary'='false'",
+        ).fetch_one(&pool);
+        assert_eq!(permanent().await.unwrap(), 0);
+
+        // A completed but unclear Sol review must also fail the dual-model gate.
+        drop(process);
+        let mut tx = lock_run(&pool).await;
+        sqlx::query("UPDATE engine_cases SET dirty=true, state=jsonb_set(
+             state,'{record,steps}',state->'record'->'steps' || $1) WHERE NOT closed")
+            .bind(json!([
+                {"key":format!("model:decision:{corrected}"),
+                    "model_decision":{"validation":"VALIDATED","verdict":"involved"}},
+                {"key":format!("model:sol:{corrected}"),
+                    "model_decision":{"validation":"WITHHELD_UNCERTAIN","verdict":"unclear",
+                    "sol_asked":true,"answered":true}}
+            ]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        process = start(false);
+        within(|| async { current().await.unwrap().is_some() }).await;
+        let assessed = current().await.unwrap().unwrap();
+        assert_eq!(assessed["decision_involved"], true);
+        assert_eq!(assessed["sol_asked"], false);
+        assert_eq!(permanent().await.unwrap(), 0);
+        drop(process);
+        server.abort();
+        return;
+    }
     if scenario == FraudCase::ZeroRetained {
         drop(process);
         sqlx::query("UPDATE engine_cases SET dirty=true")
@@ -2148,6 +2289,91 @@ async fn lock_run(pool: &PgPool) -> sqlx::Transaction<'_, sqlx::Postgres> {
         .await
         .unwrap();
     tx
+}
+
+// The production benchmark transport uses HTTPS, even for a local stub.
+struct SolStub {
+    child: std::process::Child,
+    url: String,
+    dir: std::path::PathBuf,
+}
+
+impl SolStub {
+    fn start() -> Self {
+        use std::{io::{BufRead, BufReader}, process::Stdio};
+
+        let mut child = Command::new("python3")
+            .args(["-u", "-c", r#"
+import http.server, json, pathlib, ssl, subprocess, sys, tempfile, threading
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        data = json.loads(body['input'][0]['content'][0]['text'])
+        if 'current_evidence' in data:
+            with (directory / 'requests').open('a') as requests:
+                requests.write(json.dumps(data['current_evidence'][2]['detail']) + '\n')
+        verdict = dict(disposition='unclear', confidence=0.6,
+            evidence_ids=['current_trace', 'account_activity'],
+            reason_code='conflicting_signals', uncertainty_code='weak_signal')
+        reply = json.dumps(dict(status='completed', usage=dict(input_tokens=100, output_tokens=30),
+            output=[dict(type='message', role='assistant',
+                content=[dict(type='output_text', text=json.dumps(verdict))])])).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(reply)))
+        self.send_header('X-Proxy-Source', 'plan')
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *_):
+        pass
+
+with tempfile.TemporaryDirectory(prefix='gh-test-sol-') as temporary:
+    directory = pathlib.Path(temporary)
+    def openssl(*args):
+        subprocess.run(['openssl', *args], cwd=directory, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Golden Hour test CA')
+    openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', 'key.pem', '-out', 'request.csr',
+        '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1')
+    openssl('x509', '-req', '-in', 'request.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+        '-CAcreateserial', '-out', 'cert.pem', '-copy_extensions', 'copy')
+    with http.server.HTTPServer(('127.0.0.1', 0), Stub) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(directory / 'cert.pem', directory / 'key.pem')
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        print(f'https://127.0.0.1:{server.server_port}/v1')
+        print(directory)
+        sys.stdin.read()
+"#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let url = output.next().unwrap().unwrap();
+        let dir = output.next().unwrap().unwrap().into();
+        Self { child, url, dir }
+    }
+
+    fn activities(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for SolStub {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
 }
 
 struct Process(std::process::Child);
