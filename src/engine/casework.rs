@@ -190,11 +190,11 @@ impl Engine {
         case: &mut Case,
         clock: &Clock,
     ) -> Result<(), Error> {
+        case.next_judge_review = None;
         if case.intent == Intent::ReleaseRequest {
             return self.release(run, case, clock).await;
         }
         case.next_hold_review = fraud::next_review(case, clock.at);
-        case.next_judge_review = None;
         self.collect_judgments(run, case, clock).await?;
         if case.closed && case.root.is_none() {
             return case.save(run, false).await;

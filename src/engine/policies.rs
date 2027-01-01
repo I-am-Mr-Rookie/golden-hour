@@ -1294,7 +1294,7 @@ pub(super) async fn proof_for(
                     let non_blank: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM city_events WHERE run_id=$1
                          AND COALESCE(payload->'result'->>'evidence_id',payload->>'evidence_id')=$2
-                         AND length(btrim(COALESCE(payload->'result'->>'text',payload->>'text','')))>0)",
+                         AND COALESCE(payload->'result'->>'text',payload->>'text','') ~ '[^[:space:]]')",
                     )
                     .bind(run.id)
                     .bind(&entry.id)
