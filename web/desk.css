@@ -341,7 +341,8 @@ dialog{width:min(580px,92%);max-height:82dvh;background:#FFFFFF;color:var(--ink)
 dialog::backdrop{background:rgba(17,24,39,.48);animation:fadeIn .18s ease-out both}
 .dlg-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
 .dlg-head h2{margin-top:6px;font-size:17px}
-.dlg-head form{margin:0}
+.dlg-head form{margin:0;flex:none}
+.dlg-head form .soft-btn{white-space:nowrap}
 
 /* Transitions and Motion */
 @keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
