@@ -47,6 +47,9 @@ impl Engine {
              ORDER BY a.id LIMIT 12",
         ).bind(run.id).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for mut action in actions {
+            if clock.closing() {
+                break;
+            }
             let (case_state, dirty): (Value, bool) =
                 sqlx::query_as("SELECT state,dirty FROM engine_cases WHERE id=$1")
                     .bind(&action.case_id)
@@ -76,10 +79,7 @@ impl Engine {
                     .fetch_optional(&run.city.pool)
                     .await?;
             let fresh = state.as_deref().is_none_or(|state| state == "ready");
-            if fresh
-                && ((case.closed && kind != "CONFIRM_FREEZE")
-                    || (clock.end - clock.at).num_minutes() <= 2)
-            {
+            if fresh && case.closed && kind != "CONFIRM_FREEZE" {
                 self.abort_action(
                     run,
                     &action,
@@ -127,6 +127,9 @@ impl Engine {
                 .filter_map(Value::as_str)
                 .collect();
             let payload = to_city(request, &evidence)?;
+            if clock.ended_before_write(run).await? || clock.closing() {
+                break;
+            }
             let key = format!("action:{}:sent", action.id);
             let at = clock.at.to_rfc3339();
             match run.action(&intent, &case.city_case, &payload).await {

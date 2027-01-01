@@ -159,8 +159,13 @@ impl Engine {
     }
 
     pub(crate) async fn advance(&self, run: &CityRun, clock: &Clock) -> Result<(), Error> {
-        self.dispatch(run, clock).await?;
-        let near_end = (clock.end - clock.at).num_minutes() <= 2;
+        if clock.ended() {
+            return Ok(());
+        }
+        if !clock.closing() {
+            self.dispatch(run, clock).await?;
+        }
+        let near_end = clock.closing();
         let pending: Vec<Value> = sqlx::query_scalar(
             "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed AND EXISTS (
                  SELECT 1 FROM engine_actions a WHERE a.case_id=engine_cases.id AND request->>'type'='WATCH_ACCOUNT'
@@ -170,11 +175,16 @@ impl Engine {
              ))) ORDER BY NOT closed DESC, id LIMIT 8",
         ).bind(run.id).bind(near_end).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for raw in pending {
+            if clock.ended() {
+                break;
+            }
             let mut case = Case::decode(raw)?;
             if case.closed {
-                self.confirm(run, &mut case, clock).await?;
-                case.save(run, false).await?;
-            } else if near_end {
+                if !clock.closing() {
+                    self.confirm(run, &mut case, clock).await?;
+                    case.save(run, false).await?;
+                }
+            } else if clock.closing() {
                 self.finish(run, &mut case, clock).await?;
             } else if let Err(error) = self.investigate(run, &mut case, clock).await {
                 if matches!(error, Error::Storage) {
@@ -193,7 +203,10 @@ impl Engine {
                 case.save(run, false).await?;
             }
         }
-        self.dispatch(run, clock).await
+        if !clock.closing() {
+            self.dispatch(run, clock).await?;
+        }
+        Ok(())
     }
 }
 

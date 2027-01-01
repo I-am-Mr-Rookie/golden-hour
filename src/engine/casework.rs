@@ -46,14 +46,14 @@ impl Engine {
                 .fetch_optional(&run.city.pool)
                 .await?;
         if let Some(reply) = existing_reply {
-            return send_reply(run, n, id, &reply).await;
+            return send_reply(run, n, id, &reply, clock).await;
         }
         let mut claim = Claim {
             language: language(text),
             ..Claim::default()
         };
         let mut usage = None;
-        if let Some(ai) = self.ai.as_deref().filter(|_| !clock.ended) {
+        if let Some(ai) = self.ai.as_deref().filter(|_| !clock.closing()) {
             let pdf = if let Some(file) = message["attachments"]
                 .as_array()
                 .and_then(|files| files.first())
@@ -86,12 +86,12 @@ impl Engine {
             )
             .await;
             persist_reply(run, n, &reply.value, usage.as_ref(), reply.usage.as_ref()).await?;
-            return send_reply(run, n, id, &reply.value).await;
+            return send_reply(run, n, id, &reply.value, clock).await;
         }
         if matches!(claim.intent, Intent::Spam | Intent::GoodsDispute) {
             let reply = ai::caller_receipt(claim.language);
             persist_reply(run, n, &reply, usage.as_ref(), None).await?;
-            return send_reply(run, n, id, &reply).await;
+            return send_reply(run, n, id, &reply, clock).await;
         }
         let reference = message["transfer_ref"]
             .as_str()
@@ -120,7 +120,7 @@ impl Engine {
                 }
             }
         }
-        let city_case = if clock.ended {
+        let city_case = if clock.ended_before_write(run).await? {
             format!("unopened:{n}")
         } else if let Some(case) = &merged {
             reconcile_case(run, n, id, Some(&case.city_case)).await?
@@ -601,7 +601,7 @@ impl Engine {
         case: &mut Case,
         clock: &Clock,
     ) -> Result<(), Error> {
-        if case.closed || clock.ended {
+        if case.closed || clock.ended() {
             return Ok(());
         }
         let stolen = case.record["stolen"].as_i64().unwrap_or_default();
@@ -646,11 +646,7 @@ impl Engine {
                 Outcome::Rejected => "The report could not be verified as a theft.",
             };
             let mut report = bank_report.to_owned();
-            if let Some(ai) = self
-                .ai
-                .as_deref()
-                .filter(|_| (clock.end - clock.at).num_seconds() >= 90)
-            {
+            if let Some(ai) = self.ai.as_deref().filter(|_| !clock.closing()) {
                 let scope = run.id.to_string();
                 let budget = BudgetScope {
                     caller: &case.customer,
@@ -724,6 +720,9 @@ impl Engine {
             evidence: &evidence,
         };
         let intent = format!("close:{}", case.opened_n);
+        if clock.ended_before_write(run).await? {
+            return Ok(());
+        }
         match run.close_case(&intent, &case.city_case, &body).await {
             Ok(ack) if ack.case_id == case.city_case => (),
             Err(
@@ -1069,7 +1068,16 @@ async fn persist_reply(
     Ok(())
 }
 
-async fn send_reply(run: &CityRun, n: i64, id: &str, reply: &str) -> Result<(), Error> {
+async fn send_reply(
+    run: &CityRun,
+    n: i64,
+    id: &str,
+    reply: &str,
+    clock: &Clock,
+) -> Result<(), Error> {
+    if clock.ended_before_write(run).await? {
+        return Ok(());
+    }
     match run.reply(&format!("reply:{n}"), id, reply).await {
         Ok(_)
         | Err(Error::Rejected {

@@ -215,6 +215,130 @@ async fn ordered_duplicate_events_open_one_case_and_close_after_restart(pool: Pg
     server.abort();
 }
 
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn late_replay_uses_independent_city_clocks_and_restart_does_not_act_after_end(pool: PgPool) {
+    #[derive(Default)]
+    struct Activity {
+        reads: AtomicUsize,
+        opened: AtomicUsize,
+        actions: AtomicUsize,
+        closed: AtomicUsize,
+    }
+    let activity = Arc::new([Activity::default(), Activity::default()]);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captures = (activity.clone(), stopped.clone());
+    let fixture = Router::new().fallback(move |request: Request| {
+        let (activity, stopped) = captures.clone();
+        async move {
+            let path = request.uri().path();
+            let (id, calls, at) = if path.contains("/late-one") {
+                ("late-one", &activity[0], "2040-05-01T10:58:00Z")
+            } else {
+                ("late-two", &activity[1], "2040-05-01T10:55:43Z")
+            };
+            let ended = stopped.load(Ordering::SeqCst);
+            let response = if path.ends_with("/inbox") {
+                if request.uri().query() == Some("after=0") {
+                    json!({"events":[{"run_id":id,"n":1,"kind":"RUN_STARTED","at":"2040-05-01T10:00:00Z",
+                        "starts_at":"2040-05-01T10:00:00Z","ends_at":"2040-05-01T11:00:00Z","seconds_per_minute":9.0}]})
+                } else {
+                    json!({"events":[]})
+                }
+            } else if path.ends_with("/cases") {
+                calls.opened.fetch_add(1, Ordering::SeqCst);
+                json!({"case_id":"late-case"})
+            } else if path.ends_with("/actions") {
+                let number = calls.actions.fetch_add(1, Ordering::SeqCst);
+                json!({"action_id":format!("late-action-{number}"),"ready_at":"2040-05-01T11:00:00Z"})
+            } else if path.ends_with("/close") {
+                calls.closed.fetch_add(1, Ordering::SeqCst);
+                json!({"case_id":"late-case","outcome":"REJECTED"})
+            } else {
+                calls.reads.fetch_add(1, Ordering::SeqCst);
+                json!({"run_id":id,"status":if ended {"ENDED"} else {"RUNNING"},"at":at,
+                    "ends_at":"2040-05-01T11:00:00Z","messages":[],"cases":[]})
+            };
+            (axum::http::StatusCode::OK, Json(response))
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture_url = format!("http://{}", socket.local_addr().unwrap());
+    let fixture_server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
+    sqlx::query("INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready) VALUES(true,$1,$2,repeat('0',64),true)")
+        .bind(&fixture_url).bind("late-clock").execute(&pool).await.unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let start = || {
+        Process(
+            Command::new(env!("CARGO_BIN_EXE_golden-hour"))
+                .env(
+                    "DATABASE_URL",
+                    pool.connect_options().to_url_lossy().as_str(),
+                )
+                .env("CITY_URL", &fixture_url)
+                .env("CITY_KEY", "synthetic-local-only")
+                .env("CITY_INSTANCE", "late-clock")
+                .env("PORT", port.to_string())
+                .env_remove("OPENAI_API_KEY")
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let client = reqwest::Client::new();
+    let send = |id: &'static str, n: i64| {
+        client
+            .post(format!("http://127.0.0.1:{port}/events"))
+            .bearer_auth("synthetic-local-only")
+            .json(&json!({"run_id":id,"n":n,"kind":"MESSAGE",
+            "id":format!("{id}-{n}"),"bank":"DOEL","at":"2040-05-01T10:01:00Z","transfer_ref":null,
+            "customer":{"id":"late-caller","name":"Synthetic caller","accounts":[]},
+            "text":"Please check a transfer.","attachments":[]}))
+            .send()
+    };
+    let process = start();
+    within(|| async {
+        send("late-one", 2)
+            .await
+            .is_ok_and(|res| res.status().is_success())
+    })
+    .await;
+    assert!(send("late-two", 2).await.unwrap().status().is_success());
+    within(|| async {
+        activity
+            .iter()
+            .all(|run| run.closed.load(Ordering::SeqCst) == 1)
+    })
+    .await;
+    assert_eq!(activity[0].actions.load(Ordering::SeqCst), 0);
+    assert!(activity[1].actions.load(Ordering::SeqCst) > 0);
+    assert!(
+        activity
+            .iter()
+            .all(|run| run.reads.load(Ordering::SeqCst) == 1)
+    );
+    drop(process);
+
+    stopped.store(true, Ordering::SeqCst);
+    let process = start();
+    within(|| async {
+        send("late-two", 3)
+            .await
+            .is_ok_and(|res| res.status().is_success())
+    })
+    .await;
+    within(|| async {
+        sqlx::query_scalar::<_,bool>("SELECT COALESCE(bool_and(e.processed_at IS NOT NULL),false)
+            FROM city_events e JOIN city_runs r ON r.id=e.run_id WHERE r.external_run_id='late-two' AND e.n=3")
+            .fetch_one(&pool).await.unwrap()
+    }).await;
+    assert_eq!(activity[1].opened.load(Ordering::SeqCst), 1);
+    assert!(activity[1].reads.load(Ordering::SeqCst) >= 2);
+    drop(process);
+    fixture_server.abort();
+}
+
 struct Process(std::process::Child);
 impl Drop for Process {
     fn drop(&mut self) {
