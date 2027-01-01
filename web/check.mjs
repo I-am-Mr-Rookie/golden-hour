@@ -43,6 +43,8 @@ try {
     if(path==='/api/banks')return ok({banks:[{...bank,id:8,status}]})
     if(path==='/api/banks/8'){status=data.status;return ok({status})}
     if(path==='/api/cases')return ok({cases:empty?[]:[record,other],total_cost_usd:0.0007,failures:[{case_id:record.id,kind:'Retry',result:'Failed'}]})
+    if(path==='/api/event-failures')return ok({failures:[]})
+    if(path==='/api/ai/status')return ok({enabled:true,primary:{provider:'openai',mode:'official',small_model:'demo-small',strong_model:null},backup:null})
     if(path==='/api/cases/Review')return ok(record)
     if(path==='/api/cases/Related')return ok(other)
     if(path==='/api/cases/Review/corrections'){record.corrections.push({...data,bank:bank.bank});return ok(data)}
