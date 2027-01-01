@@ -9,9 +9,9 @@ Design and test the case desk locally without the Rust backend, database, API ke
 ## Start from a fresh clone
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/I-am-Mr-Rookie/golden-hour
 cd golden-hour
-git checkout -b web/tonmoy
+git checkout -b web/tonmoy origin/web/demo
 cd web
 npm ci
 npm run demo
