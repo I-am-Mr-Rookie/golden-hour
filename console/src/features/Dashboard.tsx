@@ -68,6 +68,15 @@ const OFFICER_TABS: Tab[] = [
   "documents",
 ];
 
+const TAB_TITLES: Record<Tab, string> = {
+  dashboard: "Dashboard",
+  cases: "Cases",
+  banks: "Bank Access",
+  failures: "Failures",
+  notices: "Notices",
+  documents: "Documents",
+};
+
 function readHash(isAdmin: boolean): { tab: Tab; caseId: string | null } {
   const allowed = isAdmin ? ADMIN_TABS : OFFICER_TABS;
   const raw = location.hash.replace(/^#\/?/, "");
@@ -181,6 +190,14 @@ export function Dashboard({
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, [isAdmin]);
+
+  useEffect(() => {
+    const pageName =
+      tab === "cases" && (selectedCase?.id || activeCaseId)
+        ? `Case ${selectedCase?.id || activeCaseId}`
+        : TAB_TITLES[tab];
+    document.title = `${pageName} | Golden Hour`;
+  }, [tab, selectedCase?.id, activeCaseId]);
 
   useEffect(() => {
     if (!activeCaseId) return;

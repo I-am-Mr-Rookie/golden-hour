@@ -225,6 +225,16 @@ function Session() {
     };
   }, []);
   useEffect(() => {
+    if (account === undefined) {
+      document.title = "Golden Hour";
+    } else if (account === null) {
+      document.title = "Sign in | Golden Hour";
+    } else if (account.status === "pending") {
+      document.title = "Approval pending | Golden Hour";
+    }
+  }, [account]);
+
+  useEffect(() => {
     if (!account || leaving) return;
     const timer = setInterval(() => {
       if (!document.hidden) void refresh();
