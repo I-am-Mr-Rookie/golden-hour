@@ -1,8 +1,7 @@
 use super::{AssessmentTier, Case, Engine, actions::queue, fraud, string};
 use crate::{
-    ai::{AiClient, BudgetScope},
     city::{Account, AccountView, CityRun, Document, DocumentQuery, Error, RunStatus},
-    rules::{self, Cache, EffectiveRules, Evidence, Rejection},
+    rules::{self, Cache, EffectiveRules, Evidence, Rejection, RuleBook},
     runtime::{Clock, parse_time},
 };
 use chrono::{DateTime, FixedOffset, NaiveDate};
@@ -10,7 +9,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 #[derive(Clone)]
-pub(crate) struct Policies(Cache);
+pub(crate) struct Policies(pub(super) Cache);
 
 impl Policies {
     pub(crate) fn new(pool: PgPool) -> Self {
@@ -24,17 +23,51 @@ impl Policies {
         at: DateTime<FixedOffset>,
     ) -> Result<EffectiveRules, Error> {
         let scope = run.id.to_string();
+        let (mut book, unseen) = self.book(run, bank, i64::MAX).await?;
+        if unseen {
+            return Ok(EffectiveRules {
+                blocked: true,
+                ..Default::default()
+            });
+        }
+        self.0
+            .load_basis_feedback(run.id, &mut book)
+            .await
+            .map_err(rule_error)?;
+        Ok(book.at(&scope, bank, at))
+    }
+
+    pub(super) async fn book(
+        &self,
+        run: &CityRun,
+        bank: &str,
+        before: i64,
+    ) -> Result<(RuleBook, bool), Error> {
+        let scope = run.id.to_string();
         let mut book = self.0.base_book().await.map_err(rule_error)?;
-        let changes: Vec<Value> = sqlx::query_scalar(
-            "SELECT e.payload FROM city_events e JOIN city_runs r ON r.id=e.run_id WHERE e.run_id=$1
-             AND e.kind='RULE_CHANGE' AND e.n<=r.replay_cursor AND e.payload->>'bank'=$2 ORDER BY e.n",
-        ).bind(run.id).bind(bank).fetch_all(&run.city.pool).await?;
-        for change in changes {
+        // One snapshot prevents a cursor advance between checking for and loading a withdrawal.
+        let changes: Vec<(Value, bool, bool)> = sqlx::query_as(
+            "SELECT e.payload, COALESCE(j.status='ready', false), e.n>r.replay_cursor
+             FROM city_events e JOIN city_runs r ON r.id=e.run_id
+             LEFT JOIN engine_rule_reads j USING (run_id,n)
+             WHERE e.run_id=$1 AND e.kind='RULE_CHANGE'
+               AND e.payload->>'bank'=$2 AND e.n<$3 ORDER BY e.n",
+        )
+        .bind(run.id)
+        .bind(bank)
+        .bind(before)
+        .fetch_all(&run.city.pool)
+        .await?;
+        let unseen = changes.iter().any(|(_, _, ahead)| *ahead);
+        for (change, ready, ahead) in changes {
+            if ahead {
+                continue;
+            }
             let document: rules::Document = serde_json::from_value(change["document"].clone())
                 .map_err(|_| Error::InvalidResponse)?;
-            let card = if document.body.is_some() {
+            let card = if ready {
                 self.0
-                    .load(Some(&scope), &document, None)
+                    .load_run_card(&scope, &document)
                     .await
                     .map_err(rule_error)?
             } else {
@@ -50,11 +83,7 @@ impl Policies {
             )
             .map_err(rule_error)?;
         }
-        self.0
-            .load_basis_feedback(run.id, &mut book)
-            .await
-            .map_err(rule_error)?;
-        Ok(book.at(&scope, bank, at))
+        Ok((book, unseen))
     }
 
     pub(super) async fn question_documents(
@@ -78,53 +107,6 @@ impl Policies {
             effective.extend(effective_question_documents(&documents, &approved, at));
         }
         Ok(effective)
-    }
-
-    pub(super) async fn change(
-        &self,
-        run: &CityRun,
-        n: i64,
-        event: &Value,
-        ai: Option<&AiClient>,
-    ) -> Result<(), Error> {
-        let scope = run.id.to_string();
-        let document: rules::Document = serde_json::from_value(event["document"].clone())
-            .map_err(|_| Error::InvalidResponse)?;
-        if document.issuer != string(event, "bank")? || document.body.is_none() {
-            return Ok(());
-        }
-        if self
-            .0
-            .load(Some(&scope), &document, None)
-            .await
-            .map_err(rule_error)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        if let Some(ai) = ai {
-            let caller = format!("rules:{}", document.id);
-            if let Ok((card, usage)) = rules::extract(
-                ai,
-                BudgetScope {
-                    caller: &caller,
-                    run: &scope,
-                },
-                &document,
-                None,
-                None,
-            )
-            .await
-            {
-                sqlx::query("INSERT INTO engine_rule_usage(run_id,n,usage) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-                    .bind(run.id).bind(n).bind(json!(usage)).execute(&run.city.pool).await?;
-                self.0
-                    .store(Some(&scope), &document, None, &card)
-                    .await
-                    .map_err(rule_error)?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) async fn rejection(
@@ -506,8 +488,26 @@ impl Engine {
         case: &mut Case,
         clock: &Clock,
     ) -> Result<(), Error> {
+        self.confirm_matching(run, case, clock, None).await
+    }
+
+    pub(super) async fn confirm_matching(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        clock: &Clock,
+        review: Option<(&str, &[Value])>,
+    ) -> Result<(), Error> {
+        let Some(freezes) = case.record["freezes"].as_array() else {
+            return Ok(());
+        };
         let mut reviews = Vec::new();
-        for row in case.record["freezes"].as_array().into_iter().flatten() {
+        for row in freezes {
+            if review.is_some_and(|(bank, ids)| {
+                row["bank"] != bank || row["status"] != "UNDER_REVIEW" || !ids.contains(&row["id"])
+            }) {
+                continue;
+            }
             if !(row["status"] == "UNDER_REVIEW"
                 || (row["status"] == "ACTIVE" && row["kind"] == "TEMPORARY"))
             {
@@ -611,11 +611,7 @@ impl Engine {
                 continue;
             }
             if real.kind == "TEMPORARY"
-                && fraud::credible_expiry(
-                    row,
-                    rules.temporary.as_ref().and_then(|temp| temp.rule.minutes),
-                )
-                .is_none_or(|expiry| expiry <= clock.at)
+                && !self.confirmation_window(run, bank, row, clock.at).await?
             {
                 reviews.push((
                     id,
@@ -671,6 +667,29 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    async fn confirmation_window(
+        &self,
+        run: &CityRun,
+        bank: &str,
+        freeze: &Value,
+        dispatch: DateTime<FixedOffset>,
+    ) -> Result<bool, Error> {
+        let started = parse_time(string(freeze, "at")?)?;
+        // A new policy cannot give an existing temporary freeze a longer life.
+        let original =
+            self.policies
+                .book(run, bank, i64::MAX)
+                .await?
+                .0
+                .at(&run.id.to_string(), bank, started);
+        let original_minutes = original
+            .temporary
+            .filter(|rule| freeze["basis"] == rule.basis)
+            .and_then(|rule| rule.rule.minutes);
+        let expires = fraud::credible_expiry(freeze, original_minutes);
+        Ok(expires.is_some_and(|expiry| (expiry - dispatch).num_seconds() > 180))
     }
 
     pub(super) async fn authorize_dispatch(
@@ -844,15 +863,7 @@ impl Engine {
                     });
                 if history.account_id != account_id
                     || fraud::earlier_deal(case, bank, account_id, &history)
-                    || local.is_none_or(|row| {
-                        !fraud::same_hold(row, &account, &freeze)
-                            || freeze.kind == "TEMPORARY"
-                                && fraud::credible_expiry(
-                                    row,
-                                    rules.temporary.as_ref().and_then(|temp| temp.rule.minutes),
-                                )
-                                .is_none_or(|expiry| expiry <= at.max(clock.at))
-                    })
+                    || local.is_none_or(|row| !fraud::same_hold(row, &account, &freeze))
                     || freeze.freeze_id != id
                     || basis != Some(rule.basis.as_str())
                     || freeze.amount != amount
@@ -860,6 +871,15 @@ impl Engine {
                     || !matches!(freeze.status.as_str(), "ACTIVE" | "UNDER_REVIEW")
                 {
                     return Ok(false);
+                }
+                if freeze.kind == "TEMPORARY" {
+                    let Some(row) = local else { return Ok(false) };
+                    if !self
+                        .confirmation_window(run, bank, row, at.max(clock.at))
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                 }
                 rule.rule.requirements(amount)
             }

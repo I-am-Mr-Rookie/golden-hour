@@ -345,6 +345,20 @@ impl Engine {
                     Some("TEMPORARY") => "TEMPORARY",
                     _ => "UNKNOWN",
                 };
+                // A case may learn the freeze ID only after the withdrawal event was applied.
+                let review: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM city_events e JOIN city_runs r ON r.id=e.run_id
+                     WHERE e.run_id=$1 AND e.kind='RULE_CHANGE' AND e.n<=r.replay_cursor
+                       AND e.payload->>'bank'=$2 AND e.payload->>'withdrawn'=$3
+                       AND e.payload->'freezes_under_review' ? $4)",
+                )
+                .bind(run.id)
+                .bind(&action.bank)
+                .bind(action.request["basis"].as_str())
+                .bind(freeze)
+                .fetch_one(&run.city.pool)
+                .await?;
+                let freeze_status = if review { "UNDER_REVIEW" } else { "ACTIVE" };
                 let freezes = case.record["freezes"]
                     .as_array_mut()
                     .expect("case projection shape");
@@ -364,10 +378,16 @@ impl Engine {
                     if row["status"] == "ACTIVE" && row["expires_at"].is_null() {
                         row["expires_at"] = json!(expiry);
                     }
+                    if review
+                        && row["status"] == "ACTIVE"
+                        && row["basis"] == action.request["basis"]
+                    {
+                        row["status"] = json!(freeze_status);
+                    }
                 } else {
                     freezes.push(json!({"id":freeze,"account":action.request["account_id"],"bank":action.bank,
                         "amount":action.request["amount"],"basis":action.request["basis"],"kind":actual_kind,
-                        "status":"ACTIVE","at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"],
+                        "status":freeze_status,"at":accepted,"expires_at":expiry,"rule_minutes":action.request["rule_minutes"],
                         "observed_seconds":action.request["observed_seconds"],
                         "accepted_time_verified":stamped.is_some() || poll_started_at.is_none()}));
                 }

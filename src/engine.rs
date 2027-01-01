@@ -3,6 +3,7 @@ mod casework;
 mod fraud;
 mod judgments;
 mod policies;
+mod rule_change;
 
 use crate::{
     ai::{AiClient, Language, Usage},
@@ -123,9 +124,6 @@ impl Engine {
                 }
             }
             "RULE_CHANGE" => {
-                self.policies
-                    .change(run, n, event, self.ai.as_deref())
-                    .await?;
                 let bank = string(event, "bank")?;
                 for mut case in cases(run, false).await? {
                     if case.record["banks"]
@@ -140,7 +138,9 @@ impl Engine {
                         .flatten()
                         .filter_map(Value::as_str)
                     {
-                        case.mark_freeze(freeze, "UNDER_REVIEW");
+                        if case.freeze_bank(freeze) == bank {
+                            case.mark_freeze(freeze, "UNDER_REVIEW");
+                        }
                     }
                     case.step(
                         &format!("event:{n}"),
@@ -148,12 +148,19 @@ impl Engine {
                         bank,
                         "RULE_CHANGE",
                         "The bank changed its rule",
-                        "RECHECK",
-                        "Further requests must use the rules now in force.",
+                        "HELD",
+                        "The old basis is withdrawn. The replacement is being checked.",
                         None,
                     );
                     case.save(run, true).await?;
                 }
+                sqlx::query(
+                    "INSERT INTO engine_rule_reads(run_id,n) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                )
+                .bind(run.id)
+                .bind(n)
+                .execute(&run.city.pool)
+                .await?;
             }
             "RUN_ENDED" => {
                 for mut case in cases(run, true).await? {

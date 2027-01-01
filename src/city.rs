@@ -386,6 +386,21 @@ impl CityRun {
             .await
     }
 
+    /// Only the documented base or same-run file path can carry the City bearer key.
+    pub(crate) async fn rule_attachment(&self, id: &str, supplied: &str) -> Result<Vec<u8>, Error> {
+        let url = self.rule_attachment_url(id, supplied)?;
+        self.city.download(&self.scope, url).await
+    }
+
+    fn rule_attachment_url(&self, id: &str, supplied: &str) -> Result<Url, Error> {
+        let base = self.city.url(["documents", id, "file"])?;
+        let local = self.url(&["files", id])?;
+        [base, local]
+            .into_iter()
+            .find(|url| url.path() == supplied)
+            .ok_or(Error::InvalidPath)
+    }
+
     pub async fn inbox(&self, after: i64) -> Result<Vec<Value>, Error> {
         #[derive(Deserialize)]
         struct Inbox {
