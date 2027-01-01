@@ -120,6 +120,34 @@ impl Cache {
         Ok(Some(saved.into_card()))
     }
 
+    /// Reopen a run's approved card using the trusted journal envelope, without re-fetching its PDF.
+    pub async fn load_run_card(
+        &self,
+        run: &str,
+        doc: &Document,
+    ) -> Result<Option<RuleCard>, RuleError> {
+        if doc.body.is_some() {
+            return self.load(Some(run), doc, None).await;
+        }
+        let meta = doc.metadata()?;
+        let mut rows = sqlx::query_scalar::<_, Json<StoredCard>>(
+            "SELECT card FROM rule_cards WHERE scope=$1 AND issuer=$2 AND document_id=$3
+             AND cache_version=$4 LIMIT 2",
+        )
+        .bind(scope(Some(run))?)
+        .bind(&meta.issuer)
+        .bind(&meta.id)
+        .bind(CACHE_SCHEMA)
+        .fetch_all(&self.0)
+        .await
+        .map_err(|_| RuleError::Database)?;
+        match rows.pop() {
+            None => Ok(None),
+            Some(Json(row)) if rows.is_empty() && row.meta == meta => Ok(Some(row.into_card())),
+            Some(_) => Err(RuleError::Document),
+        }
+    }
+
     pub async fn store(
         &self,
         run: Option<&str>,
@@ -312,8 +340,18 @@ mod tests {
                 .load(Some("12"), &pdf_doc, Some(fixture_pdf))
                 .await
                 .unwrap(),
-            Some(pdf_card)
+            Some(pdf_card.clone())
         );
+        assert_eq!(
+            cache.load_run_card("12", &pdf_doc).await.unwrap(),
+            Some(pdf_card.clone())
+        );
+        assert!(cache.load_run_card("13", &pdf_doc).await.unwrap().is_none());
+        let mismatched = Document {
+            title: "Changed synthetic title".into(),
+            ..pdf_doc.clone()
+        };
+        assert!(cache.load_run_card("12", &mismatched).await.is_err());
         assert!(
             cache
                 .load(Some("12"), &pdf_doc, Some(b"%PDF-synthetic-changed"))
@@ -328,6 +366,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        cache
+            .store(
+                Some("12"),
+                &pdf_doc,
+                Some(b"%PDF-competing-source"),
+                &pdf_card,
+            )
+            .await
+            .unwrap();
+        assert!(cache.load_run_card("12", &pdf_doc).await.is_err());
 
         cache
             .record_rejection(12, "BCB", "Z-M1", "intent-local", Rejection::Basis)

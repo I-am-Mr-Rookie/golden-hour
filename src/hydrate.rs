@@ -396,7 +396,17 @@ async fn paid_draft(
         source.pdf.as_ref().map(|_| source.verified.as_str()),
     )
     .await
-    .map_err(|_| "paid draft failed or billing uncertain; no automatic retry")?;
+    .map_err(|error| {
+        let usage = error.usage();
+        eprintln!(
+            "hydrate stage_failed reason={} accounted_microusd={} usage_reported={} estimated={}",
+            error.reason(),
+            usage.map_or(0, |usage| usage.cost_microusd),
+            usage.is_some(),
+            usage.is_some_and(|usage| usage.estimated),
+        );
+        "paid draft failed; supply a reviewed offline extraction, no automatic retry"
+    })?;
     sqlx::query(
         "UPDATE hydration_attempts SET extraction=$2, cost_microusd=$3 WHERE source_hash=$1",
     )
@@ -405,7 +415,7 @@ async fn paid_draft(
     .bind(usage.cost_microusd)
     .execute(pool)
     .await
-    .map_err(|_| DATABASE)?;
+    .map_err(|_| "paid draft could not be saved; supply a reviewed offline extraction, no automatic retry")?;
     Ok((card, Some(usage.cost_microusd)))
 }
 

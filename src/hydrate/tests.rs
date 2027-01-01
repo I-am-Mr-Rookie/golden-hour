@@ -80,6 +80,8 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
         .run(&pool)
         .await
         .expect("run fixture migrations");
+    let ledger = "SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY kind, bucket, subject), '[]'::jsonb) FROM ai_spend s";
+    let spend_after_migrations: Value = sqlx::query_scalar(ledger).fetch_one(&pool).await.unwrap();
     let city = |label: &str| {
         CityClient::new(
             pool.clone(),
@@ -251,7 +253,8 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
         row_count(&pool, "SELECT count(*) FROM hydration_attempts").await,
         2
     );
-    assert_eq!(row_count(&pool, "SELECT count(*) FROM ai_spend").await, 0);
+    let spend_after_hydration: Value = sqlx::query_scalar(ledger).fetch_one(&pool).await.unwrap();
+    assert_eq!(spend_after_hydration, spend_after_migrations);
 }
 
 async fn row_count(pool: &PgPool, query: &'static str) -> i64 {
