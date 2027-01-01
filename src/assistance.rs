@@ -66,6 +66,23 @@ pub fn release_decision(input: ReleaseInput<'_>) -> ReleaseDecision {
     release_check(input).0
 }
 
+fn freeze_matches_account(freeze: &Freeze, account_id: &str, freezes: &[Freeze]) -> bool {
+    let mut listed = freezes.iter().filter(|f| f.freeze_id == freeze.freeze_id);
+    !account_id.is_empty()
+        && !freeze.freeze_id.is_empty()
+        && freeze.account_id == account_id
+        && freeze.amount > 0
+        && live(freeze)
+        && listed.next().is_some_and(|f| {
+            f.account_id == freeze.account_id
+                && f.amount == freeze.amount
+                && f.kind == freeze.kind
+                && f.basis == freeze.basis
+                && f.status == freeze.status
+        })
+        && listed.next().is_none()
+}
+
 // Reasons are internal only. Use the same caller reply for every refusal.
 pub fn release_check(input: ReleaseInput<'_>) -> (ReleaseDecision, ReleaseReason) {
     use ReleaseDecision::*;
@@ -80,22 +97,9 @@ pub fn release_check(input: ReleaseInput<'_>) -> (ReleaseDecision, ReleaseReason
         return (Refuse, RecordDisagreement);
     };
     let freeze = input.freeze;
-    let mut listed = freezes.iter().filter(|f| f.freeze_id == freeze.freeze_id);
     if input.customer_id.is_empty()
         || customer_id.is_empty()
-        || input.account.account_id.is_empty()
-        || freeze.freeze_id.is_empty()
-        || freeze.account_id != input.account.account_id
-        || freeze.amount <= 0
-        || !live(freeze)
-        || !listed.next().is_some_and(|f| {
-            f.account_id == freeze.account_id
-                && f.amount == freeze.amount
-                && f.kind == freeze.kind
-                && f.basis == freeze.basis
-                && f.status == freeze.status
-        })
-        || listed.next().is_some()
+        || !freeze_matches_account(freeze, &input.account.account_id, freezes)
     {
         return (Refuse, RecordDisagreement);
     }

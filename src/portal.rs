@@ -11,7 +11,7 @@ use axum::{
         DefaultBodyLimit, Path, Request, State,
         rejection::{JsonRejection, PathRejection},
     },
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
@@ -21,6 +21,7 @@ use sqlx::PgPool;
 
 pub use auth::bootstrap;
 #[cfg(test)]
+#[allow(unused_imports, reason = "used in tests/portal.rs")]
 pub(crate) use auth::seed_user;
 pub use records::store_documents;
 
@@ -97,19 +98,22 @@ fn configured_origin(origin: &str) -> bool {
         .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin)
 }
 
+fn origin_allowed(headers: &HeaderMap, origins: &[String]) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    values.next().is_some_and(|value| {
+        origins
+            .iter()
+            .any(|origin| value.as_bytes() == origin.as_bytes())
+    }) && values.next().is_none()
+        && headers
+            .get_all("sec-fetch-site")
+            .iter()
+            .all(|value| value.as_bytes() == b"same-origin")
+}
+
 async fn protect(State(origins): State<Arc<[String]>>, req: Request, next: Next) -> Response {
-    let mut header_values = req.headers().get_all(header::ORIGIN).iter();
     let mut response = if matches!(*req.method(), Method::GET | Method::HEAD)
-        || (header_values.next().is_some_and(|value| {
-            origins
-                .iter()
-                .any(|origin| value.as_bytes() == origin.as_bytes())
-        }) && header_values.next().is_none()
-            && req
-                .headers()
-                .get_all("sec-fetch-site")
-                .iter()
-                .all(|value| value.as_bytes() == b"same-origin"))
+        || origin_allowed(req.headers(), &origins)
     {
         next.run(req).await
     } else {
