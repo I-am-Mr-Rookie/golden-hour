@@ -38,7 +38,8 @@ pub(super) async fn cases(mut session: Session) -> Api<Value> {
             if scope.is_none() {
                 failures.extend(items(&view, "steps").filter_map(|step| {
                     let result = step.get("result")?.as_str()?;
-                    if matches!(result, "FAILED" | "ERROR" | "REJECTED") {
+                    let kind = step.get("kind").and_then(Value::as_str);
+                    if matches!(result, "FAILED" | "ERROR" | "REJECTED") && kind != Some("CLOSE") {
                         let mut failure = fields(step, &["bank", "at", "kind", "result"]);
                         failure.insert("case_id".into(), json!(row.id));
                         Some(failure)

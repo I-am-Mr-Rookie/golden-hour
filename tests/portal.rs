@@ -323,6 +323,11 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO engine_failures (run_id,n,kind) VALUES ($1,2,'RULE_CHANGE')")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .unwrap();
     let failures = "/api/event-failures";
     anonymous
         .status(Code::UNAUTHORIZED, "GET", failures, Value::Null)
@@ -332,7 +337,10 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
         .await;
     assert_eq!(
         admin.payload("GET", failures, Value::Null).await,
-        json!({"failures":[{"run_id":run,"n":1,"kind":"RULE_CHANGE","reason":"UNREADABLE_PAYLOAD"}]})
+        json!({"failures":[
+            {"run_id":run,"n":2,"kind":"RULE_CHANGE","reason":"ENGINE_PROCESSING_FAILED"},
+            {"run_id":run,"n":1,"kind":"RULE_CHANGE","reason":"UNREADABLE_PAYLOAD"}
+        ]})
     );
     let record = json!({
         "id":shared,"run":"temporary-fixture","status":"OPEN","stolen":42,"frozen":12,
@@ -340,7 +348,11 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
         "callers":[{"bank":"DOEL","name":"Synthetic reporter","message":"Synthetic report","at":"08:00"},{"bank":"OHB","name":tag,"message":tag,"at":"08:01"}],
         "talk":[{"bank":"DOEL","from":"CALLER","text":"Synthetic report","at":"08:00","evidence":["local-proof"]},{"bank":"OHB","from":"US","text":tag,"at":"08:02","evidence":[tag]}],
         "accounts":[{"bank":"DOEL","account":"own-endpoint","role":"CALLER","why":["Verified owner"],"evidence":["local-proof"],"frozen":0},{"bank":"OHB","account":tag,"role":"SUSPECTED","why":[tag],"evidence":[tag],"frozen":12}],
-        "steps":[{"bank":"DOEL","title":"Own step","input_tokens":5,"output_tokens":2,"cached_tokens":1,"estimated":true,"cost_usd":0.1,"repeat_count":3,"evidence":["synthetic-evidence",{"private":tag}]},{"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED","title":tag,"reason":tag,"cost_usd":0.4,"repeat_count":tag}],
+        "steps":[
+            {"bank":"DOEL","title":"Own step","input_tokens":5,"output_tokens":2,"cached_tokens":1,"estimated":true,"cost_usd":0.1,"repeat_count":3,"evidence":["synthetic-evidence",{"private":tag}]},
+            {"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED","title":tag,"reason":tag,"cost_usd":0.4,"repeat_count":tag},
+            {"bank":"DOEL","at":"08:04","kind":"CLOSE","result":"REJECTED"}
+        ],
         "money":[{"from_bank":"DOEL","to_bank":"OHB","from":"own-endpoint","to":tag,"amount":42,"at":"08:00","ref":tag}],
         "freezes":[{"bank":"OHB","account":tag,"id":tag,"amount":12,"status":"ACTIVE","basis":tag}],
         "unrecognized":tag
@@ -440,8 +452,8 @@ async fn approval_suspension_scoping_and_notice_changes_survive_across_requests(
     assert_eq!(admin_case["corrections"][0]["reason"], "fixture correction");
     let admin_cases = admin.payload("GET", "/api/cases", Value::Null).await;
     assert_eq!(
-        admin_cases["failures"][0],
-        json!({"case_id":shared,"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED"})
+        admin_cases["failures"],
+        json!([{"case_id":shared,"bank":"OHB","at":"08:03","kind":"FREEZE","result":"REJECTED"}])
     );
 
     let local_doc = format!("{fixture}-bank-doc");

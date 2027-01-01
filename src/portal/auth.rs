@@ -364,9 +364,12 @@ pub(super) async fn banks(mut session: Session) -> Api<Value> {
 pub(super) async fn event_failures(mut session: Session) -> Api<Value> {
     session.user.admin()?;
     let failures = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('run_id',e.run_id,'n',e.n,'kind',e.kind,'reason','UNREADABLE_PAYLOAD')
-         FROM city_event_quarantine q JOIN city_events e USING (run_id,n)
-         ORDER BY e.run_id DESC,e.n DESC LIMIT 100",
+        "SELECT jsonb_build_object('run_id',run_id,'n',n,'kind',kind,'reason',reason) FROM (
+           SELECT e.run_id, e.n, e.kind, 'UNREADABLE_PAYLOAD' AS reason
+           FROM city_event_quarantine q JOIN city_events e USING (run_id,n)
+           UNION ALL
+           SELECT run_id, n, kind, 'ENGINE_PROCESSING_FAILED' FROM engine_failures
+         ) failures ORDER BY run_id DESC, n DESC LIMIT 100",
     )
     .fetch_all(&mut *session.tx)
     .await?;
