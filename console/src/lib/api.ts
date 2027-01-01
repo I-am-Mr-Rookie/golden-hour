@@ -186,10 +186,102 @@ export const deleteNotice = (id: number) =>
 export const getDocuments = () =>
   api<{ documents: PortalDocument[] }>("documents");
 
-export function formatCaseStatus(status: string) {
-  if (status === "RECOVERED") return "Frozen in full";
-  if (status === "RELEASED_TO_VICTIM") return "Frozen";
-  return status;
+const STATUS_LABELS: Record<string, string> = {
+  OPEN: "Open",
+  CLOSED: "Closed",
+  RUN_ENDED: "Closed",
+  LOST: "Lost",
+  RECOVERED: "Frozen in full",
+  PARTIAL: "Partially frozen",
+  REJECTED: "Refused",
+  RELEASED: "Released",
+  RELEASE_REFUSED: "Release refused",
+  DUPLICATE: "Duplicate",
+  RELEASED_TO_VICTIM: "Frozen",
+  ACTIVE: "Held",
+  UNDER_REVIEW: "Under review",
+  WAITING: "Waiting",
+  CONFIRMED: "Confirmed",
+  FROZEN: "Frozen",
+  FAILED: "Failed",
+  CLEAR: "Clear",
+  NO_FREEZE: "Refused",
+  SENT: "Sent",
+  UNSURE: "Unsure",
+  FULL: "Full freeze",
+  PERMANENT: "Permanent freeze",
+  TEMPORARY: "Temporary hold",
+  ACCEPTED: "Accepted",
+  APPROVED: "Approved",
+  REFUSED: "Refused",
+  VERIFIED: "Verified",
+  HELD: "Withheld",
+  PENDING: "Pending",
+  RETRYING: "Retrying",
+  WATCHING: "Watching",
+  CAUTION: "Prior correction",
+  UNVERIFIED: "Claim logged",
+  QUEUED: "Queued",
+  AVAILABLE: "Received",
+  LATER: "Waiting on caller",
+  MISSING: "Unavailable",
+  REQUEST_FREEZE: "Freeze request",
+  CONFIRM_FREEZE: "Confirm freeze",
+  RELEASE_FREEZE: "Release freeze",
+  HOLD_REVIEW: "Hold review",
+  RULE_CHANGE: "Rule change",
+  ASK_CALLER: "Ask caller",
+  WATCH_ACCOUNT: "Watch account",
+  ESCALATE: "Escalation",
+  GUARD: "Guard check",
+  JUDGE: "Judgment",
+};
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+export function label(value?: string | null): string {
+  if (!value) return "";
+  const trimmed = String(value).trim();
+  if (!trimmed) return "";
+  const key = trimmed.toUpperCase();
+  if (STATUS_LABELS[key]) return STATUS_LABELS[key];
+  const clean = trimmed.replaceAll("_", " ").toLowerCase();
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+export function cityTime(raw?: string | null, withDate = false): string {
+  if (!raw) return "";
+  const text = String(raw).trim();
+  if (!text) return "";
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
+  if (iso) {
+    if (!withDate) return iso[4];
+    const month = MONTHS[Number(iso[2]) - 1];
+    const day = Number(iso[3]);
+    return month && day ? `${day} ${month} ${iso[4]}` : `${iso[1]}-${iso[2]}-${iso[3]} ${iso[4]}`;
+  }
+  const afterT = text.match(/T(\d{2}:\d{2})/);
+  if (afterT) return afterT[1];
+  const hm = text.match(/^(\d{2}:\d{2})(?::\d{2})?/);
+  if (hm) return hm[1];
+  return text;
+}
+
+export function formatCaseStatus(status?: string | null) {
+  return label(status);
 }
 
 export function formatMoney(amount?: number | null) {

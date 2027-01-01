@@ -14,9 +14,10 @@ import {
 import { banks } from "../lib/session";
 import {
   addCorrection,
-  formatCaseStatus,
+  cityTime,
   formatMoney,
   formatUsd,
+  label,
   type CaseRecord,
 } from "../lib/api";
 import { MoneyMap, Ring } from "./Charts";
@@ -87,10 +88,10 @@ export function CaseDetail({
           <div className="case-title-row">
             <h1>{record.id}</h1>
             {record.status && (
-              <span className="pill purple">{formatCaseStatus(record.status)}</span>
+              <span className="pill purple">{label(record.status)}</span>
             )}
             {record.outcome && (
-              <span className="pill cyan">{formatCaseStatus(record.outcome)}</span>
+              <span className="pill cyan">{label(record.outcome)}</span>
             )}
             {record.urgent && (
               <span className="pill red">
@@ -220,7 +221,7 @@ export function CaseDetail({
                   <div className="caller-head">
                     {account.bank && <span className="bank-tag">{account.bank}</span>}
                     {account.account && <strong>{account.account}</strong>}
-                    <span className="pill purple">{account.role || "Verdict unavailable"}</span>
+                    <span className="pill purple">{label(account.role) || "Verdict unavailable"}</span>
                     {account.frozen != null && account.frozen > 0 && (
                       <span className="pill green">Frozen {formatMoney(account.frozen)}</span>
                     )}
@@ -243,7 +244,11 @@ export function CaseDetail({
                   <div className="caller-head">
                     <strong>{turn.from === "US" ? "Desk" : turn.from === "CALLER" ? "Caller" : turn.from || "Speaker"}</strong>
                     {turn.bank && <span className="bank-tag">{turn.bank}</span>}
-                    {turn.at && <time className="step-time">{turn.at}</time>}
+                    {turn.at && (
+                      <time className="step-time" title={turn.at}>
+                        {cityTime(turn.at)}
+                      </time>
+                    )}
                   </div>
                   {turn.text && <p>{turn.text}</p>}
                   {!!turn.evidence?.length && <p>Evidence: {turn.evidence.join(", ")}</p>}
@@ -295,21 +300,25 @@ export function CaseDetail({
                       <div className="step-head">
                         <div>
                           <strong>
-                            {s.title || s.kind || `Step ${i + 1}`}
+                            {s.title || label(s.kind) || `Step ${i + 1}`}
                           </strong>
                           {s.kind && (
-                            <span className="step-kind">{s.kind}</span>
+                            <span className="step-kind">{label(s.kind)}</span>
                           )}
                         </div>
                         <div className="timeline-meta">
                           {s.bank && <span className="bank-tag">{s.bank}</span>}
                           {s.result && (
-                            <span className={`pill ${tone}`}>{formatCaseStatus(s.result)}</span>
+                            <span className={`pill ${tone}`}>{label(s.result)}</span>
                           )}
                           {isUnsure && (
                             <span className="pill amber">Unsure</span>
                           )}
-                          {s.at && <span className="step-time">{s.at}</span>}
+                          {s.at && (
+                            <span className="step-time" title={s.at}>
+                              {cityTime(s.at)}
+                            </span>
+                          )}
                         </div>
                       </div>
                       {s.reason && <p className="step-reason">{s.reason}</p>}
@@ -394,12 +403,12 @@ export function CaseDetail({
                       </strong>
                     </div>
                     <div className="freeze-meta">
-                      <span>
-                        {f.basis || f.kind || "Freeze"}
-                        {f.at ? ` · ${f.at}` : ""}
+                      <span title={f.at || undefined}>
+                        {label(f.basis) || label(f.kind) || "Freeze"}
+                        {f.at ? ` · ${cityTime(f.at)}` : ""}
                       </span>
                       {f.status && (
-                        <span className="pill green">{formatCaseStatus(f.status)}</span>
+                        <span className="pill green">{label(f.status)}</span>
                       )}
                     </div>
                   </div>

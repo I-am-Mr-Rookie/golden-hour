@@ -20,9 +20,9 @@ import {
 } from "lucide-react";
 import { banks, type Account } from "../lib/session";
 import {
+  cityTime,
   createNotice,
   deleteNotice,
-  formatCaseStatus,
   formatMoney,
   formatUsd,
   getAiStatus,
@@ -32,6 +32,7 @@ import {
   getDocuments,
   getEventFailures,
   getNotices,
+  label,
   setBankStatus,
   updateNotice,
   type AiStatus,
@@ -675,7 +676,7 @@ export function Dashboard({
                               <td className="txt-green">{formatMoney(c.frozen)}</td>
                               <td>
                                 <span className="pill purple">
-                                  {formatCaseStatus(c.outcome || c.status || "OPEN")}
+                                  {label(c.outcome || c.status || "OPEN")}
                                 </span>{" "}
                                 {c.urgent && <span className="pill red">Urgent</span>}
                               </td>
@@ -746,7 +747,7 @@ export function Dashboard({
                         className={statusFilter === f ? "btn-purple" : "btn-outline"}
                         onClick={() => setStatusFilter(f)}
                       >
-                        {f}
+                        {label(f)}
                       </button>
                     ))}
                   </div>
@@ -782,7 +783,7 @@ export function Dashboard({
                               <td>{(c.banks ?? []).join(" · ")}</td>
                               <td>
                                 <span className="pill purple">
-                                  {formatCaseStatus(c.outcome || c.status || "OPEN")}
+                                  {label(c.outcome || c.status || "OPEN")}
                                 </span>{" "}
                                 {c.urgent && <span className="pill red">Urgent</span>}{" "}
                                 {c.unsure && <span className="pill amber">Unsure</span>}
@@ -843,7 +844,7 @@ export function Dashboard({
                                       : "red"
                                 }`}
                               >
-                                {b.status}
+                                {label(b.status)}
                               </span>
                             </td>
                             <td>
@@ -903,13 +904,14 @@ export function Dashboard({
                         <div key={i} className="list-row">
                           <div>
                             <strong>
-                              {f.case_id} · {f.kind}
+                              {f.case_id}
+                              {f.kind ? ` · ${label(f.kind)}` : ""}
                             </strong>
-                            <small>
-                              {f.bank} {f.at ? `· ${f.at}` : ""}
+                            <small title={f.at || undefined}>
+                              {f.bank} {f.at ? `· ${cityTime(f.at, true)}` : ""}
                             </small>
                           </div>
-                          <span className="pill red">{f.result}</span>
+                          <span className="pill red">{label(f.result)}</span>
                         </div>
                       ))}
                     </div>
@@ -927,10 +929,10 @@ export function Dashboard({
                         <div key={`${e.run_id}-${e.n}`} className="list-row">
                           <div>
                             <strong>
-                              Run #{e.run_id} · Event #{e.n} ({e.kind})
+                              Run #{e.run_id} · Event #{e.n} ({label(e.kind)})
                             </strong>
                           </div>
-                          <span className="pill amber">{e.reason}</span>
+                          <span className="pill amber">{label(e.reason)}</span>
                         </div>
                       ))}
                     </div>

@@ -1,5 +1,5 @@
 import { banks } from "../lib/session";
-import { formatMoney, type CaseFreeze, type MoneyLeg } from "../lib/api";
+import { cityTime, formatMoney, type CaseFreeze, type MoneyLeg } from "../lib/api";
 
 export function Ring({ percent }: { percent?: number | null }) {
   const safe = typeof percent === "number" && Number.isFinite(percent) ? percent : 0;
@@ -298,14 +298,6 @@ export function MoneyMap({
     });
   });
 
-  function edgeCityTime(raw?: string) {
-    if (!raw) return "";
-    const iso = raw.match(/T(\d{2}:\d{2})/);
-    if (iso) return iso[1];
-    const hm = raw.match(/^(\d{2}:\d{2})(?::\d{2})?/);
-    return hm ? hm[1] : raw.trim();
-  }
-
   return (
     <div className="mm-shell" aria-label="Money map">
       <div className="mm-legend">
@@ -355,7 +347,7 @@ export function MoneyMap({
               : toNode && toNode.frozen > 0
                 ? "url(#arrow-green)"
                 : "url(#arrow-cyan)";
-            const shortAt = edgeCityTime(e.at);
+            const shortAt = cityTime(e.at);
             const edgeLabel = `${formatMoney(e.amount)}${shortAt ? ` · ${shortAt}` : ""}`;
             const fullEdgeText = [
               formatMoney(e.amount),
