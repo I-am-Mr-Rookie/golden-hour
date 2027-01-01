@@ -18,6 +18,7 @@ pub(super) enum Judge {
     Legacy,
     Decision,
     Sol,
+    Fallback,
 }
 
 pub(super) fn completed<'a>(case: &'a Case, key: &str) -> Option<&'a Value> {
@@ -89,7 +90,9 @@ impl Engine {
             };
             let result = match judge {
                 Judge::Decision => ai.decision_judge(scope, &claim, &inputs).await,
-                Judge::Legacy | Judge::Sol => Some(ai.judge_sol(scope, &claim, &inputs).await),
+                Judge::Legacy | Judge::Sol | Judge::Fallback => {
+                    Some(ai.judge_sol(scope, &claim, &inputs).await)
+                }
             };
             let data = result.map_or_else(
                 || {
@@ -123,7 +126,7 @@ impl Engine {
                             &pool,
                             &case_id,
                             &fallback_key,
-                            model_data(result, Judge::Legacy),
+                            model_data(result, Judge::Fallback),
                         )
                         .await;
                     }
@@ -225,9 +228,15 @@ async fn persist(pool: &sqlx::PgPool, case: &str, key: &str, data: Value) {
 
 fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
     let verdict = &result.value;
-    let cites_bank = ["current_trace", "account_activity"]
+    let bank_citations = ["current_trace", "account_activity"]
         .iter()
-        .all(|id| verdict.evidence_ids.iter().any(|cited| cited == id));
+        .filter(|id| verdict.evidence_ids.iter().any(|cited| cited == **id))
+        .count();
+    let cites_bank = match judge {
+        Judge::Legacy => bank_citations == 2,
+        Judge::Decision => !verdict.evidence_ids.is_empty(),
+        Judge::Sol | Judge::Fallback => bank_citations >= 1,
+    };
     let has_verdict = matches!(result.reason, JUDGE_VALIDATED | JUDGE_INVALID_CITATIONS);
     let verified_sol = result.usage.as_ref().is_some_and(|usage| {
         usage.provider == "openai"
@@ -267,7 +276,9 @@ fn model_data(result: AiResult<Verdict>, judge: Judge) -> Value {
             "The second opinion did not come from Sol; no permanent action is authorized."
         } else if result.reason == JUDGE_VALIDATED { verdict.reason.as_str() } else { result.reason },
         "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage,
-        "answered":answered,"sol_asked":judge == Judge::Sol && verified_sol && answered,
+        "answered":answered && verdict.disposition != Disposition::Honest,
+        "sol_asked":judge == Judge::Sol && verified_sol && answered
+            && (verdict.disposition == Disposition::Unclear || verdict.disposition == Disposition::Involved && cites_bank),
         "provider_unavailable":provider_unavailable})
 }
 
@@ -291,6 +302,51 @@ mod tests {
         time::Duration,
     };
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn single_valid_citation_supports_decision_promotion_and_sol_honest_veto() {
+        let result = |provider, model: &str, disposition, reason| AiResult {
+            value: Verdict {
+                disposition,
+                confidence: 0.95,
+                evidence_ids: vec!["account_activity".into()],
+                reason: "Verified current records.".into(),
+                uncertainty: None,
+            },
+            reason,
+            uncertain: reason != JUDGE_VALIDATED,
+            usage: Some(crate::ai::Usage {
+                provider,
+                model: model.into(),
+                fallback_cause: None,
+                input_tokens: 100,
+                output_tokens: 10,
+                cached_tokens: 0,
+                cost_microusd: 1,
+                inference_ms: 1,
+                estimated: false,
+                routed_down: false,
+            }),
+        };
+        let decision = model_data(
+            result(
+                "openrouter",
+                "google/gemini-decision-2",
+                Disposition::Involved,
+                JUDGE_VALIDATED,
+            ),
+            Judge::Decision,
+        );
+        assert!(validated(Some(&decision), "involved"));
+        for reason in [JUDGE_VALIDATED, JUDGE_INVALID_CITATIONS] {
+            let sol = model_data(
+                result("openai", "gpt-6.2-sol", Disposition::Honest, reason),
+                Judge::Sol,
+            );
+            assert_eq!(validated(Some(&sol), "honest"), reason == JUDGE_VALIDATED);
+            assert_eq!(sol["sol_asked"], false);
+        }
+    }
 
     #[ignore = "requires disposable PostgreSQL"]
     #[sqlx::test(migrations = "./migrations")]
