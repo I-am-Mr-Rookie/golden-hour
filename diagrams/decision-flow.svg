@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="680" viewBox="0 0 1000 680" font-family="sans-serif" font-size="16" role="img" aria-labelledby="title desc">
+  <title id="title">Golden Hour decision flow</title>
+  <desc id="desc">Twelve numbered stages from event intake to a bank-scoped case record, with safe handling of missing evidence, inactive rules and AI outages.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#416a78"/></marker>
+  </defs>
+  <style>
+    text{fill:#233d49}
+    .title{font-size:30px;font-weight:700;fill:#112c39}
+    .head{font-size:19px;font-weight:700;fill:#112c39}
+    .card{fill:#fff;stroke:#b7d1d8;stroke-width:2}
+  </style>
+  <rect width="1000" height="680" rx="22" fill="#f3f8fa"/>
+  <text class="title" x="28" y="51">From City event to bank decision</text>
+  <text x="28" y="79">Follow the numbers. Release, answers and backup run only when needed.</text>
+  <rect class="card" x="28" y="125" width="300" height="98" rx="12"/>
+  <text class="head" x="45" y="155">1. Receive &amp; replay</text>
+  <text x="45" y="183">Authenticate event; commit it.</text>
+  <text x="45" y="205">Fill gaps from saved cursor.</text>
+  <rect class="card" x="350" y="125" width="300" height="98" rx="12"/>
+  <text class="head" x="367" y="155">2. Read claim</text>
+  <text x="367" y="183">Luna extracts references.</text>
+  <text x="367" y="205">Caller content is untrusted.</text>
+  <rect class="card" x="672" y="125" width="300" height="98" rx="12"/>
+  <text class="head" x="689" y="155">3. Verify &amp; link</text>
+  <text x="689" y="183">Check ownership and transfer.</text>
+  <text x="689" y="205">Link on verified receiver.</text>
+  <rect class="card" x="672" y="251" width="300" height="98" rx="12"/>
+  <text class="head" x="689" y="281">4. Trace &amp; score</text>
+  <text x="689" y="309">FIFO attribution across banks.</text>
+  <text x="689" y="331">Independent risk signals.</text>
+  <rect class="card" x="350" y="251" width="300" height="98" rx="12"/>
+  <text class="head" x="367" y="281">5. Judge ambiguity</text>
+  <text x="367" y="309">Sol reviews evidence.</text>
+  <text x="367" y="331">Gemini lane is optional.</text>
+  <rect class="card" x="28" y="251" width="300" height="98" rx="12"/>
+  <text class="head" x="45" y="281">6. Resolve current rules</text>
+  <text x="45" y="309">Bank, date and precedence.</text>
+  <text x="45" y="331">Queue live rule changes.</text>
+  <rect class="card" x="28" y="377" width="300" height="98" rx="12"/>
+  <text class="head" x="45" y="407">7. Guard funds</text>
+  <text x="45" y="435">Cap by eligible funds.</text>
+  <text x="45" y="457">Missing authority: no action.</text>
+  <rect class="card" x="350" y="377" width="300" height="98" rx="12"/>
+  <text class="head" x="367" y="407">8. Execute &amp; reconcile</text>
+  <text x="367" y="435">Persist intent and retry key.</text>
+  <text x="367" y="457">Check ambiguous outcomes.</text>
+  <rect class="card" x="672" y="377" width="300" height="98" rx="12"/>
+  <text class="head" x="689" y="407">9. Verify release</text>
+  <text x="689" y="435">Check ownership and SIM risk.</text>
+  <text x="689" y="457">Require bank release proof.</text>
+  <rect class="card" x="672" y="503" width="300" height="98" rx="12"/>
+  <text class="head" x="689" y="533">10. Answer safely</text>
+  <text x="689" y="561">Ground Bangla/English replies.</text>
+  <text x="689" y="583">No details for non-owners.</text>
+  <rect class="card" x="350" y="503" width="300" height="98" rx="12"/>
+  <text class="head" x="367" y="533">11. Provider backup</text>
+  <text x="367" y="561">Meta on eligible primary failure.</text>
+  <text x="367" y="583">Caps and guards still apply.</text>
+  <rect class="card" x="28" y="503" width="300" height="98" rx="12"/>
+  <text class="head" x="45" y="533">12. Show case record</text>
+  <text x="45" y="561">Map, outcomes and corrections.</text>
+  <text x="45" y="583">Redact other banks' details.</text>
+  <g fill="none" stroke="#416a78" stroke-width="2">
+    <path marker-end="url(#arrow)" d="M328 174h21"/>
+    <path marker-end="url(#arrow)" d="M650 174h21"/>
+    <path marker-end="url(#arrow)" d="M822 223v27"/>
+    <path marker-end="url(#arrow)" d="M672 300h-21"/>
+    <path marker-end="url(#arrow)" d="M350 300h-21"/>
+    <path marker-end="url(#arrow)" d="M178 349v27"/>
+    <path marker-end="url(#arrow)" d="M328 426h21"/>
+    <path marker-end="url(#arrow)" d="M650 426h21"/>
+    <path marker-end="url(#arrow)" d="M822 475v27"/>
+    <path marker-end="url(#arrow)" d="M672 552h-21"/>
+    <path marker-end="url(#arrow)" d="M350 552h-21"/>
+  </g>
+  <text x="28" y="646">A model verdict cannot override ownership, rule authority, proof or balance checks.</text>
+</svg>
