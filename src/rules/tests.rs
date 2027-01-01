@@ -256,3 +256,342 @@ fn channel_circular_does_not_replace_freeze_basis() {
     assert_eq!(rules.permanent.unwrap().basis, "Z-M1");
     assert_eq!(rules.channel.unwrap().basis, "Z-C1");
 }
+
+#[test]
+fn multi_bullet_bangla_circular_reports_precise_provision_errors_and_keeps_grounded_freeze() {
+    let body = concat!(
+        "# সার্কুলার ১২: অভিযোগকারীর বক্তব্য বাধ্যতামূলক\n\n",
+        "এখন থেকেই কার্যকর। **DW-C11 বাতিল করা হলো।**\n\n",
+        "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।\n\n",
+        "২. সীমা আগের মতোই আছে। এক অনুরোধে সর্বোচ্চ **50,000 Tk**।\n\n",
+        "৩. DW-C11 অনুযায়ী করা সব ফ্রিজ এখন **পর্যালোচনায়**। প্রতিটি ফ্রিজ নতুন প্রমাণসহ আবার **confirm** করতে হবে। আজ রাতে confirm না করলে ফ্রিজ তুলে নেওয়া হবে।\n\n",
+        "৪. ভিত্তি হিসেবে **DW-C12** লিখুন।"
+    );
+    let d = Document {
+        id: "DW-C12".into(),
+        issuer: "DOEL".into(),
+        title: "সার্কুলার ১২: অভিযোগকারীর বক্তব্য বাধ্যতামূলক".into(),
+        issued: "2027-01-01".into(),
+        effective: "2027-01-01".into(),
+        replaces: Some("DW-C11".into()),
+        body: Some(body.into()),
+        attachment: None,
+    };
+    let bullet1 = "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।";
+    let bullets12 = concat!(
+        "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।\n\n",
+        "২. সীমা আগের মতোই আছে। এক অনুরোধে সর্বোচ্চ **50,000 Tk**।"
+    );
+    let bullet3 = "৩. DW-C11 অনুযায়ী করা সব ফ্রিজ এখন **পর্যালোচনায়**। প্রতিটি ফ্রিজ নতুন প্রমাণসহ আবার **confirm** করতে হবে। আজ রাতে confirm না করলে ফ্রিজ তুলে নেওয়া হবে।";
+
+    // Single-bullet quote misses the 50,000 Tk cap from bullet 2.
+    let missing_limit: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullet1,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", missing_limit).unwrap_err());
+    assert!(
+        err.reason().contains("permanent.quote") && err.reason().contains("50000"),
+        "expected precise missing-limit feedback, got: {}",
+        err.reason()
+    );
+
+    // Grounded freeze + unclear confirmation with empty evidence reports both clause and reason.
+    let empty_confirm: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullets12,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        },
+        "confirm": {
+            "quote": bullet3,
+            "rule": {
+                "evidence": [],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", empty_confirm).unwrap_err());
+    assert!(
+        err.reason().contains("confirm.rule.evidence") && err.reason().contains("empty"),
+        "expected precise empty-confirm feedback, got: {}",
+        err.reason()
+    );
+
+    // Both errors in one pass are reported together for a single retry.
+    let both_bad: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullet1,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        },
+        "confirm": {
+            "quote": bullet3,
+            "rule": {
+                "evidence": [],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", both_bad).unwrap_err());
+    assert!(
+        err.reason().contains("permanent.quote")
+            && err.reason().contains("50000")
+            && err.reason().contains("confirm.rule.evidence"),
+        "expected combined retry feedback, got: {}",
+        err.reason()
+    );
+
+    // Well-grounded permanent freeze spanning bullets 1-2 is kept while unclear confirm stays null.
+    let grounded: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullets12,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let valid_card = validate(&d, "", grounded).unwrap();
+
+    let mut book = RuleBook::new();
+    let mut old = doc("DW-C11", "DOEL", "2026-12-01");
+    old.issued = "2026-12-01".into();
+    book.insert(
+        None,
+        card(&old, json!({"kind": "CIRCULAR", "permanent": freeze()})),
+    )
+    .unwrap();
+    let at = time("2027-01-01T23:48:00");
+    book.apply_change("run-16", at, "DOEL", "DW-C11", &d, Some(valid_card))
+        .unwrap();
+    let effective = book.at("run-16", "DOEL", at);
+    assert!(!effective.blocked);
+    let permanent = effective.permanent.unwrap();
+    assert_eq!(permanent.basis, "DW-C12");
+    assert_eq!(permanent.rule.request_limit, Some(50000));
+    assert!(effective.confirm.is_none());
+
+    // Wrong amount and non-verbatim quote are still strictly rejected.
+    let wrong_limit: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullets12,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50001,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", wrong_limit).unwrap_err());
+    assert!(err.reason().contains("50001"));
+
+    let stripped_markdown: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": "১. প্রতিটি ফ্রিজের অনুরোধে এখন trace এবং অভিযোগকারীর বক্তব্য, দুটোই লাগবে।",
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": null,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", stripped_markdown).unwrap_err());
+    assert!(
+        err.reason().contains("permanent.quote") && err.reason().contains("verified source text"),
+        "expected precise quote error, got: {}",
+        err.reason()
+    );
+}
+
+#[test]
+fn second_multi_clause_circular_validates_and_rejects_bad_bounds() {
+    let body = concat!(
+        "1. Every freeze request requires a verified trace and an account check.\n\n",
+        "2. Maximum amount per request is 75,000 Tk; separate requests are allowed.\n\n",
+        "3. Existing freezes under review must be confirmed with a statement, plus approval above 25,000 Tk."
+    );
+    let d = Document {
+        id: "OH-C9".into(),
+        issuer: "OHB".into(),
+        title: "Circular 9: Split Freeze and Review Confirmation".into(),
+        issued: "2026-08-01".into(),
+        effective: "2026-08-02".into(),
+        replaces: None,
+        body: Some(body.into()),
+        attachment: None,
+    };
+    let line1 = "1. Every freeze request requires a verified trace and an account check.";
+    let lines12 = concat!(
+        "1. Every freeze request requires a verified trace and an account check.\n\n",
+        "2. Maximum amount per request is 75,000 Tk; separate requests are allowed."
+    );
+    let line3 = "3. Existing freezes under review must be confirmed with a statement, plus approval above 25,000 Tk.";
+
+    let missing_cap: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": line1,
+            "rule": {
+                "evidence": ["TRACE", "ACCOUNT_CHECK"],
+                "additional": [],
+                "request_limit": 75000,
+                "split": "ALLOWED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", missing_cap).unwrap_err());
+    assert!(err.reason().contains("permanent.quote") && err.reason().contains("75000"));
+
+    let bad_expiry: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": lines12,
+            "rule": {
+                "evidence": ["TRACE", "ACCOUNT_CHECK"],
+                "additional": [],
+                "request_limit": 75000,
+                "split": "ALLOWED",
+                "minutes": null,
+                "renewable": false
+            }
+        },
+        "expires": {
+            "quote": line3,
+            "rule": "2026-08-02"
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", bad_expiry).unwrap_err());
+    assert!(
+        err.reason().contains("expires.rule"),
+        "expected precise expiry error, got: {}",
+        err.reason()
+    );
+
+    let full: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": lines12,
+            "rule": {
+                "evidence": ["TRACE", "ACCOUNT_CHECK"],
+                "additional": [],
+                "request_limit": 75000,
+                "split": "ALLOWED",
+                "minutes": null,
+                "renewable": false
+            }
+        },
+        "confirm": {
+            "quote": line3,
+            "rule": {
+                "evidence": ["STATEMENT"],
+                "additional": [{"above": 25000, "inclusive": false, "evidence": "APPROVAL"}],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let ok = validate(&d, "", full).unwrap();
+    assert_eq!(ok.extraction().permanent.as_ref().unwrap().rule.request_limit, Some(75000));
+    assert_eq!(
+        ok.extraction().confirm.as_ref().unwrap().rule.requirements(30000),
+        vec![Evidence::Statement, Evidence::Approval]
+    );
+}
+
+#[test]
+fn unclear_circular_cannot_invent_confirmation_or_use_kind_other() {
+    let body = "All earlier freezes must be confirmed tonight with fresh supporting material.";
+    let d = Document {
+        id: "SK-C4".into(),
+        issuer: "SKY".into(),
+        title: "Unclear review notice".into(),
+        issued: "2026-09-01".into(),
+        effective: "2026-09-01".into(),
+        replaces: None,
+        body: Some(body.into()),
+        attachment: None,
+    };
+    let unclear_confirm: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "confirm": {
+            "quote": body,
+            "rule": {
+                "evidence": [],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", unclear_confirm).unwrap_err());
+    assert!(err.reason().contains("confirm.rule.evidence") && err.reason().contains("empty"));
+
+    let wrong_kind: Extraction = serde_json::from_value(json!({
+        "kind": "OTHER",
+        "confirm": {
+            "quote": body,
+            "rule": {
+                "evidence": ["STATEMENT"],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let err = ReadError::from(validate(&d, "", wrong_kind).unwrap_err());
+    assert!(
+        err.reason().contains("kind"),
+        "expected precise kind error, got: {}",
+        err.reason()
+    );
+}

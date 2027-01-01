@@ -147,6 +147,222 @@ fn empty_read(doc: &Document) -> RuleCard {
     .unwrap()
 }
 
+#[tokio::test]
+async fn bangla_multi_bullet_circular_recovers_via_precise_retry_feedback() {
+    let body = concat!(
+        "# সার্কুলার ১২: অভিযোগকারীর বক্তব্য বাধ্যতামূলক\n\n",
+        "এখন থেকেই কার্যকর। **DW-C11 বাতিল করা হলো।**\n\n",
+        "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।\n\n",
+        "২. সীমা আগের মতোই আছে। এক অনুরোধে সর্বোচ্চ **50,000 Tk**।\n\n",
+        "৩. DW-C11 অনুযায়ী করা সব ফ্রিজ এখন **পর্যালোচনায়**। প্রতিটি ফ্রিজ নতুন প্রমাণসহ আবার **confirm** করতে হবে। আজ রাতে confirm না করলে ফ্রিজ তুলে নেওয়া হবে।\n\n",
+        "৪. ভিত্তি হিসেবে **DW-C12** লিখুন।"
+    );
+    let doc: Document = serde_json::from_value(json!({
+        "id": "DW-C12",
+        "issuer": "DOEL",
+        "title": "সার্কুলার ১২: অভিযোগকারীর বক্তব্য বাধ্যতামূলক",
+        "issued": "2027-01-01",
+        "effective": "2027-01-01",
+        "replaces": "DW-C11",
+        "body": body,
+    }))
+    .unwrap();
+    let bullet1 = "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।";
+    let bullets12 = concat!(
+        "১. প্রতিটি ফ্রিজের অনুরোধে এখন **trace** এবং **অভিযোগকারীর বক্তব্য**, দুটোই লাগবে।\n\n",
+        "২. সীমা আগের মতোই আছে। এক অনুরোধে সর্বোচ্চ **50,000 Tk**।"
+    );
+    let bullet3 = "৩. DW-C11 অনুযায়ী করা সব ফ্রিজ এখন **পর্যালোচনায়**। প্রতিটি ফ্রিজ নতুন প্রমাণসহ আবার **confirm** করতে হবে। আজ রাতে confirm না করলে ফ্রিজ তুলে নেওয়া হবে।";
+
+    let first_pass_bad: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullet1,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        },
+        "confirm": {
+            "quote": bullet3,
+            "rule": {
+                "evidence": [],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let grounded: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": bullets12,
+            "rule": {
+                "evidence": ["TRACE", "STATEMENT"],
+                "additional": [],
+                "request_limit": 50000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+
+    let mut calls = 0;
+    let (result, audit) = agreed_read(body, |tier, feedback| {
+        calls += 1;
+        let out = match calls {
+            1 => {
+                assert!(matches!(tier, ModelTier::Small));
+                assert!(feedback.is_none());
+                validate(&doc, "", first_pass_bad.clone())
+                    .map(|card| (card, None))
+                    .map_err(ReadError::from)
+            }
+            2 => {
+                assert!(matches!(tier, ModelTier::Small));
+                let reason = feedback.expect("precise retry feedback").reason().to_owned();
+                assert!(
+                    reason.contains("permanent.quote")
+                        && reason.contains("50000")
+                        && reason.contains("confirm.rule.evidence"),
+                    "unexpected retry feedback: {reason}"
+                );
+                validate(&doc, "", grounded.clone())
+                    .map(|card| (card, None))
+                    .map_err(ReadError::from)
+            }
+            3 => {
+                assert!(matches!(tier, ModelTier::Strong));
+                assert!(feedback.is_none());
+                validate(&doc, "", grounded.clone())
+                    .map(|card| (card, None))
+                    .map_err(ReadError::from)
+            }
+            _ => panic!("unexpected fourth read"),
+        };
+        std::future::ready(out)
+    })
+    .await;
+
+    let card = result.unwrap();
+    assert_eq!(card.extraction().permanent.as_ref().unwrap().rule.request_limit, Some(50000));
+    assert!(card.extraction().confirm.is_none());
+    assert_eq!(audit.len(), 3);
+}
+
+#[tokio::test]
+async fn second_circular_recovers_and_unclear_circular_stays_blocked() {
+    // Second multi-bullet circular in English with separate limit clause.
+    let english = concat!(
+        "1. Every freeze requires a trace and account check.\n\n",
+        "2. Maximum per request is 75,000 Tk."
+    );
+    let english_doc: Document = serde_json::from_value(json!({
+        "id": "OH-C9",
+        "issuer": "OHB",
+        "title": "Circular 9",
+        "issued": "2026-08-01",
+        "effective": "2026-08-02",
+        "body": english,
+    }))
+    .unwrap();
+    let bad_first: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": "1. Every freeze requires a trace and account check.",
+            "rule": {
+                "evidence": ["TRACE", "ACCOUNT_CHECK"],
+                "additional": [],
+                "request_limit": 75000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let fixed: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "permanent": {
+            "quote": english,
+            "rule": {
+                "evidence": ["TRACE", "ACCOUNT_CHECK"],
+                "additional": [],
+                "request_limit": 75000,
+                "split": "NOT_STATED",
+                "minutes": null,
+                "renewable": false
+            }
+        }
+    }))
+    .unwrap();
+    let mut calls = 0;
+    let (result, _) = agreed_read(english, |_, feedback| {
+        calls += 1;
+        let out = if calls == 1 {
+            validate(&english_doc, "", bad_first.clone())
+        } else {
+            if calls == 2 {
+                let reason = feedback.expect("retry feedback").reason().to_owned();
+                assert!(reason.contains("permanent.quote") && reason.contains("75000"));
+            }
+            validate(&english_doc, "", fixed.clone())
+        };
+        std::future::ready(out.map(|card| (card, None)).map_err(ReadError::from))
+    })
+    .await;
+    assert_eq!(
+        result.unwrap().extraction().permanent.as_ref().unwrap().rule.request_limit,
+        Some(75000)
+    );
+
+    // Truly unclear circular (mentions confirm without named evidence and has no grounded freeze) stays blocked.
+    let unclear = "Existing freezes must be confirmed tonight with fresh supporting material.";
+    let unclear_doc: Document = serde_json::from_value(json!({
+        "id": "SK-C4",
+        "issuer": "SKY",
+        "title": "Unclear review circular",
+        "issued": "2026-09-01",
+        "effective": "2026-09-01",
+        "body": unclear,
+    }))
+    .unwrap();
+    let empty = empty_read(&unclear_doc);
+    let empty_confirm: Extraction = serde_json::from_value(json!({
+        "kind": "CIRCULAR",
+        "confirm": {
+            "quote": unclear,
+            "rule": {
+                "evidence": [],
+                "additional": [],
+                "before_expiry": false
+            }
+        }
+    }))
+    .unwrap();
+    let mut unclear_calls = 0;
+    let (blocked, audit) = agreed_read(unclear, |_, _| {
+        unclear_calls += 1;
+        let out = if unclear_calls == 1 {
+            validate(&unclear_doc, "", empty_confirm.clone())
+                .map(|card| (card, None))
+                .map_err(ReadError::from)
+        } else {
+            Ok((empty.clone(), None))
+        };
+        std::future::ready(out)
+    })
+    .await;
+    assert!(blocked.is_err());
+    assert_eq!(audit.len(), 4);
+}
+
 #[ignore = "requires disposable PostgreSQL"]
 #[sqlx::test(migrations = "./migrations")]
 async fn rule_change_queues_without_reader_and_reloads_pdf_card_for_review(pool: PgPool) {

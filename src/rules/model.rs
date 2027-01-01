@@ -3,12 +3,12 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleError {
     Issuer,
     Document,
-    Quote,
-    Provision,
+    Quote(String),
+    Provision(String),
     Replacement,
     Scope,
     Database,
@@ -247,16 +247,14 @@ pub struct ChannelRule {
     pub until: String,
 }
 
-fn clock(value: &str) -> Result<NaiveTime, RuleError> {
-    let time = NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| RuleError::Provision)?;
-    (time.format("%H:%M").to_string() == value)
-        .then_some(time)
-        .ok_or(RuleError::Provision)
+fn clock(value: &str) -> Option<NaiveTime> {
+    let time = NaiveTime::parse_from_str(value, "%H:%M").ok()?;
+    (time.format("%H:%M").to_string() == value).then_some(time)
 }
 
 impl ChannelRule {
     pub(super) fn active(&self, time: NaiveTime) -> bool {
-        let (Ok(from), Ok(until)) = (clock(&self.from), clock(&self.until)) else {
+        let (Some(from), Some(until)) = (clock(&self.from), clock(&self.until)) else {
             return false;
         };
         if from < until {
@@ -374,13 +372,44 @@ fn unique<T: Eq + std::hash::Hash>(items: &[T]) -> bool {
     items.iter().collect::<HashSet<_>>().len() == items.len()
 }
 
-fn evidence_ok(evidence: &[Evidence], additional: &[Threshold]) -> bool {
-    !evidence.is_empty()
-        && unique(evidence)
-        && additional.len() <= 12
-        && additional
-            .iter()
-            .all(|band| band.above > 0 && !evidence.contains(&band.evidence))
+fn check_evidence(
+    errors: &mut Vec<String>,
+    clause: &str,
+    evidence: &[Evidence],
+    additional: &[Threshold],
+    allow_null_hint: bool,
+) {
+    if evidence.is_empty() {
+        if allow_null_hint {
+            errors.push(format!(
+                "{clause}.rule.evidence is empty; list evidence types explicitly named for {clause}, or leave {clause} null if no specific evidence type is stated"
+            ));
+        } else {
+            errors.push(format!("{clause}.rule.evidence is empty"));
+        }
+    }
+    if !unique(evidence) {
+        errors.push(format!("{clause}.rule.evidence contains duplicate entries"));
+    }
+    if additional.len() > 12 {
+        errors.push(format!(
+            "{clause}.rule.additional exceeds the maximum of 12 thresholds"
+        ));
+    }
+    for band in additional {
+        if band.above <= 0 {
+            errors.push(format!(
+                "{clause}.rule.additional threshold amount {} must be positive",
+                band.above
+            ));
+        }
+        if evidence.contains(&band.evidence) {
+            errors.push(format!(
+                "{clause}.rule.additional repeats evidence {:?} already listed in baseline evidence",
+                band.evidence
+            ));
+        }
+    }
 }
 
 fn number_in(quote: &str, value: i64) -> bool {
@@ -399,8 +428,15 @@ fn number_in(quote: &str, value: i64) -> bool {
         .any(|part| part.replace(',', "").parse::<i64>() == Ok(value))
 }
 
-fn band_numbers_in(quote: &str, bands: &[Threshold]) -> bool {
-    bands.iter().all(|band| number_in(quote, band.above))
+fn check_band_numbers(errors: &mut Vec<String>, clause: &str, quote: &str, bands: &[Threshold]) {
+    for band in bands {
+        if band.above > 0 && !number_in(quote, band.above) {
+            errors.push(format!(
+                "{clause}.quote does not contain threshold amount {}; quote a contiguous verbatim span covering the clause and its numbers",
+                band.above
+            ));
+        }
+    }
 }
 
 pub fn validate(
@@ -419,70 +455,131 @@ pub fn validate(
     }
     let x = &extraction;
     let policy_quotes = [
-        quote(&x.permanent),
-        quote(&x.temporary),
-        quote(&x.confirm),
-        quote(&x.channel),
-        quote(&x.release),
-        quote(&x.ranges),
-        quote(&x.partial),
-        quote(&x.expires),
+        ("permanent", quote(&x.permanent)),
+        ("temporary", quote(&x.temporary)),
+        ("confirm", quote(&x.confirm)),
+        ("channel", quote(&x.channel)),
+        ("release", quote(&x.release)),
+        ("ranges", quote(&x.ranges)),
+        ("partial", quote(&x.partial)),
+        ("expires", quote(&x.expires)),
     ];
-    if policy_quotes.into_iter().flatten().any(|raw| {
-        let q = normalized(raw);
-        !(8..=6500).contains(&q.len()) || !q.chars().any(char::is_alphabetic) || !text.contains(&q)
-    }) {
-        return Err(RuleError::Quote);
+    let mut quote_errors = Vec::new();
+    for (name, raw) in policy_quotes {
+        if let Some(raw) = raw {
+            let q = normalized(raw);
+            if !(8..=6500).contains(&q.len()) || !q.chars().any(char::is_alphabetic) {
+                quote_errors.push(format!(
+                    "{name}.quote must be 8 to 6500 characters of verbatim source text"
+                ));
+            } else if !text.contains(&q) {
+                quote_errors.push(format!(
+                    "{name}.quote does not occur in verified source text"
+                ));
+            }
+        }
     }
-    if policy_quotes.iter().any(Option::is_some)
-        && (!is_bank(&meta.issuer) || x.kind == Kind::Other)
-    {
-        return Err(RuleError::Provision);
+    if !quote_errors.is_empty() {
+        return Err(RuleError::Quote(quote_errors.join("; ")));
     }
-    for (clause, temporary) in [(&x.permanent, false), (&x.temporary, true)] {
+    let mut errors = Vec::new();
+    if policy_quotes.iter().any(|(_, q)| q.is_some()) {
+        if !is_bank(&meta.issuer) {
+            errors.push("non-bank issuer cannot supply operative bank clauses".into());
+        }
+        if x.kind == Kind::Other {
+            errors.push(
+                "kind cannot be OTHER when operative clauses are present; use MANUAL or CIRCULAR"
+                    .into(),
+            );
+        }
+    }
+    for (name, clause, temporary) in [
+        ("permanent", &x.permanent, false),
+        ("temporary", &x.temporary, true),
+    ] {
         if let Some(clause) = clause {
             let r = &clause.rule;
-            if !r.evidence.contains(&Evidence::Trace)
-                || !evidence_ok(&r.evidence, &r.additional)
-                || !band_numbers_in(&clause.quote, &r.additional)
-                || r.request_limit
-                    .is_some_and(|amount| amount <= 0 || !number_in(&clause.quote, amount))
-                || r.minutes
-                    .is_some_and(|minutes| !number_in(&clause.quote, i64::from(minutes)))
-                || (temporary
-                    && (!r
-                        .minutes
-                        .is_some_and(|minutes| (1..=1440).contains(&minutes))
-                        || x.confirm.is_none()))
-                || (!temporary && (r.minutes.is_some() || r.renewable))
+            if !r.evidence.contains(&Evidence::Trace) {
+                errors.push(format!("{name}.rule.evidence must include TRACE"));
+            }
+            check_evidence(&mut errors, name, &r.evidence, &r.additional, false);
+            check_band_numbers(&mut errors, name, &clause.quote, &r.additional);
+            if let Some(amount) = r.request_limit {
+                if amount <= 0 {
+                    errors.push(format!("{name}.rule.request_limit must be positive"));
+                } else if !number_in(&clause.quote, amount) {
+                    errors.push(format!(
+                        "{name}.quote does not contain request_limit {amount}; quote a contiguous verbatim span covering both the rule and its limit"
+                    ));
+                }
+            }
+            if let Some(minutes) = r.minutes
+                && !number_in(&clause.quote, i64::from(minutes))
             {
-                return Err(RuleError::Provision);
+                errors.push(format!(
+                    "{name}.quote does not contain duration {minutes}; quote a contiguous verbatim span covering the rule and its minutes"
+                ));
+            }
+            if temporary {
+                if !r.minutes.is_some_and(|minutes| (1..=1440).contains(&minutes)) {
+                    errors.push("temporary.rule.minutes must be between 1 and 1440".into());
+                }
+                if x.confirm.is_none() {
+                    errors.push("temporary freeze requires a confirm clause".into());
+                }
+            } else if r.minutes.is_some() || r.renewable {
+                errors.push("permanent freeze must have null minutes and renewable=false".into());
             }
         }
     }
     if let Some(clause) = &x.confirm {
-        if !evidence_ok(&clause.rule.evidence, &clause.rule.additional)
-            || !band_numbers_in(&clause.quote, &clause.rule.additional)
-            || (x.temporary.is_some() && !clause.rule.before_expiry)
-        {
-            return Err(RuleError::Provision);
+        check_evidence(
+            &mut errors,
+            "confirm",
+            &clause.rule.evidence,
+            &clause.rule.additional,
+            true,
+        );
+        check_band_numbers(&mut errors, "confirm", &clause.quote, &clause.rule.additional);
+        if x.temporary.is_some() && !clause.rule.before_expiry {
+            errors.push(
+                "confirm.rule.before_expiry must be true when paired with a temporary freeze"
+                    .into(),
+            );
         }
     }
     if let Some(clause) = &x.channel {
         let r = &clause.rule;
-        if r.name != "NIGHT" || clock(&r.from)? == clock(&r.until)? {
-            return Err(RuleError::Provision);
+        if r.name != "NIGHT" {
+            errors.push("channel.rule.name must be NIGHT".into());
+        }
+        match (clock(&r.from), clock(&r.until)) {
+            (Some(from), Some(until)) if from == until => {
+                errors.push("channel.rule.from and until must be distinct HH:MM times".into());
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                errors.push(
+                    "channel.rule.from and until must use HH:MM 24-hour format, or leave channel null if no dispatch window is stated"
+                        .into(),
+                );
+            }
         }
     }
     if let Some(clause) = &x.release {
         let r = &clause.rule;
-        if !evidence_ok(&r.evidence, &[])
-            || r.conditions.len() > 8
-            || r.conditions
-                .iter()
-                .any(|condition| condition.trim().is_empty() || condition.len() > 600)
+        check_evidence(&mut errors, "release", &r.evidence, &[], true);
+        if r.conditions.len() > 8 {
+            errors.push("release.rule.conditions exceeds the maximum of 8 entries".into());
+        }
+        if r.conditions
+            .iter()
+            .any(|condition| condition.trim().is_empty() || condition.len() > 600)
         {
-            return Err(RuleError::Provision);
+            errors.push(
+                "release.rule.conditions entries must be non-empty and at most 600 bytes".into(),
+            );
         }
     }
     if let Some(clause) = &x.ranges {
@@ -491,25 +588,47 @@ pub fn validate(
             .iter()
             .map(|r| r.account_type.trim().to_lowercase())
             .collect();
-        if rows.is_empty()
-            || rows.len() > 24
-            || types.len() != rows.len()
-            || rows.iter().any(|r| {
-                r.account_type.trim().is_empty()
-                    || r.account_type.len() > 80
-                    || r.monthly_received
-                        .is_some_and(|v| v <= 0 || !number_in(&clause.quote, v))
-                    || r.largest_payment
-                        .is_some_and(|v| v <= 0 || !number_in(&clause.quote, v))
-            })
+        if rows.is_empty() || rows.len() > 24 {
+            errors.push("ranges.rule must contain between 1 and 24 rows".into());
+        }
+        if types.len() != rows.len()
+            || rows
+                .iter()
+                .any(|r| r.account_type.trim().is_empty() || r.account_type.len() > 80)
         {
-            return Err(RuleError::Provision);
+            errors.push(
+                "ranges.rule account_type entries must be non-empty, unique, and at most 80 bytes"
+                    .into(),
+            );
+        }
+        for row in rows {
+            for (field, value) in [
+                ("monthly_received", row.monthly_received),
+                ("largest_payment", row.largest_payment),
+            ] {
+                if let Some(v) = value {
+                    if v <= 0 {
+                        errors.push(format!("ranges.rule.{field} must be positive"));
+                    } else if !number_in(&clause.quote, v) {
+                        errors.push(format!(
+                            "ranges.quote does not contain {field} amount {v}"
+                        ));
+                    }
+                }
+            }
         }
     }
     if let Some(clause) = &x.expires {
-        if date(&clause.rule)? <= date(&meta.effective)? {
-            return Err(RuleError::Provision);
+        let effective = date(&meta.effective)?;
+        if !date(&clause.rule).is_ok_and(|expiry| expiry > effective) {
+            errors.push(format!(
+                "expires.rule must be a YYYY-MM-DD date after effective date {}, or leave expires null if no document expiry is stated",
+                meta.effective
+            ));
         }
+    }
+    if !errors.is_empty() {
+        return Err(RuleError::Provision(errors.join("; ")));
     }
     if let Some(clause) = &x.partial {
         let p = &clause.rule;

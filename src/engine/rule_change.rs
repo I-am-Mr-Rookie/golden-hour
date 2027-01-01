@@ -6,7 +6,7 @@ use crate::{
     runtime::{Clock, parse_time},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, future::Future, time::Duration};
+use std::{borrow::Cow, collections::HashSet, future::Future, time::Duration};
 
 impl Engine {
     pub(crate) async fn read_rule_changes(&self, city: CityClient) {
@@ -44,13 +44,13 @@ impl Engine {
         let (status, reason, attempts) = if status == "reading" {
             (
                 "failed",
-                "Document check was interrupted; the replacement is still blocked.",
+                Cow::Borrowed("Document check was interrupted; the replacement is still blocked."),
                 vec![],
             )
         } else if ended {
             (
                 "failed",
-                "Run ended before the replacement could be checked.",
+                Cow::Borrowed("Run ended before the replacement could be checked."),
                 vec![],
             )
         } else {
@@ -64,7 +64,11 @@ impl Engine {
                 .await
             {
                 Ok(result) => result?,
-                Err(_) => ("failed", "Document check exceeded its time limit.", vec![]),
+                Err(_) => (
+                    "failed",
+                    Cow::Borrowed("Document check exceeded its time limit."),
+                    vec![],
+                ),
             }
         };
         sqlx::query(
@@ -73,7 +77,7 @@ impl Engine {
         .bind(run_id)
         .bind(n)
         .bind(status)
-        .bind(reason)
+        .bind(reason.as_ref())
         .bind(json!(attempts))
         .execute(&mut *lock)
         .await?;
@@ -139,10 +143,8 @@ impl Engine {
         let text = match rules::prepare_rule_text(ai, budget, &doc, pdf.as_deref()).await {
             Ok(text) => text,
             Err(error) => {
-                return failed(
-                    error.reason(),
-                    vec![attempt("SOURCE", error.reason(), error.usage())],
-                );
+                let audit = vec![attempt("SOURCE", error.reason(), error.usage())];
+                return failed(error.into_reason(), audit);
             }
         };
         let (doc_ref, pdf_ref, text_ref) = (&doc, pdf.as_deref(), &text);
@@ -195,7 +197,7 @@ impl Engine {
         match self.policies.0.load_run_card(&scope, &doc).await {
             Ok(Some(saved)) if agreement(&saved, &card) => Ok((
                 "ready",
-                "Two independent readings agreed; the replacement was verified.",
+                Cow::Borrowed("Two independent readings agreed; the replacement was verified."),
                 attempts,
             )),
             Err(rules::RuleError::Database) => Err(Error::Storage),
@@ -262,10 +264,10 @@ impl Engine {
     }
 }
 
-type Outcome = (&'static str, &'static str, Vec<Value>);
+type Outcome = (&'static str, Cow<'static, str>, Vec<Value>);
 
-fn failed(reason: &'static str, attempts: Vec<Value>) -> Result<Outcome, Error> {
-    Ok(("failed", reason, attempts))
+fn failed(reason: impl Into<Cow<'static, str>>, attempts: Vec<Value>) -> Result<Outcome, Error> {
+    Ok(("failed", reason.into(), attempts))
 }
 
 fn attempt(stage: &str, reason: &str, usage: Option<&Usage>) -> Value {
@@ -284,7 +286,7 @@ fn has_actionable_clause(card: &RuleCard) -> bool {
 async fn agreed_read<F>(
     text: &str,
     mut read: impl FnMut(ModelTier, Option<ReadError>) -> F,
-) -> (Result<RuleCard, &'static str>, Vec<Value>)
+) -> (Result<RuleCard, Cow<'static, str>>, Vec<Value>)
 where
     F: Future<Output = Result<(RuleCard, Option<Usage>), ReadError>>,
 {
@@ -334,7 +336,9 @@ where
                     let result = if has_actionable_clause(&card) {
                         Ok(card)
                     } else {
-                        Err("The new document does not authorize any bank action.")
+                        Err(Cow::Borrowed(
+                            "The new document does not authorize any bank action.",
+                        ))
                     };
                     return (result, audit);
                 }
@@ -353,11 +357,11 @@ where
     }
     (
         Err(if prior.len() >= 2 {
-            "Independent readings disagree on the bank rule."
+            Cow::Borrowed("Independent readings disagree on the bank rule.")
         } else {
-            feedback.as_ref().map_or(
-                "Fewer than two readings passed the source checks.",
-                ReadError::reason,
+            feedback.map_or(
+                Cow::Borrowed("Fewer than two readings passed the source checks."),
+                ReadError::into_reason,
             )
         }),
         audit,
