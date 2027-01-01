@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use axum::{Json, extract::rejection::JsonRejection};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::types::Json as PgJson;
+use sqlx::{PgConnection, types::Json as PgJson};
 
 use super::{Api, Error, RouteId, auth::Session, bank, input, numeric_id, ok, route_id, text};
 
@@ -14,19 +14,29 @@ struct CaseRow {
     corrections: Value,
 }
 
-pub(super) async fn cases(mut session: Session) -> Api<Value> {
-    let scope = session.user.scope()?;
-    let rows = sqlx::query_as::<_, CaseRow>(
+async fn fetch_case_rows(
+    tx: &mut PgConnection,
+    scope: Option<&str>,
+    case_id: Option<&str>,
+) -> Result<Vec<CaseRow>, sqlx::Error> {
+    sqlx::query_as(
         "SELECT c.id, c.record, COALESCE((SELECT jsonb_agg(
            jsonb_build_object('id', r.id, 'bank', r.bank, 'reason', r.reason) ORDER BY r.id)
            FROM corrections r WHERE r.case_id = c.id AND ($1::text IS NULL OR r.bank = $1)), '[]') AS corrections
-         FROM case_records c WHERE $1::text IS NULL OR
-           (jsonb_typeof(c.record->'banks') = 'array' AND c.record->'banks' ? $1)
+         FROM case_records c WHERE ($2::text IS NULL OR c.id = $2)
+           AND ($1::text IS NULL OR
+             (jsonb_typeof(c.record->'banks') = 'array' AND c.record->'banks' ? $1))
          ORDER BY c.updated_at DESC, c.id",
     )
     .bind(scope)
-    .fetch_all(&mut *session.tx)
-    .await?;
+    .bind(case_id)
+    .fetch_all(tx)
+    .await
+}
+
+pub(super) async fn cases(mut session: Session) -> Api<Value> {
+    let scope = session.user.scope()?;
+    let rows = fetch_case_rows(&mut session.tx, scope, None).await?;
     let ids: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
     let mut failures = Vec::new();
     let mut total_cost = 0.0;
@@ -58,18 +68,10 @@ pub(super) async fn cases(mut session: Session) -> Api<Value> {
 pub(super) async fn case(mut session: Session, path: RouteId) -> Api<Value> {
     let scope = session.user.scope()?;
     let id = route_id(path)?;
-    let row = sqlx::query_as::<_, CaseRow>(
-        "SELECT c.id, c.record, COALESCE((SELECT jsonb_agg(
-           jsonb_build_object('id', r.id, 'bank', r.bank, 'reason', r.reason) ORDER BY r.id)
-           FROM corrections r WHERE r.case_id = c.id AND ($2::text IS NULL OR r.bank = $2)), '[]') AS corrections
-         FROM case_records c WHERE c.id = $1 AND ($2::text IS NULL OR
-           (jsonb_typeof(c.record->'banks') = 'array' AND c.record->'banks' ? $2))",
-    )
-    .bind(&id)
-    .bind(scope)
-    .fetch_optional(&mut *session.tx)
-    .await?
-    .ok_or(Error::MISSING)?;
+    let row = fetch_case_rows(&mut session.tx, scope, Some(&id))
+        .await?
+        .pop()
+        .ok_or(Error::MISSING)?;
     let linked: Vec<&str> = items(&row.record, "linked")
         .filter_map(Value::as_str)
         .collect();
@@ -196,8 +198,51 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
                 .collect(),
         ),
     );
-    let steps: Vec<_> = items(record, "steps")
-        .filter(|entry| mine(entry))
+    let steps = project_steps(record, scope);
+    let estimate = if scope.is_some() {
+        steps.iter().map(|step| cost(step, "cost_usd")).sum()
+    } else {
+        cost(record, "llm_cost_usd")
+    };
+    output.insert("llm_cost_usd".into(), json!(estimate));
+    output.insert("steps".into(), Value::Array(steps));
+    output.insert(
+        "freezes".into(),
+        Value::Array(
+            items(record, "freezes")
+                .filter(|entry| scope.is_none() || code(entry, "bank").is_some())
+                .map(|entry| {
+                    Value::Object(if mine(entry) {
+                        fields(
+                            entry,
+                            &[
+                                "id", "bank", "account", "at", "amount", "status", "basis", "kind",
+                            ],
+                        )
+                    } else {
+                        fields(entry, &["bank", "at", "amount", "status"])
+                    })
+                })
+                .collect(),
+        ),
+    );
+    output.insert("money".into(), project_money(record, scope));
+    output.insert(
+        "linked".into(),
+        Value::Array(
+            items(record, "linked")
+                .filter(|id| id.as_str().is_some_and(&may_link))
+                .cloned()
+                .collect(),
+        ),
+    );
+    output.insert("corrections".into(), row.corrections.clone());
+    Value::Object(output)
+}
+
+fn project_steps(record: &Value, scope: Option<&str>) -> Vec<Value> {
+    items(record, "steps")
+        .filter(|entry| scope.is_none() || scope == code(entry, "bank"))
         .map(|entry| {
             let mut step = fields(
                 entry,
@@ -226,83 +271,45 @@ fn project(row: &CaseRow, scope: Option<&str>, may_link: impl Fn(&str) -> bool) 
             }
             Value::Object(step)
         })
-        .collect();
-    let estimate = if scope.is_some() {
-        steps.iter().map(|step| cost(step, "cost_usd")).sum()
-    } else {
-        cost(record, "llm_cost_usd")
-    };
-    output.insert("llm_cost_usd".into(), json!(estimate));
-    output.insert("steps".into(), Value::Array(steps));
-    output.insert(
-        "freezes".into(),
-        Value::Array(
-            items(record, "freezes")
-                .filter(|entry| scope.is_none() || code(entry, "bank").is_some())
-                .map(|entry| {
-                    Value::Object(if mine(entry) {
-                        fields(
-                            entry,
-                            &[
-                                "id", "bank", "account", "at", "amount", "status", "basis", "kind",
-                            ],
-                        )
-                    } else {
-                        fields(entry, &["bank", "at", "amount", "status"])
-                    })
-                })
-                .collect(),
-        ),
-    );
-    output.insert(
-        "money".into(),
-        Value::Array(
-            items(record, "money")
-                .filter_map(|entry| {
-                    if scope.is_none() {
-                        return Some(Value::Object(fields(
-                            entry,
-                            &["from", "to", "from_bank", "to_bank", "amount", "at", "ref"],
-                        )));
+        .collect()
+}
+
+fn project_money(record: &Value, scope: Option<&str>) -> Value {
+    Value::Array(
+        items(record, "money")
+            .filter_map(|entry| {
+                if scope.is_none() {
+                    return Some(Value::Object(fields(
+                        entry,
+                        &["from", "to", "from_bank", "to_bank", "amount", "at", "ref"],
+                    )));
+                }
+                let from = code(entry, "from_bank");
+                let to = code(entry, "to_bank");
+                if from.is_none() && to.is_none() {
+                    return None;
+                }
+                let mut leg = fields(entry, &["amount", "at"]);
+                if let Some(from) = from {
+                    leg.insert("from_bank".into(), json!(from));
+                }
+                if let Some(to) = to {
+                    leg.insert("to_bank".into(), json!(to));
+                }
+                for (key, bank) in [("from", from), ("to", to)] {
+                    if let Some(value) = entry.get(key).and_then(Value::as_str)
+                        && (scope == bank || (bank.is_none() && value == "CASH"))
+                    {
+                        leg.insert(key.into(), json!(value));
                     }
-                    let from = code(entry, "from_bank");
-                    let to = code(entry, "to_bank");
-                    if from.is_none() && to.is_none() {
-                        return None;
-                    }
-                    let mut leg = fields(entry, &["amount", "at"]);
-                    if let Some(from) = from {
-                        leg.insert("from_bank".into(), json!(from));
-                    }
-                    if let Some(to) = to {
-                        leg.insert("to_bank".into(), json!(to));
-                    }
-                    for (key, bank) in [("from", from), ("to", to)] {
-                        if let Some(value) = entry.get(key).and_then(Value::as_str) {
-                            if scope == bank || (bank.is_none() && value == "CASH") {
-                                leg.insert(key.into(), json!(value));
-                            }
-                        }
-                    }
-                    if from == scope && to == scope {
-                        leg.extend(fields(entry, &["ref"]));
-                    }
-                    Some(Value::Object(leg))
-                })
-                .collect(),
-        ),
-    );
-    output.insert(
-        "linked".into(),
-        Value::Array(
-            items(record, "linked")
-                .filter(|id| id.as_str().is_some_and(&may_link))
-                .cloned()
-                .collect(),
-        ),
-    );
-    output.insert("corrections".into(), row.corrections.clone());
-    Value::Object(output)
+                }
+                if from == scope && to == scope {
+                    leg.extend(fields(entry, &["ref"]));
+                }
+                Some(Value::Object(leg))
+            })
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
