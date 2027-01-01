@@ -1,6 +1,10 @@
 mod budget;
+mod decision;
 mod model;
 mod transport;
+
+#[cfg(test)]
+mod decision_tests;
 
 pub use model::AiClient;
 
@@ -194,6 +198,7 @@ const READER: &str = "Extract what the caller claims from the message and attach
 
 pub(crate) const JUDGE_VALIDATED: &str = "Account assessed against current evidence";
 pub(crate) const JUDGE_INVALID_CITATIONS: &str = "AI cited invalid or withdrawn evidence";
+pub(crate) const DECISION_UNSURE: &str = "Decision model was unsure";
 
 const JUDGE: &str = "Assess whether the account is involved in the verified transfer. Delayed \
     detection can let stolen funds leave; a wrongful freeze can deprive a legitimate user or \
@@ -206,8 +211,20 @@ const JUDGE: &str = "Assess whether the account is involved in the verified tran
     observation twice. A single large credit, a SIM change \
     or a new account without corroboration is not enough by itself. Choose involved when current \
     bank evidence supports it, honest when it fits verified ordinary activity, and unclear when \
-    critical records or discrimination between these explanations are missing. Cite only \
-    supplied evidence IDs that support the verdict; never invent private facts.";
+    critical records or discrimination between these explanations are missing. Never invent \
+    private facts.";
+
+const JUDGE_GUIDANCE: &str = "How to weigh the signs: Look first at where money goes after it \
+    arrives. Quick cash-outs or payouts to first-time accounts, soon after unrelated first-time \
+    payers, point to pass-through. Payouts to suppliers, landlords, hospitals, couriers or other \
+    receivers with a payment history point to ordinary activity, even when they are quick and even \
+    for a new seller. Many first-time payers alone are normal for a seller, a charity or someone \
+    collecting a shared cost. Reports of theft by two or more separate customers about the same \
+    account are strong evidence. A long quiet account that suddenly receives a large credit is \
+    unclear by itself; together with a recent SIM change, a phone shared with other accounts, \
+    another theft report or a quick cash-out it points to involvement. An old account with a good \
+    history can have been sold: a recent SIM change followed by new first-time payers outweighs \
+    that history. Money that has not moved yet does not show honesty when the other signs agree.";
 
 const WRITER: &str = "Draft a short explanation in the requested language from these approved, \
     audience-safe facts. Do not add a freeze, release, amount, reason, promise, identity, or step \
@@ -285,15 +302,66 @@ impl AiClient {
         claim: &Claim,
         evidence: &[Evidence],
     ) -> AiResult<Verdict> {
+        if let Some(decision) = self.decision_judge(scope, claim, evidence).await
+            && !decision.uncertain
+        {
+            return decision;
+        }
+        self.judge_sol(scope, claim, evidence).await
+    }
+
+    /// Calls only the decision model. `None` means disabled; an uncertain result never confirms involvement.
+    pub async fn decision_judge(
+        &self,
+        scope: BudgetScope<'_>,
+        claim: &Claim,
+        evidence: &[Evidence],
+    ) -> Option<AiResult<Verdict>> {
+        if !self.decision_enabled() {
+            return None;
+        }
+        if evidence.is_empty() {
+            return Some(unclear(AiError::new(
+                "No current evidence for this account",
+            )));
+        }
+        Some(
+            match self
+                .decision_call(scope, &judge_input(claim, evidence), evidence)
+                .await
+            {
+                Ok(Metered {
+                    value: Some(value),
+                    usage,
+                }) => AiResult {
+                    value,
+                    usage: Some(usage),
+                    reason: JUDGE_VALIDATED,
+                    uncertain: false,
+                },
+                Ok(Metered { value: None, usage }) => {
+                    unclear(AiError::new(DECISION_UNSURE).metered(usage))
+                }
+                Err(error) => unclear(error),
+            },
+        )
+    }
+
+    /// Bypasses the decision model, preserving the existing strong-tier routing and spend limits.
+    pub async fn judge_sol(
+        &self,
+        scope: BudgetScope<'_>,
+        claim: &Claim,
+        evidence: &[Evidence],
+    ) -> AiResult<Verdict> {
         if evidence.is_empty() {
             return unclear(AiError::new("No current evidence for this account"));
         }
-        // Only scoped facts and explicitly unverified caller turns enter current_evidence.
-        let input = json!({
-            "unverified_claim": {"intent": claim.intent, "amount": claim.amount, "confidence": claim.confidence},
-            "current_evidence": evidence,
-        });
-        let result = self.structured::<Assessment>(scope, ModelTier::Strong, JUDGE, &input, None,
+        let input = judge_input(claim, evidence);
+        let instructions = format!(
+            "{JUDGE} Cite only supplied evidence IDs that support the verdict. {JUDGE_GUIDANCE}"
+        );
+        let result = self.structured::<Assessment>(scope, ModelTier::Strong, &instructions, &input, None,
             object_schema(json!({
                 "disposition": names(&["involved","honest","unclear"]),
                 "confidence": {"type":"number"},
@@ -306,13 +374,28 @@ impl AiClient {
             Err(error) => return unclear(error),
         };
         let mut value = value.into_verdict();
+        if !(0.0..=1.0).contains(&value.confidence) {
+            return unclear(AiError::new("AI confidence out of range").metered(usage));
+        }
         let valid = validate_verdict(&value, evidence);
         if !valid {
-            // Never persist invented IDs; preserve the reported disposition for veto diagnostics.
-            value
-                .evidence_ids
-                .retain(|id| evidence.iter().any(|item| item.id == *id));
-            value.evidence_ids.truncate(12);
+            // Keep only valid, unique IDs in order, without promoting the invalid verdict.
+            let ids = &mut value.evidence_ids;
+            let mut kept = 0;
+            for index in 0..ids.len() {
+                let id = &ids[index];
+                if bounded(id, 128)
+                    && !ids[..kept].contains(id)
+                    && evidence.iter().any(|item| item.id == *id)
+                {
+                    ids.swap(kept, index);
+                    kept += 1;
+                    if kept == 12 {
+                        break;
+                    }
+                }
+            }
+            ids.truncate(kept);
         }
         AiResult {
             uncertain: !valid
@@ -408,6 +491,14 @@ impl AiClient {
             ),
         }
     }
+}
+
+fn judge_input(claim: &Claim, evidence: &[Evidence]) -> Value {
+    // Only scoped facts and explicitly unverified caller turns enter current_evidence.
+    json!({
+        "unverified_claim": {"intent": claim.intent, "amount": claim.amount, "confidence": claim.confidence},
+        "current_evidence": evidence,
+    })
 }
 
 fn names(items: &[&str]) -> Value {

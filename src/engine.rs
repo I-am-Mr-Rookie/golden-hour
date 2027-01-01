@@ -20,13 +20,18 @@ pub(crate) struct Engine {
     pub(crate) ai: Option<Arc<AiClient>>,
     pub(crate) policies: policies::Policies,
     judgments: Arc<judgments::Jobs>,
+    decision_required: bool,
 }
 
 impl Engine {
     pub(crate) fn new(pool: PgPool, ai: Option<AiClient>) -> Self {
-        let ai = ai.map(Arc::new);
+        // An explicitly requested but unavailable decision provider must not open the legacy permanent path.
+        let decision_required = std::env::var_os("AI_DECISION_MODEL")
+            .is_some_and(|value| !value.is_empty())
+            || ai.as_ref().is_some_and(AiClient::decision_enabled);
         Self {
-            ai,
+            ai: ai.map(Arc::new),
+            decision_required,
             policies: policies::Policies::new(pool),
             judgments: Default::default(),
         }
@@ -310,7 +315,19 @@ struct Assessment {
     tier: AssessmentTier,
     model_involved: bool,
     #[serde(default)]
+    decision_involved: bool,
+    #[serde(default)]
+    sol_asked: bool,
+    #[serde(default)]
+    decision_fallback: bool,
+    #[serde(default)]
     independent_signals: u8,
+}
+
+impl Assessment {
+    fn requires_decision(&self, enabled: bool) -> bool {
+        enabled && !self.decision_fallback
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -157,7 +157,7 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
         })).collect::<Vec<_>>(),
     });
     write_json("review.json", &review);
-    process(&original, &pool, &root, Mode::DryRun, true, None)
+    process(&original, &pool, &root, Mode::DryRun, true, (None, None))
         .await
         .unwrap();
     assert!(!root.join("staged.json").exists());
@@ -167,19 +167,26 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
         &json!(extraction("Never printed in the source.")),
     );
     assert!(
-        process(&original, &pool, &root, Mode::Stage, false, None)
+        process(&original, &pool, &root, Mode::Stage, false, (None, None))
             .await
             .is_err()
     );
     write_json("rule.json", &json!(extraction(QUOTE)));
-    process(&original, &pool, &root, Mode::Stage, false, None)
+    process(&original, &pool, &root, Mode::Stage, false, (None, None))
         .await
         .unwrap();
     let package = digest(&input::json::<Value>(&root, "staged.json").unwrap()).unwrap();
     assert!(
-        process(&original, &pool, &root, Mode::Approve, true, Some("wrong"))
-            .await
-            .is_err()
+        process(
+            &original,
+            &pool,
+            &root,
+            Mode::Approve,
+            true,
+            (Some("wrong"), None)
+        )
+        .await
+        .is_err()
     );
     let at = DateTime::parse_from_rfc3339(time).unwrap();
     assert!(!ready(&original, &pool).await.unwrap());
@@ -217,17 +224,31 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
     );
     let reopened = city("synthetic-original");
     for _ in 0..2 {
-        process(&reopened, &pool, &root, Mode::Approve, true, Some(&package))
-            .await
-            .unwrap();
+        process(
+            &reopened,
+            &pool,
+            &root,
+            Mode::Approve,
+            true,
+            (Some(&package), None),
+        )
+        .await
+        .unwrap();
         assert!(ready(&reopened, &pool).await.unwrap());
     }
     let other = city("not-reviewed");
     assert!(!ready(&other, &pool).await.unwrap());
     assert!(
-        process(&other, &pool, &root, Mode::Approve, false, Some(&package))
-            .await
-            .is_err()
+        process(
+            &other,
+            &pool,
+            &root,
+            Mode::Approve,
+            false,
+            (Some(&package), None)
+        )
+        .await
+        .is_err()
     );
     assert!(
         reuse_after_snapshot(&other, &pool, &"0".repeat(64))
@@ -253,6 +274,152 @@ async fn restart_after_partial_publish_keeps_guard_closed_and_spends_zero() {
         row_count(&pool, "SELECT count(*) FROM hydration_attempts").await,
         2
     );
+    let run: i64 = sqlx::query_scalar(
+        "INSERT INTO city_runs(city_url,city_instance,external_run_id)
+         VALUES ('http://127.0.0.1:1','synthetic','fixture') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    cache
+        .store(Some(&run.to_string()), &sources[0].doc, None, &cards[0].1)
+        .await
+        .unwrap();
+    let changed_quote = "A permanent freeze requires a recorded trace.";
+    let mut revised: Vec<Value> = input::json(&root, "catalog.json").unwrap();
+    revised[0]["body"] = json!(changed_quote);
+    revised.pop();
+    revised.push(json!({
+        "id":"SYNTH-NEW-PDF", "issuer":"BCB", "title":"Synthetic replacement notice", "body":null,
+        "issued":"2001-01-01", "effective":"2001-01-02", "attachment":{
+            "id":"SYNTH-NEW-PDF", "name":"sample.pdf", "content_type":"application/pdf", "url":"/unused"
+        }
+    }));
+    input::write(&root, "pdf/5.pdf", b"%PDF-synthetic-new-pdf").unwrap();
+    input::write(&root, "proof.txt", QUOTE.as_bytes()).unwrap();
+    write_json("catalog.json", &json!(revised));
+    let (_, _, revised_catalog) = input::catalog(&root).unwrap();
+    let mut revised_review = review;
+    revised_review["approved_catalog"] = json!(revised_catalog);
+    for row in revised_review["rules"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("extraction");
+    }
+    revised_review["rules"].as_array_mut().unwrap().push(json!({
+        "id":"SYNTH-NEW-PDF", "verified_pdf_text":"proof.txt"
+    }));
+    write_json("review.json", &revised_review);
+    assert_eq!(
+        process(&replacement, &pool, &root, Mode::Stage, true, (None, None)).await,
+        Err("activation already started; paid extraction disabled")
+    );
+    assert_eq!(
+        process(
+            &replacement,
+            &pool,
+            &root,
+            Mode::Stage,
+            true,
+            (None, Some("incorrect"))
+        )
+        .await,
+        Err("replacement digest does not match the active catalog")
+    );
+    write_json("rule.json", &json!(extraction(changed_quote)));
+    write_json("notice.json", &json!({"kind":"OTHER"}));
+    revised_review["rules"][0]["extraction"] = json!("rule.json");
+    revised_review["rules"][5]["extraction"] = json!("notice.json");
+    write_json("review.json", &revised_review);
+    // The other four cards have no extraction file and must hit the content cache.
+    process(
+        &replacement,
+        &pool,
+        &root,
+        Mode::Stage,
+        false,
+        (None, Some(&package)),
+    )
+    .await
+    .unwrap();
+    let revised_package = digest(&input::json::<Value>(&root, "staged.json").unwrap()).unwrap();
+    let basis_quote = |book: RuleBook| book.at("fixture", BANKS[0], at).permanent.unwrap().quote;
+    assert_eq!(basis_quote(cache.base_book().await.unwrap()), QUOTE);
+    assert_eq!(
+        process(
+            &replacement,
+            &pool,
+            &root,
+            Mode::Approve,
+            false,
+            (Some(&revised_package), None)
+        )
+        .await,
+        Err("another package owns base activation; use a fresh approved database")
+    );
+    let approve = || {
+        process(
+            &replacement,
+            &pool,
+            &root,
+            Mode::Approve,
+            false,
+            (Some(&revised_package), Some(&package)),
+        )
+    };
+    assert_eq!(
+        approve().await,
+        Err("catalog replacement requires all runs to be ended and drained")
+    );
+    sqlx::query("UPDATE city_runs SET ended_at=now() WHERE id=$1")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Fault late in the transaction, after both catalog tables have been modified.
+    sqlx::query("ALTER TABLE portal_documents ADD CONSTRAINT synthetic_original_only CHECK (body IS DISTINCT FROM 'A permanent freeze requires a recorded trace.')")
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        approve().await,
+        Err("cannot publish replacement portal catalog")
+    );
+    assert!(ready(&replacement, &pool).await.unwrap());
+    assert_eq!(basis_quote(cache.base_book().await.unwrap()), QUOTE);
+    assert_eq!(
+        row_count(&pool, "SELECT count(*) FROM portal_documents").await,
+        6
+    );
+    sqlx::query("ALTER TABLE portal_documents DROP CONSTRAINT synthetic_original_only")
+        .execute(&pool)
+        .await
+        .unwrap();
+    approve().await.unwrap();
+    assert_eq!(basis_quote(cache.base_book().await.unwrap()), changed_quote);
+    assert_eq!(
+        row_count(
+            &pool,
+            "SELECT count(*) FROM portal_documents WHERE id='SYNTH-PDF'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        row_count(
+            &pool,
+            "SELECT count(*) FROM portal_documents WHERE id='SYNTH-NEW-PDF'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        row_count(&pool, "SELECT count(*) FROM rule_cards WHERE scope<>''").await,
+        1
+    );
+    assert!(ready(&replacement, &pool).await.unwrap());
+    let active: String =
+        sqlx::query_scalar("SELECT digest FROM hydration_activation WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active, revised_package);
     let spend_after_hydration: Value = sqlx::query_scalar(ledger).fetch_one(&pool).await.unwrap();
     assert_eq!(spend_after_hydration, spend_after_migrations);
 }

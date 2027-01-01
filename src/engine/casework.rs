@@ -2,6 +2,7 @@ use super::{
     Assessment, AssessmentTier, Case, Engine,
     actions::queue,
     case_for_message, cases, fraud,
+    judgments::{self, Judge},
     policies::{ask, incoming, proof_for},
     string, transfer_reference,
 };
@@ -492,23 +493,36 @@ impl Engine {
                         && transfer.to_account == *account,
                 )
             };
-            if tier != AssessmentTier::Honest
-                && (trace_ids.is_empty()
-                    || report.truncated
-                    || case.intent_conflict
-                    || matches!(
-                        case.intent,
-                        Intent::Question | Intent::Spam | Intent::GoodsDispute
-                    ))
-            {
+            let eligible_trace = !trace_ids.is_empty()
+                && !report.truncated
+                && !case.intent_conflict
+                && !matches!(
+                    case.intent,
+                    Intent::Question | Intent::Spam | Intent::GoodsDispute
+                );
+            if tier != AssessmentTier::Honest && !eligible_trace {
                 tier = AssessmentTier::Uncertain;
             }
             let rules = active_rules.get(bank);
-            // Start judgment now; the eligible temporary request must not wait for it.
             let independent_signals = fraud::independent_signals(risk, source_sim);
-            let judge_needed = matches!(tier, AssessmentTier::Suspected | AssessmentTier::Involved)
-                && self.ai.is_some()
-                && rules.as_ref().is_some_and(|rules| {
+            let baseline_candidate =
+                matches!(tier, AssessmentTier::Suspected | AssessmentTier::Involved);
+            let decision_candidate = self.decision_required
+                && eligible_trace
+                && !caller_account
+                && tier != AssessmentTier::Honest
+                && matches!(current.view, AccountView::Full { .. })
+                && !fraud::is_business(current)
+                && risk.new_sender_count > 0;
+            let judge_needed = !fraud::permanent_active(case, current)
+                && self.ai.as_ref().is_some_and(|ai| {
+                    if self.decision_required {
+                        decision_candidate && ai.decision_enabled()
+                    } else {
+                        baseline_candidate
+                    }
+                })
+                && rules.is_some_and(|rules| {
                     !rules.blocked
                         && (rules.temporary.is_some()
                             || rules.permanent.is_some()
@@ -582,29 +596,65 @@ impl Engine {
                     "independent_signals":independent_signals,"version":2
                 }))?
             );
-            let model_key = format!("model:{key}");
-            let completed = case.record["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|step| step["key"] == model_key)
-                .map(|step| &step["model_decision"]);
-            let model_involved = completed.is_some_and(|decision| {
-                decision["validation"] == "VALIDATED" && decision["verdict"] == "involved"
-            });
-            let model_veto = completed.is_some_and(|decision| {
-                decision["validation"] == "VALIDATED" && decision["verdict"] == "honest"
-            });
+            let decision_key = self.decision_required.then(|| format!("decision:{key}"));
+            let sol_key = self.decision_required.then(|| format!("sol:{key}"));
+            let decision = decision_key
+                .as_deref()
+                .and_then(|key| judgments::completed(case, key));
+            let sol = judgments::completed(case, sol_key.as_deref().unwrap_or(&key));
+            let decision_involved =
+                decision_candidate && judgments::validated(decision, "involved");
+            let model_involved = judgments::validated(sol, "involved");
+            let sol_asked = sol.is_some_and(|data| data["sol_asked"] == true);
+            let sol_pending = sol.is_none();
+            let sol_answered = sol.is_some_and(|data| data["answered"] == true);
+            let decision_unavailable =
+                decision.is_some_and(|data| data["provider_unavailable"] == true);
+            let model_veto = judgments::validated(decision, "honest")
+                || judgments::validated(sol, "honest")
+                || self.decision_required
+                    && judgments::validated(judgments::completed(case, &key), "honest");
+            let job = if !judge_needed || clock.closing() || model_veto {
+                None
+            } else if let Some(decision_key) = decision_key.as_deref() {
+                if decision.is_none() {
+                    Some((decision_key, Judge::Decision))
+                } else if baseline_candidate
+                    && decision_involved
+                    && independent_signals > 0
+                    && rules.is_some_and(|rules| {
+                        row.retained > 0 && rules.permanent.is_some()
+                            || rules.confirm.is_some()
+                                && (fraud::active_hold(current, "TEMPORARY")
+                                    || row.retained > 0 && rules.temporary.is_some())
+                    })
+                    && sol_pending
+                {
+                    Some((
+                        sol_key.as_deref().expect("decision mode has a Sol key"),
+                        Judge::Sol,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                sol.is_none().then_some((key.as_str(), Judge::Legacy))
+            };
+            let promoted = tier == AssessmentTier::Uncertain && decision_involved && !model_veto;
             if model_veto {
                 tier = AssessmentTier::Honest;
                 case.step(&format!("veto:{key}"), &now, bank, "GUARD", "Freeze withheld", "HELD",
                     "The judge cited current bank records consistent with ordinary activity; no new freeze is authorized.", None);
-            } else if judge_needed && completed.is_none() && !clock.closing() {
+            } else if promoted {
+                tier = AssessmentTier::Suspected;
+            }
+            // An eligible temporary request does not wait for either judge.
+            if let Some(job) = job {
                 self.start_judgment(
                     run,
                     case,
-                    bank,
-                    &key,
+                    current,
+                    job,
                     (
                         Claim {
                             intent: case.intent,
@@ -617,6 +667,8 @@ impl Engine {
                     clock,
                 )
                 .await?;
+            }
+            if job.is_some() || judge_needed && decision_unavailable && sol_pending {
                 case.next_judge_review =
                     Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
             }
@@ -634,6 +686,9 @@ impl Engine {
                 AssessmentTier::Involved => {
                     "The verified transfer and multiple activity signals support involvement."
                 }
+                AssessmentTier::Suspected if promoted => {
+                    "The decision model cited verified bank records supporting a temporary hold only."
+                }
                 AssessmentTier::Suspected if model_involved => {
                     "A verified transfer and independent signal support suspicion; the model agrees."
                 }
@@ -648,6 +703,10 @@ impl Engine {
                 key: key.clone(),
                 tier,
                 model_involved,
+                // An uncertain baseline promoted by one model remains temporary-only.
+                decision_involved: decision_involved && baseline_candidate,
+                sol_asked,
+                decision_fallback: baseline_candidate && decision_unavailable && sol_answered,
                 independent_signals,
             });
             if corrections > 0 {
@@ -678,6 +737,11 @@ impl Engine {
             {
                 step["subject_account"] = json!(account);
                 step["model_involved"] = json!(model_involved);
+                if self.decision_required {
+                    step["decision_involved"] = json!(decision_involved);
+                    step["result"] = json!(verdict);
+                    step["reason"] = json!(reason);
+                }
                 if model_veto {
                     step["model_veto"] = json!("CURRENT_BANK_EVIDENCE_CITED_FOR_ORDINARY_ACTIVITY");
                 }

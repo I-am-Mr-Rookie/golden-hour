@@ -7,7 +7,9 @@ use sqlx::PgPool;
 
 use super::budget::{self, Caps, Denied, Wallet, positive};
 use super::transport::{Provider, RetryCause, http};
-use super::{AiError, BudgetScope, Metered, ModelTier, Usage, env_text};
+use super::{
+    AiError, BudgetScope, Evidence, Metered, ModelTier, Usage, Verdict, decision, env_text,
+};
 
 #[cfg(test)]
 #[path = "provider_tests.rs"]
@@ -95,6 +97,16 @@ impl Model {
         })
     }
 
+    fn decision(id: String) -> Self {
+        Self {
+            id,
+            input_rate: 100,
+            output_rate: 0,
+            cached_rate: None,
+            context: MAX_TEXT as i64 + 2048,
+        }
+    }
+
     fn cost(&self, input: i64, output: i64, cached: i64) -> Option<i64> {
         if !(0..=input).contains(&cached) || output < 0 {
             return None;
@@ -130,6 +142,7 @@ pub struct AiClient {
     small: Model,
     strong: Option<Model>,
     backup: Option<(Provider, Model)>,
+    decision: Option<(Provider, Model)>,
 }
 
 struct AttemptError {
@@ -149,6 +162,8 @@ impl From<AiError> for AttemptError {
 impl AiClient {
     pub fn from_env(pool: PgPool) -> Result<Self, AiError> {
         let primary = Provider::primary()?;
+        let decision = decision::settings(primary.benchmark.is_some())?
+            .map(|(provider, id)| (provider, Model::decision(id)));
         let backup = match (env_text("META_API_KEY")?, env_text("META_MODEL")?) {
             (None, None) => None,
             (Some(key), Some(id)) => Some((Provider::meta(key)?, Model::meta(id)?)),
@@ -169,7 +184,117 @@ impl AiClient {
             small,
             strong,
             backup,
+            decision,
         })
+    }
+
+    pub fn decision_enabled(&self) -> bool {
+        self.decision.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_synthetic_decision(&mut self, base: &str) {
+        let (provider, id) = decision::provider(
+            "google/gemini-decision-2".into(),
+            Some("synthetic".into()),
+            &format!("{base}/api/v1/decisions"),
+        )
+        .unwrap();
+        assert_eq!(provider.url.host_str(), Some("127.0.0.1"));
+        self.decision = Some((provider, Model::decision(id)));
+        self.strong = Some(Model::from_env("TEST_DECISION_SOL", "gpt-6.2-sol".into()).unwrap());
+    }
+
+    pub(super) async fn decision_call(
+        &self,
+        scope: BudgetScope<'_>,
+        state: &Value,
+        evidence: &[Evidence],
+    ) -> Result<Metered<Option<Verdict>>, AiError> {
+        let (provider, model) = self
+            .decision
+            .as_ref()
+            .ok_or_else(|| AiError::new("Decision model is disabled"))?;
+        if !scope.is_valid() {
+            return Err(AiError::new("AI needs a trusted caller and run scope"));
+        }
+        let body = decision::form(&model.id, state, evidence, BOUNDARY);
+        let size = body.to_string().len();
+        if size > MAX_TEXT {
+            return Err(AiError::new("AI input or schema invalid"));
+        }
+        // The decision wallet has its own cumulative cap as well as the shared caller and run limits.
+        let input = size as i64 + 2048;
+        let hold = self
+            .hold(scope, Wallet::OpenRouter, model, input, 0, 0)
+            .await?
+            .map_err(|_| AiError::new("AI spend limit reached"))?;
+        let started = Instant::now();
+        let response = provider.send(&self.http, &body, false, None).await;
+        let mut usage = Usage {
+            provider: provider.name,
+            fallback_cause: None,
+            model: model.id.clone(),
+            input_tokens: input,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost_microusd: hold.micros,
+            inference_ms: started.elapsed().as_millis() as u64,
+            estimated: true,
+            routed_down: false,
+        };
+        let result = response
+            .map_err(|failure| {
+                if failure.unbilled {
+                    usage.input_tokens = 0;
+                    usage.cost_microusd = 0;
+                    usage.estimated = false;
+                }
+                AiError::new(failure.message)
+            })
+            .and_then(|mut envelope| {
+                let invalid = || AiError::new("AI did not return valid usage");
+                let reported = envelope.get_mut("usage").ok_or_else(invalid)?.take();
+                let tokens: decision::Tokens =
+                    serde_json::from_value(reported).map_err(|_| invalid())?;
+                let computed = model
+                    .cost(tokens.prompt_tokens, tokens.completion_tokens, 0)
+                    .ok_or_else(invalid)?;
+                let cost = match tokens.cost {
+                    None => computed,
+                    Some(cost) => {
+                        let micros = (cost * 1_000_000.0).ceil();
+                        if !(0.0..i64::MAX as f64).contains(&micros) || cost < 0.0 {
+                            return Err(invalid());
+                        }
+                        computed.max(micros as i64)
+                    }
+                };
+                usage.input_tokens = tokens.prompt_tokens;
+                usage.output_tokens = tokens.completion_tokens;
+                usage.cost_microusd = cost;
+                usage.estimated = false;
+                if cost > hold.micros {
+                    return Err(AiError::new("AI usage exceeded its reservation"));
+                }
+                decision::parse(&envelope["answers"], evidence)
+            });
+        let outcome = if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        };
+        tokio::time::timeout(
+            BUDGET_TIMEOUT,
+            hold.settle_call(&self.pool, &usage, outcome),
+        )
+        .await
+        .map_err(|_| AiError::new("AI budget settlement timed out").metered(usage.clone()))?
+        .map_err(|error| error.metered(usage.clone()))?;
+        match result {
+            Ok(value) => Ok(Metered { value, usage }),
+            Err(error) => Err(error.metered(usage)),
+        }
     }
 
     pub fn status(&self) -> Value {
@@ -188,6 +313,7 @@ impl AiClient {
                 "openai_judging": self.caps.judge,
                 "caller_daily": self.caps.caller,
                 "meta_total": self.caps.meta,
+                "decision_total": self.decision.as_ref().map(|_| budget::DECISION_MAX),
             },
             "judging_start_unix": self.caps.judge_at,
         })
