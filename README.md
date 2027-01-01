@@ -4,7 +4,8 @@ Golden Hour helps Byte City bank officers trace stolen transfers, protect uninvo
 
 - Desk: [golden-hour.rookiecoders.tech](https://golden-hour.rookiecoders.tech)
 - City event callback: `https://web-production-870a95f1.up.railway.app/events`
-- System baseline: `3cc90c8a`. Judge access is provided separately. The optional Gemini decision lane was off on the baseline deployment.
+- Deployed version: the tip of `main`. Judge access is provided separately.
+- Rejected alternative: we ran an optional Gemini decision model live on `test-1` and `test-2`. It froze no honest account, but both known thefts stayed missed and the cost did not fall, so it is switched off.
 
 ## Architecture
 
