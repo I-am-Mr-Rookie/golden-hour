@@ -1,5 +1,6 @@
 mod actions;
 mod casework;
+mod fraud;
 mod policies;
 
 use crate::{
@@ -169,10 +170,12 @@ impl Engine {
         let pending: Vec<Value> = sqlx::query_scalar(
             "SELECT state FROM engine_cases WHERE run_id=$1 AND (dirty OR ($2 AND NOT closed) OR (NOT closed AND EXISTS (
                  SELECT 1 FROM engine_actions a WHERE a.case_id=engine_cases.id AND request->>'type'='WATCH_ACCOUNT'
+                 AND summary->>'expiry_checked' IS NULL
                  AND summary->>'ends_at' IS NOT NULL AND (summary->>'ends_at')::timestamptz <= $3::timestamptz
                  AND NOT EXISTS (SELECT 1 FROM engine_actions b WHERE b.case_id=a.case_id AND b.id>a.id
                     AND b.request->>'type'='WATCH_ACCOUNT' AND b.request->>'account_id'=a.request->>'account_id')
-             ))) ORDER BY NOT closed DESC, id LIMIT 8",
+             )) OR (NOT closed AND COALESCE((state->>'next_hold_review')::timestamptz <= $3::timestamptz,false)))
+             ORDER BY NOT closed DESC, id LIMIT 8",
         ).bind(run.id).bind(near_end).bind(clock.at.to_rfc3339()).fetch_all(&run.city.pool).await?;
         for raw in pending {
             if clock.ended() {
@@ -200,8 +203,13 @@ impl Engine {
                     "A lookup failed; no new action is justified.",
                     None,
                 );
+                case.assessments.clear();
                 case.save(run, false).await?;
             }
+            sqlx::query("UPDATE engine_actions SET summary=summary || '{\"expiry_checked\":true}'::jsonb
+                WHERE case_id=$1 AND request->>'type'='WATCH_ACCOUNT' AND summary->>'expiry_checked' IS NULL
+                AND (summary->>'ends_at')::timestamptz <= $2::timestamptz")
+                .bind(&case.id).bind(clock.at.to_rfc3339()).execute(&run.city.pool).await?;
         }
         if !clock.closing() {
             self.dispatch(run, clock).await?;
@@ -229,8 +237,43 @@ struct Case {
     claim_recipient: Option<String>,
     release_account: Option<String>,
     evidence: Vec<EvidenceEntry>,
+    #[serde(default)]
+    assessments: Vec<Assessment>,
+    #[serde(default)]
+    next_hold_review: Option<String>,
+    #[serde(default)]
+    intent_conflict: bool,
     closed: bool,
     record: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum AssessmentTier {
+    Involved,
+    Suspected,
+    Uncertain,
+    Honest,
+}
+
+impl AssessmentTier {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Involved => "INVOLVED",
+            Self::Suspected => "SUSPECTED",
+            Self::Uncertain => "UNCERTAIN",
+            Self::Honest => "HONEST",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Assessment {
+    bank: String,
+    account: String,
+    key: String,
+    tier: AssessmentTier,
+    model_involved: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,6 +286,22 @@ struct EvidenceEntry {
 }
 
 impl Case {
+    fn assessment(&self, bank: &str, account: &str) -> Option<&Assessment> {
+        self.assessments
+            .iter()
+            .find(|assessment| assessment.bank == bank && assessment.account == account)
+    }
+
+    fn assess(&mut self, assessment: Assessment) {
+        if let Some(current) = self.assessments.iter_mut().find(|current| {
+            current.bank == assessment.bank && current.account == assessment.account
+        }) {
+            *current = assessment;
+        } else {
+            self.assessments.push(assessment);
+        }
+    }
+
     fn decode(raw: Value) -> Result<Self, Error> {
         serde_json::from_value(raw).map_err(|_| Error::Storage)
     }
@@ -273,7 +332,9 @@ impl Case {
         let steps = self.record["steps"]
             .as_array_mut()
             .expect("case projection shape");
-        if steps.iter().any(|step| step["key"] == key) {
+        if let Some(previous) = steps.iter_mut().find(|step| step["key"] == key) {
+            let repeat = previous["repeat_count"].as_u64().unwrap_or(1);
+            previous["repeat_count"] = json!(repeat.saturating_add(1));
             return;
         }
         let cost = usage.map_or(0.0, |u| u.cost_microusd as f64 / 1_000_000.0);
@@ -400,8 +461,12 @@ async fn project(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO case_records (run_id,id,record) VALUES ($1,$2,$3)
-                 ON CONFLICT (id) DO UPDATE SET record=$3,updated_at=clock_timestamp()",
+        "INSERT INTO case_records (run_id,id,record) VALUES ($1,$2,
+            CASE WHEN jsonb_array_length($3::jsonb->'steps') > 120 THEN jsonb_set($3,'{steps}',
+                (SELECT jsonb_agg(step ORDER BY n) FROM jsonb_array_elements($3->'steps') WITH ORDINALITY s(step,n)
+                 WHERE n > jsonb_array_length($3->'steps') - 120))
+            ELSE $3 END)
+            ON CONFLICT (id) DO UPDATE SET record=excluded.record,updated_at=clock_timestamp()",
     )
     .bind(run)
     .bind(id)

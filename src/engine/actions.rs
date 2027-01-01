@@ -72,6 +72,9 @@ impl Engine {
             let mut case = Case::decode(action.case_state.clone())?;
             let request = &action.request;
             let kind = string(request, "type")?;
+            if dirty && !case.closed && request.get("assessment").is_some() {
+                continue;
+            }
             let state: Option<String> =
                 sqlx::query_scalar("SELECT state FROM city_writes WHERE run_id=$1 AND intent=$2")
                     .bind(run.id)
@@ -79,7 +82,11 @@ impl Engine {
                     .fetch_optional(&run.city.pool)
                     .await?;
             let fresh = state.as_deref().is_none_or(|state| state == "ready");
-            if fresh && case.closed && kind != "CONFIRM_FREEZE" {
+            if fresh
+                && case.closed
+                && !(kind == "CONFIRM_FREEZE"
+                    || kind == "RELEASE_FREEZE" && request.get("assessment").is_some())
+            {
                 self.abort_action(
                     run,
                     &action,
@@ -326,6 +333,7 @@ impl Engine {
             }
             "RELEASE_FREEZE" if status == "ACCEPTED" => {
                 let freeze = string(&action.request, "freeze_id")?;
+                case.mark_freeze(freeze, "RELEASED");
                 for mut original in super::cases(run, false).await? {
                     if original.id != action.case_id && original.mark_freeze(freeze, "RELEASED") {
                         original.save(run, true).await?;

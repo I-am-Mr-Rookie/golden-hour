@@ -1,4 +1,4 @@
-use super::{Case, Engine, actions::queue, string};
+use super::{AssessmentTier, Case, Engine, actions::queue, fraud, string};
 use crate::{
     ai::{AiClient, BudgetScope},
     city::{Account, AccountView, CityRun, Document, DocumentQuery, Error, RunStatus},
@@ -286,13 +286,16 @@ impl Engine {
         run: &CityRun,
         case: &mut Case,
         account: &Account,
-        retained: i64,
-        trace_ids: &[String],
+        trace: (i64, &[String]),
         clock: &Clock,
+        rules: &EffectiveRules,
     ) -> Result<(), Error> {
+        let (retained, trace_ids) = trace;
         let bank = &account.bank;
-        let rules = self.policies.at(run, bank, clock.at).await?;
-        let key = format!("guard:{}:{}", account.account_id, clock.at);
+        let Some(assessment) = case.assessment(bank, &account.account_id) else {
+            return Ok(());
+        };
+        let assessment_key = assessment.key.clone();
         let at = clock.at.to_rfc3339();
         let free = free_balance(account).saturating_sub(reserved(run, account, None).await?);
         let left = retained.saturating_sub(held(case, &account.account_id));
@@ -315,6 +318,24 @@ impl Engine {
             let Some(rule) = rule else {
                 continue;
             };
+            if !fraud::can_freeze(assessment, temporary, rules.temporary.is_some()) {
+                continue;
+            }
+            if temporary
+                && !rule.rule.renewable
+                && case.record["freezes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|f| {
+                        f["bank"] == *bank
+                            && f["account"] == account.account_id
+                            && f["kind"] == "TEMPORARY"
+                            && f["status"] == "LAPSED"
+                    })
+            {
+                continue;
+            }
             let Some(amount) = rule.rule.next_amount(available, accepted > 0) else {
                 continue;
             };
@@ -322,6 +343,21 @@ impl Engine {
             let proof = proof_for(run, case, account, trace_ids, amount, &required).await?;
             if !proof.missing.is_empty() {
                 ask_for_missing(run, case, account, amount, trace_ids, &proof.missing).await?;
+                continue;
+            }
+            if temporary
+                && rules.permanent.as_ref().is_some_and(|permanent| {
+                    permanent.basis == rule.basis
+                        && permanent.rule.requirements(amount).iter().all(|required| {
+                            self::proof_contains(
+                                *required,
+                                &proof.ids,
+                                &account.account_id,
+                                trace_ids,
+                            )
+                        })
+                })
+            {
                 continue;
             }
             selected = Some((&rule.basis, amount, proof.ids, temporary));
@@ -332,16 +368,17 @@ impl Engine {
             // The key is the bank-affecting intent, not the observation time.
             let body = json!({"type":"REQUEST_FREEZE","account_id":account.account_id,"amount":amount,
                 "basis":basis,"evidence":evidence,"channel":channel,"temporary":temporary,
-                "retained":retained,"checked_at":at});
+                "retained":retained,"checked_at":at,"assessment":assessment_key});
             let purpose = format!(
-                "freeze:{}:{accepted}:{amount}:{basis}:{}:{}",
+                "freeze:{}:{accepted}:{amount}:{basis}:{temporary}:{}:{}:{}",
                 account.account_id,
                 channel.unwrap_or_default(),
-                evidence.join(",")
+                evidence.join(","),
+                assessment_key
             );
             queue(run, case, bank, &purpose, body).await?;
             case.step(
-                &key,
+                &format!("guard:{purpose}"),
                 &at,
                 bank,
                 "GUARD",
@@ -350,10 +387,10 @@ impl Engine {
                 "Current trace, balance and required evidence support the requested amount.",
                 None,
             );
-            case.cite(&key, &[basis], &[], None);
+            case.cite(&format!("guard:{purpose}"), &[basis], &[], None);
         } else {
             case.step(
-                &key,
+                &format!("guard-held:{assessment_key}"),
                 &at,
                 bank,
                 "GUARD",
@@ -382,6 +419,13 @@ impl Engine {
                 continue;
             }
             let bank = string(row, "bank")?;
+            let account_id = string(row, "account")?;
+            let Some(assessment) = case
+                .assessment(bank, account_id)
+                .filter(|assessment| fraud::can_confirm(assessment))
+            else {
+                continue;
+            };
             let rules = self.policies.at(run, bank, clock.at).await?;
             if rules.blocked {
                 continue;
@@ -432,9 +476,14 @@ impl Engine {
             {
                 continue;
             }
-            let purpose = format!("confirm:{id}:{}:{}", rule.basis, proof.ids.join(","));
+            let purpose = format!(
+                "confirm:{id}:{}:{}:{}",
+                rule.basis,
+                proof.ids.join(","),
+                assessment.key
+            );
             queue(run, case, bank, &purpose, json!({"type":"CONFIRM_FREEZE","freeze_id":id,
-                "account_id":account.account_id,"basis":rule.basis,"evidence":proof.ids,"amount":amount})).await?;
+                "account_id":account.account_id,"basis":rule.basis,"evidence":proof.ids,"amount":amount,"assessment":assessment.key})).await?;
         }
         Ok(())
     }
@@ -449,8 +498,19 @@ impl Engine {
         clock: &Clock,
     ) -> Result<bool, Error> {
         let kind = string(request, "type")?;
-        let account = run.account(string(request, "account_id")?).await?;
-        if account.bank != bank || request["account_id"] != account.account_id {
+        let account_id = string(request, "account_id")?;
+        let assessment = request["assessment"].as_str().and_then(|key| {
+            case.assessment(bank, account_id)
+                .filter(|assessment| assessment.key == key)
+        });
+        if matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE") && assessment.is_none() {
+            return Ok(false);
+        }
+        let account = run.account(account_id).await?;
+        if account.bank != bank
+            || request["account_id"] != account.account_id
+            || matches!(kind, "REQUEST_FREEZE" | "CONFIRM_FREEZE") && fraud::is_business(&account)
+        {
             return Ok(false);
         }
         let history = if kind == "REQUEST_FREEZE" {
@@ -488,6 +548,21 @@ impl Engine {
                     return Ok(false);
                 }
                 let temporary = request["temporary"].as_bool().unwrap_or(false);
+                if !assessment.is_some_and(|assessment| {
+                    fraud::can_freeze(assessment, temporary, rules.temporary.is_some())
+                }) {
+                    return Ok(false);
+                }
+                if temporary
+                    && rules.permanent.as_ref().is_some_and(|permanent| {
+                        basis == Some(permanent.basis.as_str())
+                            && permanent.rule.requirements(amount).iter().all(|required| {
+                                proof_contains(*required, &evidence, &account.account_id, &trace)
+                            })
+                    })
+                {
+                    return Ok(false);
+                }
                 let Some(rule) = (if temporary {
                     rules.temporary
                 } else {
@@ -502,7 +577,9 @@ impl Engine {
                     return Ok(false);
                 }
                 let history = history.ok_or(Error::InvalidResponse)?;
-                if history.account_id != account.account_id {
+                if history.account_id != account.account_id
+                    || fraud::earlier_deal(case, bank, account_id, &history)
+                {
                     return Ok(false);
                 }
                 let checked_at = parse_time(string(request, "checked_at")?)?;
@@ -536,6 +613,9 @@ impl Engine {
                 rule.rule.requirements(amount)
             }
             "CONFIRM_FREEZE" => {
+                if !assessment.is_some_and(fraud::can_confirm) {
+                    return Ok(false);
+                }
                 let Some(rule) = rules.confirm else {
                     return Ok(false);
                 };
@@ -553,6 +633,31 @@ impl Engine {
                 let Some(rule) = rules.release else {
                     return Ok(false);
                 };
+                if request.get("assessment").is_some() {
+                    if basis != Some(rule.basis.as_str())
+                        || !rule.rule.conditions.is_empty()
+                        || !assessment.is_some_and(|a| a.tier == AssessmentTier::Honest)
+                    {
+                        return Ok(false);
+                    }
+                    let id = string(request, "freeze_id")?;
+                    let freeze = run.freeze(id).await?;
+                    if freeze.freeze_id != id
+                        || freeze.account_id != account_id
+                        || amount != freeze.amount
+                        || !case.record["freezes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|row| fraud::same_hold(row, &account, &freeze))
+                    {
+                        return Ok(false);
+                    }
+                    let proof =
+                        proof_for(run, case, &account, &trace, amount, &rule.rule.evidence).await?;
+                    return Ok(proof.missing.is_empty()
+                        && proof.ids.iter().all(|id| evidence.contains(&id.as_str())));
+                }
                 if basis != Some(rule.basis.as_str())
                     || !rule.rule.conditions.is_empty()
                     || !case.source_accounts.contains(&account.account_id)
@@ -593,6 +698,21 @@ impl Engine {
         let proof = proof_for(run, case, &account, &trace, amount, &required).await?;
         Ok(proof.missing.is_empty() && proof.ids.iter().all(|id| evidence.contains(&id.as_str())))
     }
+}
+
+fn proof_contains<S: AsRef<str>>(
+    required: Evidence,
+    supplied: &[S],
+    account: &str,
+    trace: &[String],
+) -> bool {
+    supplied.iter().map(AsRef::as_ref).any(|id| match required {
+        Evidence::Trace => trace.iter().any(|reference| reference == id),
+        Evidence::AccountCheck => id == account,
+        Evidence::Statement => id.starts_with("ST-"),
+        Evidence::PoliceReport => id.starts_with("F-"),
+        Evidence::Approval => id.starts_with("AP-"),
+    })
 }
 
 pub(super) fn incoming(case: &Case, bank: &str, account: &str) -> Vec<String> {

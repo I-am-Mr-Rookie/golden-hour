@@ -1,7 +1,7 @@
 use super::{
-    Case, Engine,
+    Assessment, AssessmentTier, Case, Engine,
     actions::queue,
-    case_for_message, cases,
+    case_for_message, cases, fraud,
     policies::{ask, incoming, proof_for},
     string, transfer_reference,
 };
@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 impl Engine {
@@ -48,11 +49,7 @@ impl Engine {
         if let Some(reply) = existing_reply {
             return send_reply(run, n, id, &reply, clock).await;
         }
-        let mut claim = Claim {
-            language: language(text),
-            ..Claim::default()
-        };
-        let mut usage = None;
+        let mut reads = None;
         if let Some(ai) = self.ai.as_deref().filter(|_| !clock.closing()) {
             let pdf = if let Some(file) = message["attachments"]
                 .as_array()
@@ -66,11 +63,20 @@ impl Engine {
             } else {
                 None
             };
-            let read = ai.read(budget, text, pdf.as_deref()).await;
-            claim = read.value;
-            usage = read.usage;
+            reads = Some(read_claim(ai, budget, text, pdf.as_deref()).await);
         }
-        if claim.intent == Intent::Question {
+        let offline = Claim {
+            language: language(text),
+            ..Claim::default()
+        };
+        let claim = reads
+            .as_ref()
+            .map_or(&offline, |reads| &reads.value().value);
+        let reference = message["transfer_ref"]
+            .as_str()
+            .or(claim.transfer_id.as_deref())
+            .or_else(|| transfer_reference(text));
+        if claim.intent == Intent::Question && reference.is_none() {
             let docs = self
                 .policies
                 .question_documents(run, bank, clock.at)
@@ -85,20 +91,16 @@ impl Engine {
                 &docs,
             )
             .await;
-            persist_reply(run, n, &reply.value, usage.as_ref(), reply.usage.as_ref()).await?;
+            persist_reply(run, n, &reply.value, reads.as_ref(), reply.usage.as_ref()).await?;
             return send_reply(run, n, id, &reply.value, clock).await;
         }
-        if matches!(claim.intent, Intent::Spam | Intent::GoodsDispute) {
+        if reference.is_none() && matches!(claim.intent, Intent::Spam | Intent::GoodsDispute) {
             let reply = ai::caller_receipt(claim.language);
-            persist_reply(run, n, &reply, usage.as_ref(), None).await?;
+            persist_reply(run, n, &reply, reads.as_ref(), None).await?;
             return send_reply(run, n, id, &reply, clock).await;
         }
-        let reference = message["transfer_ref"]
-            .as_str()
-            .or(claim.transfer_id.as_deref())
-            .or_else(|| transfer_reference(text));
         let mut merged = None;
-        if claim.intent == Intent::Theft
+        if claim.intent != Intent::ReleaseRequest
             && let Some(reference) = reference
         {
             let row: Option<Value> = sqlx::query_scalar(
@@ -127,20 +129,16 @@ impl Engine {
         } else {
             reconcile_case(run, n, id, None).await?
         };
-        let intent = if claim.intent == Intent::Other && reference.is_some() && explicit_theft(text)
-        {
-            Intent::Theft
-        } else {
-            claim.intent
-        };
+        let intent = claim.intent;
         let mut case = merged.unwrap_or_else(|| Case {
             id:format!("c_{}_{}",run.id,n), city_case, opened_n:n, bank:bank.into(), customer:customer.into(),
             message:id.into(), language:claim.language, intent, source_accounts:authorized.iter().filter_map(|a| a.as_str().map(str::to_owned)).collect(),
             amount_claim:claim.amount.filter(|amount| *amount > 0),
-            claim_time:claim.time.filter(|value| parse_time(value).is_ok()),
-            claim_recipient:claim.recipient.filter(|recipient| known_account(recipient)),
-            release_account:claim.account.filter(|account| known_account(account)),
-            reference:reference.map(str::to_owned), root:None, receiver:None, evidence:Vec::new(), closed:false,
+            claim_time:claim.time.as_ref().filter(|value| parse_time(value).is_ok()).cloned(),
+            claim_recipient:claim.recipient.as_ref().filter(|recipient| known_account(recipient)).cloned(),
+            release_account:claim.account.as_ref().filter(|account| known_account(account)).cloned(),
+            reference:reference.map(str::to_owned), root:None, receiver:None, evidence:Vec::new(),
+            assessments:Vec::new(), next_hold_review:None, intent_conflict:false, closed:false,
             record:json!({"id":format!("c_{}_{}",run.id,n),"run":run.external_id(),"status":"OPEN",
                 "outcome":null,"urgent":intent==Intent::Theft,"unsure":true,"banks":[bank],"stolen":0,"frozen":0,
                 "cash_out":0,"llm_cost_usd":0,"callers":[],"steps":[],"freezes":[],"money":[],"linked":[],"corrections":[]}),
@@ -158,13 +156,32 @@ impl Engine {
             "Caller report received",
             "UNVERIFIED",
             "The text and files are claims, not proof of ownership or loss.",
-            usage.as_ref(),
+            None,
         );
+        if let Some(reads) = reads.as_ref() {
+            case.intent_conflict |= reads.conflicts();
+            record_reads(
+                &mut case,
+                &format!("read:{n}"),
+                string(message, "at")?,
+                bank,
+                reads,
+            );
+        }
         let mut tx = run.city.pool.begin().await?;
         case.store(run.id, true, &mut tx).await?;
         sqlx::query("INSERT INTO engine_callers(run_id,message_id,case_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(run.id).bind(id).bind(&case.id).execute(&mut *tx).await?;
         tx.commit().await?;
+        if !clock.closing()
+            && intent != Intent::ReleaseRequest
+            && (intent != Intent::Theft || case.reference.is_none())
+        {
+            ask(run, &case, "HOW_IT_HAPPENED").await?;
+            if case.reference.is_none() {
+                ask(run, &case, "TRANSACTION_ID").await?;
+            }
+        }
         Ok(())
     }
 
@@ -177,26 +194,21 @@ impl Engine {
         if case.intent == Intent::ReleaseRequest {
             return self.release(run, case, clock).await;
         }
-        if case.intent == Intent::Other || case.reference.is_none() {
+        case.next_hold_review = case.record["freezes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["status"] == "ACTIVE" && row["kind"] == "TEMPORARY")
+            .then(|| (clock.at + chrono::TimeDelta::minutes(4)).to_rfc3339());
+        let (story, revised) = conversation(run, case).await?;
+        if revised && !clock.closing() {
+            self.reread(run, case, &story, clock).await?;
+        }
+        let Some(reference) = case.reference.clone() else {
             ask(run, case, "TRANSACTION_ID").await?;
             ask(run, case, "HOW_IT_HAPPENED").await?;
-        }
-        if case.intent == Intent::Other && case.reference.is_some() {
-            let n: Option<Value> = sqlx::query_scalar("SELECT e.payload->'result' FROM city_events e JOIN engine_actions a
-                ON a.city_action=e.payload->>'action_id' WHERE e.run_id=$1 AND a.case_id=$2
-                AND a.request->>'info'='HOW_IT_HAPPENED' AND e.payload->'result'->>'status'='AVAILABLE' ORDER BY e.n DESC LIMIT 1")
-                .bind(run.id).bind(&case.id).fetch_optional(&run.city.pool).await?;
-            if n.as_ref()
-                .and_then(|v| v["text"].as_str())
-                .is_some_and(explicit_theft)
-            {
-                case.intent = Intent::Theft;
-            }
-        }
-        if case.intent != Intent::Theft || case.reference.is_none() {
             return case.save(run, false).await;
-        }
-        let reference = case.reference.clone().ok_or(Error::InvalidResponse)?;
+        };
         let root = match checked_root(run, case, &reference).await {
             Ok(root) => root,
             Err(
@@ -209,6 +221,7 @@ impl Engine {
             Err(error) => return Err(error),
         };
         let Some((claim, transfer, source)) = root else {
+            case.assessments.clear();
             case.step(
                 "owner-check",
                 &clock.at.to_rfc3339(),
@@ -241,6 +254,20 @@ impl Engine {
             .map_err(|_| Error::InvalidResponse)?;
         case.root = Some(reference.clone());
         case.record["source_account"] = json!(source.account_id);
+        case.record["urgent"] = json!(case.intent == Intent::Theft);
+        let source_sim = match &source.view {
+            AccountView::Full {
+                sim_changed: Some(at),
+                ..
+            } => parse_time(at)
+                .ok()
+                .zip(parse_time(&transfer.at).ok())
+                .is_some_and(|(changed, transfer)| {
+                    let age = transfer - changed;
+                    age >= chrono::TimeDelta::zero() && age <= chrono::TimeDelta::hours(72)
+                }),
+            _ => false,
+        };
         self.check_police_report(run, case, &transfer, clock)
             .await?;
         // Shared roots make the tracer attribute overlapping flows only once.
@@ -260,6 +287,7 @@ impl Engine {
         }
         let mut observed = HashSet::new();
         let mut accounts = HashMap::new();
+        let mut histories = HashMap::new();
         let now = clock.at.to_rfc3339();
         for _ in 0..4 {
             let mut progress = false;
@@ -286,10 +314,13 @@ impl Engine {
                     Lookup::History { key }
                         if observed.insert(format!("history:{}", key.account)) =>
                     {
-                        if let Ok(history) = run.account_transfers(&key.account, None, None).await {
+                        if let Ok(history) = run.account_transfers(&key.account, None, None).await
+                            && history.account_id == key.account
+                        {
                             trace
-                                .observe_history(key, convert(&history)?)
+                                .observe_history(key.clone(), convert(&history)?)
                                 .map_err(|_| Error::InvalidResponse)?;
+                            histories.insert(key, history);
                             progress = true;
                         }
                     }
@@ -334,8 +365,15 @@ impl Engine {
             case.add_bank(&edge.from_bank);
             case.add_bank(&edge.to_bank);
         }
+        let trace_key = format!(
+            "trace:{}",
+            digest(&json!({
+                "money":case.record["money"],"stolen":report.stolen,"cash_out":report.cash_out,
+                "returned":report.returned,"unresolved":report.unresolved,"overlap":report.overlap,"truncated":report.truncated
+            }))?
+        );
         case.step(
-            &format!("trace:{now}"),
+            &trace_key,
             &now,
             &source.bank,
             "TRACE",
@@ -345,12 +383,11 @@ impl Engine {
             None,
         );
         case.cite(
-            &format!("trace:{now}"),
+            &trace_key,
             &[],
             &[&reference],
             (report.unresolved > 0).then_some("Some downstream money could not be attributed."),
         );
-        case.save(run, false).await?;
         if let Some(receiver) = case.receiver.clone() {
             link_receiver(run, case, &receiver).await?;
         }
@@ -384,109 +421,180 @@ impl Engine {
             let Some(current) = accounts.get(&row.key) else {
                 continue;
             };
-            let risk = serde_json::to_value(&row.risk).map_err(|_| Error::InvalidResponse)?;
             let trace_ids = incoming(case, bank, account);
-            if row.retained == 0 || trace_ids.is_empty() {
-                continue;
-            }
-            let key = format!(
-                "judge:{account}:{}:{}:{}",
-                row.retained, row.risk.rapid_taka, row.risk.new_sender_count
-            );
-            let route = risk["route"].as_str().unwrap_or("UNCERTAIN");
-            let prior = case.record["steps"]
-                .as_array()
-                .and_then(|steps| steps.iter().find(|step| step["key"] == key))
-                .and_then(|step| step["result"].as_str())
-                .map(str::to_owned);
-            let (verdict, usage, reason) = if route == "UNCERTAIN" && prior.is_none() {
-                if let Some(ai) = self.ai.as_deref() {
-                    let mut inputs = vec![
-                        ai::Evidence {
-                            id: "current_trace".into(),
-                            detail: json!({"retained":row.retained,"verified_incoming":trace_ids.len()}),
-                        },
-                        ai::Evidence {
-                            id: "account_activity".into(),
-                            detail: json!({"rapid_taka":row.risk.rapid_taka,"rapid_share_percent":row.risk.rapid_share_percent,
-                            "prior_relationship_days":row.risk.prior_relationship_days,"prior_deal_hint":row.risk.prior_deal_hint,
-                            "new_sender_count":row.risk.new_sender_count,"prior_active_months":row.risk.prior_active_months,"median_monthly_in":row.risk.median_monthly_in,
-                            "account_age_days":row.risk.account_age_days,"recent_sim_change":row.risk.sim_change_minutes.is_some_and(|mins| (0..4320).contains(&mins))}),
-                        },
-                    ];
-                    if correction_count(run, case, bank, current).await? > 0 {
-                        case.step(&format!("correction:{key}"),&now,bank,"JUDGE","Earlier correction considered","CAUTION",
-                            "This bank corrected an earlier decision involving the same receiver. Independent evidence is required.",None);
-                        inputs.push(ai::Evidence { id:"officer_correction".into(), detail:json!({"note":"A prior decision involving this receiver was corrected by the same bank.","effect":"Require independent corroboration."}) });
-                    }
-                    let scope = run.id.to_string();
-                    let result = ai
-                        .judge(
-                            BudgetScope {
-                                caller: &case.customer,
-                                run: &scope,
-                            },
-                            &Claim {
-                                intent: Intent::Theft,
-                                amount: case.amount_claim,
-                                ..Claim::default()
-                            },
-                            &inputs,
-                        )
-                        .await;
-                    let verdict = if !ai::validate_verdict(&result.value, &inputs) {
-                        "UNCERTAIN"
-                    } else {
-                        match result.value.disposition {
-                            Disposition::Honest => "HONEST",
-                            Disposition::Involved
-                                if !result.uncertain
-                                    && result
-                                        .value
-                                        .evidence_ids
-                                        .iter()
-                                        .any(|id| id == "current_trace")
-                                    && result
-                                        .value
-                                        .evidence_ids
-                                        .iter()
-                                        .any(|id| id == "account_activity")
-                                    && independent_signal(row) =>
-                            {
-                                "INVOLVED"
-                            }
-                            _ => "UNCERTAIN",
-                        }
-                    };
-                    (
-                        verdict,
-                        result.usage,
-                        "The model weighed the verified trace and account activity; the guard still controls the request.",
-                    )
-                } else {
-                    (
-                        "UNCERTAIN",
-                        None,
-                        "No model verdict is available for the conflicting signals.",
-                    )
-                }
-            } else if route == "UNCERTAIN" {
-                // Reassess changed signals, never reuse a previous positive model verdict.
-                (
-                    "UNCERTAIN",
-                    None,
-                    "A previous assessment is not current authority for a new request.",
-                )
+            let risk = &row.risk;
+            let mut tier = if histories
+                .get(&row.key)
+                .is_some_and(|history| fraud::earlier_deal(case, bank, account, history))
+            {
+                AssessmentTier::Honest
             } else {
-                (
-                    route,
-                    None,
-                    match route {
-                        "HONEST" => "Past activity is consistent with ordinary account use.",
-                        _ => "The trace and independent account activity support involvement.",
-                    },
-                )
+                fraud::tier(row, current, source_sim)
             };
+            if tier != AssessmentTier::Honest
+                && (row.retained == 0
+                    || trace_ids.is_empty()
+                    || report.truncated
+                    || case.intent_conflict
+                    || matches!(
+                        case.intent,
+                        Intent::Question | Intent::Spam | Intent::GoodsDispute
+                    ))
+            {
+                tier = AssessmentTier::Uncertain;
+            }
+            let rules = if matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected) {
+                Some(self.policies.at(run, bank, clock.at).await?)
+            } else {
+                None
+            };
+            // A warranted temporary hold must not wait on the model. Ask for judgment
+            // if the bank only permits permanent holds, or when reviewing a hold in place.
+            let judge_needed = tier == AssessmentTier::Suspected
+                && rules.as_ref().is_some_and(|rules| {
+                    !rules.blocked
+                        && (rules.temporary.is_none() && rules.permanent.is_some()
+                            || case.record["freezes"].as_array().into_iter().flatten().any(
+                                |hold| {
+                                    hold["bank"] == *bank
+                                        && hold["account"] == *account
+                                        && hold["status"] == "ACTIVE"
+                                },
+                            ))
+                });
+            let corrections = correction_count(run, case, bank, current).await?;
+            let largest = report
+                .money
+                .iter()
+                .filter(|edge| edge.to_bank == *bank && edge.to.as_deref() == Some(account))
+                .map(|edge| edge.amount)
+                .max();
+            let inputs = [
+                ai::Evidence {
+                    id: "caller_claim".into(),
+                    detail: json!({"claim_only":true,"story":story,
+                    "stated_amount":case.amount_claim,"stated_time":case.claim_time,
+                    "reader_intent":case.intent}),
+                },
+                ai::Evidence {
+                    id: "current_trace".into(),
+                    detail: json!({"verified_owner":true,
+                    "transfer_amount":transfer.amount,"retained":row.retained,"verified_incoming_count":trace_ids.len(),
+                    "received":risk.received_taka,"onward":risk.onward_taka,"uncertain":risk.uncertainty}),
+                },
+                ai::Evidence {
+                    id: "account_activity".into(),
+                    detail: json!({"account_type":current.account_type,
+                    "largest_traced_credit":largest,"median_monthly_in":risk.median_monthly_in,
+                    "usual_bank_max":risk.usual_bank_max,"rapid_taka":risk.rapid_taka,"rapid_share_percent":risk.rapid_share_percent,
+                    "prior_relationship_days":risk.prior_relationship_days,"prior_deal_hint":risk.prior_deal_hint,
+                    "new_sender_count":risk.new_sender_count,"prior_active_months":risk.prior_active_months,
+                    "new_account":risk.account_age_days.is_some_and(|days| (0..=30).contains(&days)),
+                    "linked_verified_source_accounts":risk.linked_source_accounts,"shared_phone_count":risk.shared_phone_count,
+                    "recent_receiver_sim_change":risk.sim_change_minutes.is_some_and(|mins| (0..4320).contains(&mins)),
+                    "recent_caller_sim_change_before_transfer":source_sim,"reasons":risk.reasons,
+                    "prior_bank_corrections":corrections}),
+                },
+            ];
+            let mut refs = trace_ids.clone();
+            refs.sort_unstable();
+            let key = format!(
+                "judge:{bank}:{account}:{}",
+                digest(&json!({
+                    "inputs":inputs,"source":reference,"trace_refs":refs,"activity_refs":risk.evidence,
+                    "documents":risk.documents,"tier":tier,"truncated":report.truncated,"position":report.overlap,
+                    "judge_needed":judge_needed,"version":1
+                }))?
+            );
+            let mut model_involved = false;
+            let mut usage = None;
+            let cached = case.record["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|step| step["key"] == key && step["subject_account"] == *account)
+                .and_then(|step| {
+                    Some((
+                        serde_json::from_value::<AssessmentTier>(step["result"].clone()).ok()?,
+                        step["model_involved"].as_bool()?,
+                    ))
+                });
+            if let Some(prior) = case
+                .assessment(bank, account)
+                .filter(|prior| prior.key == key)
+            {
+                tier = prior.tier;
+                model_involved = prior.model_involved;
+            } else if let Some((decision, model)) = cached {
+                tier = decision;
+                model_involved = model;
+            } else if judge_needed
+                && !clock.closing()
+                && let Some(ai) = self.ai.as_deref()
+            {
+                let scope = run.id.to_string();
+                let result = ai
+                    .judge(
+                        BudgetScope {
+                            caller: &case.customer,
+                            run: &scope,
+                        },
+                        &Claim {
+                            intent: case.intent,
+                            amount: case.amount_claim,
+                            language: case.language,
+                            ..Claim::default()
+                        },
+                        &inputs,
+                    )
+                    .await;
+                if !result.uncertain && ai::validate_verdict(&result.value, &inputs) {
+                    let cites_bank = ["current_trace", "account_activity"]
+                        .iter()
+                        .all(|id| result.value.evidence_ids.iter().any(|given| given == id));
+                    match result.value.disposition {
+                        Disposition::Honest if cites_bank => tier = AssessmentTier::Uncertain,
+                        Disposition::Involved if cites_bank => model_involved = true,
+                        _ => (),
+                    }
+                }
+                usage = result.usage;
+            }
+            let verdict = tier.label();
+            let reason = match tier {
+                AssessmentTier::Honest => {
+                    "Bank records show earlier dealings or protected business activity."
+                }
+                AssessmentTier::Involved => {
+                    "The verified transfer and multiple activity signals support involvement."
+                }
+                AssessmentTier::Suspected if model_involved => {
+                    "A verified transfer and independent signal support suspicion; the model agrees."
+                }
+                AssessmentTier::Suspected => {
+                    "A verified transfer and independent signal support a temporary hold only."
+                }
+                AssessmentTier::Uncertain => "The available bank records do not support a hold.",
+            };
+            case.assess(Assessment {
+                bank: bank.clone(),
+                account: account.clone(),
+                key: key.clone(),
+                tier,
+                model_involved,
+            });
+            if corrections > 0 {
+                case.step(
+                    &format!("correction:{key}"),
+                    &now,
+                    bank,
+                    "JUDGE",
+                    "Earlier correction considered",
+                    "CAUTION",
+                    "The same bank previously corrected a decision involving this receiver.",
+                    None,
+                );
+            }
             case.step(
                 &key,
                 &now,
@@ -502,6 +610,7 @@ impl Engine {
                 .and_then(|steps| steps.iter_mut().find(|step| step["key"] == key))
             {
                 step["subject_account"] = json!(account);
+                step["model_involved"] = json!(model_involved);
             }
             let same_bank_evidence: Vec<_> = report
                 .money
@@ -520,23 +629,141 @@ impl Engine {
                 (verdict == "UNCERTAIN")
                     .then_some("The available activity does not establish involvement."),
             );
-            if verdict == "UNCERTAIN" {
+            if matches!(tier, AssessmentTier::Uncertain | AssessmentTier::Suspected) {
                 case.record["unsure"] = json!(true);
+                if tier == AssessmentTier::Uncertain && row.retained > 0 {
+                    ask(run, case, "HOW_IT_HAPPENED").await?;
+                }
             }
-            if verdict == "INVOLVED" && !report.truncated {
+            if matches!(tier, AssessmentTier::Involved | AssessmentTier::Suspected)
+                && let Some(rules) = &rules
+            {
                 self.plan_freeze(
                     run,
                     case,
                     current,
-                    i64::try_from(row.retained).unwrap_or(i64::MAX),
-                    &trace_ids,
+                    (i64::try_from(row.retained).unwrap_or(i64::MAX), &trace_ids),
                     clock,
+                    rules,
                 )
                 .await?;
             }
         }
+        case.assessments.retain(|assessment| {
+            report.accounts.iter().any(|row| {
+                row.key.bank == assessment.bank
+                    && row.key.account == assessment.account
+                    && accounts.contains_key(&row.key)
+            })
+        });
+        self.review_holds(run, case, clock).await?;
         self.confirm(run, case, clock).await?;
         case.save(run, false).await
+    }
+
+    async fn reread(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        story: &str,
+        clock: &Clock,
+    ) -> Result<(), Error> {
+        let Some(ai) = self.ai.as_deref() else {
+            return Ok(());
+        };
+        let key = format!("conversation:{}", digest(&json!(story))?);
+        if case.record["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step["key"] == key))
+        {
+            return Ok(());
+        }
+        let scope = run.id.to_string();
+        let reads = read_claim(
+            ai,
+            BudgetScope {
+                caller: &case.customer,
+                run: &scope,
+            },
+            story,
+            None,
+        )
+        .await;
+        let bank = case.bank.clone();
+        record_reads(case, &key, &clock.at.to_rfc3339(), &bank, &reads);
+        let claim = reads.value();
+        case.intent_conflict = reads.conflicts()
+            || !claim.uncertain && intent_conflicts(case.intent, claim.value.intent);
+        if !claim.uncertain
+            && !case.intent_conflict
+            && matches!(
+                claim.value.intent,
+                Intent::Theft | Intent::GoodsDispute | Intent::Spam
+            )
+        {
+            case.intent = claim.value.intent;
+            case.language = claim.value.language;
+        }
+        if case.reference.is_none() {
+            case.reference = claim.value.transfer_id.clone();
+        }
+        case.save(run, true).await
+    }
+
+    async fn review_holds(&self, run: &CityRun, case: &Case, clock: &Clock) -> Result<(), Error> {
+        for row in case.record["freezes"].as_array().into_iter().flatten() {
+            if row["status"] != "ACTIVE" {
+                continue;
+            }
+            let (bank, account_id, id) = (
+                string(row, "bank")?,
+                string(row, "account")?,
+                string(row, "id")?,
+            );
+            let Some(assessment) = case
+                .assessment(bank, account_id)
+                .filter(|a| a.tier == AssessmentTier::Honest)
+            else {
+                continue;
+            };
+            let rules = self.policies.at(run, bank, clock.at).await?;
+            let Some(rule) = rules
+                .release
+                .filter(|rule| !rules.blocked && rule.rule.conditions.is_empty())
+            else {
+                continue;
+            };
+            let current = run.account(account_id).await?;
+            let freeze = run.freeze(id).await?;
+            if current.bank != bank
+                || current.account_id != account_id
+                || !fraud::same_hold(row, &current, &freeze)
+            {
+                continue;
+            }
+            let trace = incoming(case, bank, account_id);
+            let proof = proof_for(
+                run,
+                case,
+                &current,
+                &trace,
+                freeze.amount,
+                &rule.rule.evidence,
+            )
+            .await?;
+            if !proof.missing.is_empty() {
+                continue;
+            }
+            let purpose = format!(
+                "reassess-release:{id}:{}:{}",
+                rule.basis,
+                proof.ids.join(",")
+            );
+            queue(run,case,bank,&purpose,json!({"type":"RELEASE_FREEZE","account_id":account_id,
+                "freeze_id":id,"amount":freeze.amount,"basis":rule.basis,"evidence":proof.ids,
+                "assessment":assessment.key,"reason":"Bank records from reassessment do not support retaining our hold."})).await?;
+        }
+        Ok(())
     }
 
     async fn check_police_report(
@@ -614,7 +841,21 @@ impl Engine {
             } else {
                 Outcome::ReleaseRefused
             }
-        } else if case.root.is_none() {
+        } else if case.root.is_none()
+            || !case.intent_conflict
+                && matches!(
+                    case.intent,
+                    Intent::Question | Intent::Spam | Intent::GoodsDispute
+                )
+            || case.assessments.iter().any(|a| {
+                Some(a.account.as_str()) == case.receiver.as_deref()
+                    && a.tier == AssessmentTier::Honest
+            }) && frozen == 0
+                && !case
+                    .assessments
+                    .iter()
+                    .any(|a| matches!(a.tier, AssessmentTier::Involved | AssessmentTier::Suspected))
+        {
             Outcome::Rejected
         } else if stolen > 0 && frozen >= stolen {
             Outcome::Recovered
@@ -957,21 +1198,8 @@ pub(super) async fn release_source(
 }
 
 pub(super) fn release_verified_error(case: &Case, account: &Account) -> bool {
-    case.record["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|step| {
-            step["kind"] == "JUDGE"
-                && step["bank"] == account.bank
-                && step["subject_account"] == account.account_id
-                && matches!(
-                    step["result"].as_str(),
-                    Some("HONEST" | "INVOLVED" | "UNCERTAIN")
-                )
-        })
-        .is_some_and(|step| step["result"] == "HONEST")
+    case.assessment(&account.bank, &account.account_id)
+        .is_some_and(|decision| decision.tier == AssessmentTier::Honest)
 }
 
 async fn checked_root(
@@ -1053,16 +1281,138 @@ async fn reconcile_case(
     }
 }
 
+fn digest(value: &Value) -> Result<String, Error> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).map_err(|_| Error::InvalidResponse)?)
+    ))
+}
+
+async fn conversation(run: &CityRun, case: &Case) -> Result<(String, bool), Error> {
+    let turns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind,text FROM (
+           SELECT e.n,'report'::text AS kind,e.payload->>'text' AS text
+           FROM city_events e JOIN engine_callers c ON c.run_id=e.run_id AND c.message_id=e.payload->>'id'
+           WHERE e.run_id=$1 AND e.kind='MESSAGE' AND c.case_id=$2 AND e.processed_at IS NOT NULL
+           UNION ALL
+           SELECT e.n,'answer',e.payload->>'text' FROM city_events e
+           JOIN engine_callers c ON c.run_id=e.run_id AND c.message_id=e.payload->>'message_id'
+           WHERE e.run_id=$1 AND e.kind='CALLER_UPDATE' AND c.case_id=$2 AND e.processed_at IS NOT NULL
+             AND e.payload->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','PAYMENT_PROOF')
+           UNION ALL
+           SELECT e.n,'answer',e.payload->'result'->>'text'
+           FROM city_events e JOIN engine_actions a ON a.city_action=e.payload->>'action_id'
+           WHERE e.run_id=$1 AND e.kind='ACTION_RESULT' AND a.case_id=$2 AND a.state='done' AND e.processed_at IS NOT NULL
+             AND a.request->>'type'='ASK_CALLER' AND a.request->>'info' IN ('HOW_IT_HAPPENED','TRANSACTION_ID','PAYMENT_PROOF')
+             AND e.payload->'result'->>'status'='AVAILABLE'
+         ) turns WHERE text IS NOT NULL AND length(trim(text))>0 ORDER BY n",
+    ).bind(run.id).bind(&case.id).fetch_all(&run.city.pool).await?;
+    let revised = turns.len() > 1 || turns.first().is_some_and(|(kind, _)| kind == "answer");
+    let mut story = String::new();
+    for (kind, text) in turns {
+        if story.len() >= 16_384 {
+            break;
+        }
+        story.push_str(if kind == "report" {
+            "Caller report (claim):\n"
+        } else {
+            "Caller answer (claim):\n"
+        });
+        let mut end = text.len().min(16_384usize.saturating_sub(story.len()));
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        story.push_str(&text[..end]);
+        story.push('\n');
+    }
+    Ok((story, revised))
+}
+
+struct Reads {
+    primary: ai::AiResult<Claim>,
+    retry: Option<ai::AiResult<Claim>>,
+}
+
+impl Reads {
+    fn value(&self) -> &ai::AiResult<Claim> {
+        self.retry
+            .as_ref()
+            .filter(|retry| !retry.uncertain && retry.value.intent != Intent::Other)
+            .unwrap_or(&self.primary)
+    }
+
+    fn conflicts(&self) -> bool {
+        self.retry.as_ref().is_some_and(|retry| {
+            !retry.uncertain && intent_conflicts(self.primary.value.intent, retry.value.intent)
+        })
+    }
+}
+
+fn intent_conflicts(a: Intent, b: Intent) -> bool {
+    let non_theft = |intent| {
+        matches!(
+            intent,
+            Intent::GoodsDispute | Intent::Spam | Intent::Question
+        )
+    };
+    (a == Intent::Theft && non_theft(b)) || (b == Intent::Theft && non_theft(a))
+}
+
+async fn read_claim(
+    ai: &ai::AiClient,
+    scope: BudgetScope<'_>,
+    story: &str,
+    pdf: Option<&[u8]>,
+) -> Reads {
+    let primary = ai.read(scope, story, pdf).await;
+    let retry = if primary.value.intent == Intent::Other || primary.uncertain {
+        Some(ai.read_strong(scope, story, pdf).await)
+    } else {
+        None
+    };
+    Reads { primary, retry }
+}
+
+fn record_reads(case: &mut Case, key: &str, at: &str, bank: &str, reads: &Reads) {
+    for (key, read) in [
+        (key.to_owned(), Some(&reads.primary)),
+        (format!("{key}:retry"), reads.retry.as_ref()),
+    ] {
+        if let Some(read) = read {
+            case.step(
+                &key,
+                at,
+                bank,
+                "READ",
+                "Caller claim interpreted",
+                if read.uncertain {
+                    "UNCERTAIN"
+                } else {
+                    "UNVERIFIED"
+                },
+                read.reason,
+                read.usage.as_ref(),
+            );
+        }
+    }
+}
+
 async fn persist_reply(
     run: &CityRun,
     n: i64,
     reply: &str,
-    read: Option<&ai::Usage>,
+    reads: Option<&Reads>,
     write: Option<&ai::Usage>,
 ) -> Result<(), Error> {
-    let cost = read
-        .map_or(0, |usage| usage.cost_microusd)
-        .saturating_add(write.map_or(0, |usage| usage.cost_microusd));
+    let cost = reads
+        .into_iter()
+        .flat_map(|reads| [Some(&reads.primary), reads.retry.as_ref()])
+        .flatten()
+        .filter_map(|read| read.usage.as_ref())
+        .chain(write)
+        .fold(0_i64, |cost, usage| {
+            cost.saturating_add(usage.cost_microusd)
+        });
     sqlx::query("INSERT INTO engine_replies(run_id,n,reply,cost_microusd) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
         .bind(run.id).bind(n).bind(reply).bind(i64::try_from(cost).unwrap_or(i64::MAX)).execute(&run.city.pool).await?;
     Ok(())
@@ -1114,7 +1464,7 @@ async fn link_receiver(run: &CityRun, case: &mut Case, receiver: &str) -> Result
             && !links.iter().any(|id| id == &case.id)
         {
             links.push(json!(case.id));
-            other.save(run, false).await?;
+            other.save(run, !other.closed).await?;
         }
         ids.push(other.id);
     }
@@ -1142,16 +1492,6 @@ async fn correction_count(
     .await?)
 }
 
-fn independent_signal(row: &trace::AccountTrace) -> bool {
-    let risk = &row.risk;
-    !risk.prior_deal_hint
-        && (risk.new_sender_count >= 2
-            || risk.rapid_share_percent >= 50
-            || risk
-                .sim_change_minutes
-                .is_some_and(|mins| (0..4320).contains(&mins)))
-}
-
 fn convert<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, Error> {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
@@ -1164,18 +1504,6 @@ fn language(text: &str) -> Language {
     } else {
         Language::En
     }
-}
-
-fn explicit_theft(text: &str) -> bool {
-    let text = text.trim().to_ascii_lowercase();
-    [
-        "i did not authorize",
-        "i didn't authorize",
-        "i did not make this transfer",
-        "i never made this transfer",
-    ]
-    .iter()
-    .any(|phrase| text.starts_with(phrase))
 }
 
 fn known_account(token: &str) -> bool {
