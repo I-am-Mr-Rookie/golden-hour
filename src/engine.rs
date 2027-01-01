@@ -203,7 +203,7 @@ impl Engine {
             }
             let mut case = Case::decode(raw)?;
             if clock.closing() && !case.closed {
-                self.collect_judgments(&mut case, clock).await;
+                self.collect_judgments(run, &mut case, clock).await?;
                 self.finish(run, &mut case, clock).await?;
             } else if !clock.closing()
                 && let Err(error) = self.investigate(run, &mut case, clock).await

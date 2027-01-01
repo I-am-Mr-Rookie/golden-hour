@@ -196,7 +196,7 @@ impl Engine {
         }
         case.next_hold_review = fraud::next_review(case, clock.at);
         case.next_judge_review = None;
-        self.collect_judgments(case, clock).await;
+        self.collect_judgments(run, case, clock).await?;
         if case.closed && case.root.is_none() {
             return case.save(run, false).await;
         }
@@ -601,7 +601,8 @@ impl Engine {
                         inputs,
                     ),
                     clock,
-                );
+                )
+                .await?;
                 case.next_judge_review =
                     Some((clock.at + chrono::TimeDelta::minutes(1)).to_rfc3339());
             }

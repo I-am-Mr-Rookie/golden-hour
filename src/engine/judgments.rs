@@ -1,29 +1,23 @@
 use super::{Case, Engine};
 use crate::{
     ai::{AiResult, BudgetScope, Claim, Disposition, Evidence, JUDGE_VALIDATED, Verdict},
-    city::CityRun,
+    city::{CityRun, Error},
     runtime::Clock,
 };
-use serde_json::json;
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
-use tokio::task::JoinHandle;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
-#[derive(Default)]
-pub(super) struct Jobs(Mutex<HashMap<String, Job>>);
-struct Job {
-    case: String,
-    bank: String,
-    started_at: String,
-    started: Instant,
-    handle: JoinHandle<AiResult<Verdict>>,
+pub(super) struct Jobs(Arc<Semaphore>);
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(8)))
+    }
 }
 
 impl Engine {
-    pub(super) fn start_judgment(
+    pub(super) async fn start_judgment(
         &self,
         run: &CityRun,
         case: &Case,
@@ -31,115 +25,162 @@ impl Engine {
         key: &str,
         (claim, inputs): (Claim, Vec<Evidence>),
         clock: &Clock,
-    ) {
+    ) -> Result<(), Error> {
         let Some(ai) = self.ai.clone().filter(|_| !clock.closing()) else {
-            return;
+            return Ok(());
         };
-        let mut jobs = self.judgments.0.lock().expect("judge queue lock");
-        jobs.retain(|_, job| {
-            if job.started.elapsed() < Duration::from_secs(120) {
-                return true;
-            }
-            job.handle.abort();
-            false
-        });
-        if jobs.len() >= 8
-            || jobs.contains_key(key)
-            || jobs.values().filter(|job| job.case == case.id).count() >= 2
-        {
-            return;
+        let Ok(slot) = self.judgments.0.clone().try_acquire_owned() else {
+            return Ok(());
+        };
+        let requested = clock.at.to_rfc3339();
+        let pool = &run.city.pool;
+        let inserted = sqlx::query(
+            "INSERT INTO engine_judgments (case_id,evidence_key,bank,requested_at)
+             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+        )
+        .bind(&case.id)
+        .bind(key)
+        .bind(bank)
+        .bind(&requested)
+        .execute(pool)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(());
         }
+
+        // Claim the digest before paying. A crash may lose a verdict, but cannot rerun the same charge.
+        let (pool, case_id, key) = (pool.clone(), case.id.clone(), key.to_owned());
         let caller = case.customer.clone();
         let scope = run.id.to_string();
-        let handle = tokio::spawn(async move {
-            ai.judge(
-                BudgetScope {
-                    caller: &caller,
-                    run: &scope,
-                },
-                &claim,
-                &inputs,
+        tokio::spawn(async move {
+            let _slot = slot;
+            let result = ai
+                .judge(
+                    BudgetScope {
+                        caller: &caller,
+                        run: &scope,
+                    },
+                    &claim,
+                    &inputs,
+                )
+                .await;
+            if sqlx::query(
+                "UPDATE engine_judgments SET result=$3 WHERE case_id=$1 AND evidence_key=$2",
             )
+            .bind(&case_id)
+            .bind(&key)
+            .bind(model_data(result))
+            .execute(&pool)
             .await
+            .is_err()
+            {
+                tracing::warn!("Could not persist sanitized judge result");
+            }
         });
-        jobs.insert(
-            key.into(),
-            Job {
-                case: case.id.clone(),
-                bank: bank.into(),
-                started_at: clock.at.to_rfc3339(),
-                started: Instant::now(),
-                handle,
-            },
-        );
+        Ok(())
     }
 
-    pub(super) async fn collect_judgments(&self, case: &mut Case, clock: &Clock) {
-        let done = {
-            let mut jobs = self.judgments.0.lock().expect("judge queue lock");
-            let keys: Vec<_> = jobs
-                .iter()
-                .filter(|(_, job)| job.case == case.id && job.handle.is_finished())
-                .map(|(key, _)| key.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| jobs.remove(&key).map(|job| (key, job)))
-                .collect::<Vec<_>>()
-        };
-        for (key, job) in done {
-            let Ok(result) = job.handle.await else {
-                continue;
-            };
-            let verdict = &result.value;
-            let cites_bank = ["current_trace", "account_activity"]
-                .iter()
-                .all(|id| verdict.evidence_ids.iter().any(|cited| cited == id));
-            let has_verdict = result.reason == JUDGE_VALIDATED;
-            let decision = if !has_verdict {
-                "WITHHELD_INVALID_OR_UNAVAILABLE"
-            } else if result.uncertain {
-                "WITHHELD_UNCERTAIN"
-            } else if !cites_bank {
-                "WITHHELD_MISSING_BANK_CITATIONS"
-            } else {
-                "VALIDATED"
-            };
+    pub(super) async fn collect_judgments(
+        &self,
+        run: &CityRun,
+        case: &mut Case,
+        clock: &Clock,
+    ) -> Result<(), Error> {
+        let results: Vec<(String, String, String, Option<Value>)> = sqlx::query_as(
+            "SELECT evidence_key,bank,requested_at,result FROM engine_judgments WHERE case_id=$1
+             AND (result IS NOT NULL OR started_at <= clock_timestamp()-interval '2 minutes')
+             ORDER BY started_at,evidence_key",
+        )
+        .bind(&case.id)
+        .fetch_all(&run.city.pool)
+        .await?;
+        for (key, bank, requested_at, result) in results {
             let audit_key = format!("model:{key}");
-            let outcome = if decision == "VALIDATED" {
-                match verdict.disposition {
-                    Disposition::Honest => "HONEST",
-                    Disposition::Involved => "INVOLVED",
-                    Disposition::Unclear => "UNCLEAR",
-                }
-            } else {
-                decision
-            };
+            if case.record["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|step| step["key"] == audit_key)
+            {
+                continue;
+            }
+            let mut result = result.unwrap_or_else(|| json!({
+                "validation":"WITHHELD_INTERRUPTED","outcome":"WITHHELD_INTERRUPTED",
+                "reason":"The judge result was interrupted or could not be stored; unchanged evidence will not be billed again."
+            }));
+            let at = clock.at.to_rfc3339();
+            let cost = result["usage"]["cost_microusd"]
+                .as_i64()
+                .unwrap_or_default() as f64
+                / 1_000_000.0;
+            let outcome = result["outcome"].as_str().ok_or(Error::Storage)?;
+            let reason = result["reason"].as_str().ok_or(Error::Storage)?;
             case.step(
                 &audit_key,
-                &clock.at.to_rfc3339(),
-                &job.bank,
+                &at,
+                &bank,
                 "JUDGE",
                 "Model judgment received",
                 outcome,
-                if has_verdict {
-                    verdict.reason.as_str()
-                } else {
-                    result.reason
-                },
-                result.usage.as_ref(),
+                reason,
+                None,
             );
+            let usage = result["usage"].take();
+            result["evidence_hash"] = json!(key.rsplit(':').next());
+            result["requested_at"] = json!(requested_at);
+            result["observed_at"] = json!(at);
             if let Some(step) = case.record["steps"]
                 .as_array_mut()
-                .and_then(|steps| steps.iter_mut().find(|step| step["key"] == audit_key))
+                .and_then(|steps| steps.last_mut())
             {
-                step["model_decision"] = json!({"verdict":has_verdict.then_some(verdict.disposition),
-                    "confidence":has_verdict.then_some(verdict.confidence),
-                    "citations":verdict.evidence_ids,"reason":if has_verdict { verdict.reason.as_str() } else { result.reason },
-                    "uncertainty":verdict.uncertainty,
-                    "validation":decision,"requested_at":job.started_at,"observed_at":clock.at.to_rfc3339()});
+                for key in [
+                    "model",
+                    "input_tokens",
+                    "output_tokens",
+                    "cached_tokens",
+                    "estimated",
+                ] {
+                    step[key] = usage[key].clone();
+                }
+                step["cost_usd"] = json!(cost);
+                step["usage"] = usage;
+                step["model_decision"] = result;
             }
+            case.record["llm_cost_usd"] =
+                json!(case.record["llm_cost_usd"].as_f64().unwrap_or_default() + cost);
         }
+        Ok(())
     }
+}
+
+fn model_data(result: AiResult<Verdict>) -> Value {
+    let verdict = &result.value;
+    let cites_bank = ["current_trace", "account_activity"]
+        .iter()
+        .all(|id| verdict.evidence_ids.iter().any(|cited| cited == id));
+    let has_verdict = result.reason == JUDGE_VALIDATED;
+    let decision = if !has_verdict {
+        "WITHHELD_INVALID_OR_UNAVAILABLE"
+    } else if result.uncertain {
+        "WITHHELD_UNCERTAIN"
+    } else if !cites_bank {
+        "WITHHELD_MISSING_BANK_CITATIONS"
+    } else {
+        "VALIDATED"
+    };
+    let outcome = if decision == "VALIDATED" {
+        match verdict.disposition {
+            Disposition::Honest => "HONEST",
+            Disposition::Involved => "INVOLVED",
+            Disposition::Unclear => "UNCLEAR",
+        }
+    } else {
+        decision
+    };
+    json!({"verdict":has_verdict.then_some(verdict.disposition),
+        "confidence":has_verdict.then_some(verdict.confidence),
+        "citations":verdict.evidence_ids,"reason":if has_verdict { verdict.reason.as_str() } else { result.reason },
+        "uncertainty":verdict.uncertainty,"validation":decision,"outcome":outcome,"usage":result.usage})
 }
 
 #[cfg(test)]
@@ -195,10 +236,26 @@ mod tests {
             "synthetic",
         )
         .unwrap();
-        let run = city.bind_run(91, "synthetic".into());
+        let run_id: i64 = sqlx::query_scalar(
+            "INSERT INTO city_runs(city_url,city_instance,external_run_id)
+            VALUES ($1,'synthetic','synthetic') RETURNING id",
+        )
+        .bind(&city.source.city_url)
+        .fetch_one(&city.pool)
+        .await
+        .unwrap();
+        let run = city.bind_run(run_id, "synthetic".into());
         let mut case = Case::decode(json!({"id":"case-synthetic","city_case":"city-synthetic","opened_n":1,
             "bank":"SYN","customer":"caller-synthetic","message":"message-synthetic","language":"en","intent":"theft",
             "source_accounts":[],"evidence":[],"closed":false,"record":{"steps":[],"llm_cost_usd":0.0}})).unwrap();
+        sqlx::query("INSERT INTO engine_cases(id,run_id,city_case,state) VALUES ($1,$2,$3,$4)")
+            .bind(&case.id)
+            .bind(run_id)
+            .bind(&case.city_case)
+            .bind(serde_json::to_value(&case).unwrap())
+            .execute(&city.pool)
+            .await
+            .unwrap();
         let clock = Clock::fixture(
             parse_time("2041-07-01T12:00:00Z").unwrap(),
             parse_time("2041-07-01T13:00:00Z").unwrap(),
@@ -227,8 +284,14 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            engine.start_judgment(&run, &case, "SYN", key, inputs(index), &clock);
-            engine.start_judgment(&run, &case, "SYN", key, inputs(index), &clock);
+            engine
+                .start_judgment(&run, &case, "SYN", key, inputs(index), &clock)
+                .await
+                .unwrap();
+            engine
+                .start_judgment(&run, &case, "SYN", key, inputs(index), &clock)
+                .await
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
                 while calls.load(Ordering::SeqCst) == index {
                     tokio::task::yield_now().await;
@@ -236,12 +299,18 @@ mod tests {
             })
             .await
             .unwrap();
-            engine.collect_judgments(&mut case, &clock).await;
+            engine
+                .collect_judgments(&run, &mut case, &clock)
+                .await
+                .unwrap();
             assert_eq!(case.record["steps"].as_array().unwrap().len(), index);
             gate.add_permits(1);
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    engine.collect_judgments(&mut case, &clock).await;
+                    engine
+                        .collect_judgments(&run, &mut case, &clock)
+                        .await
+                        .unwrap();
                     if case.record["steps"].as_array().unwrap().len() > index {
                         break;
                     }
@@ -253,6 +322,19 @@ mod tests {
             assert_eq!(case.record["steps"][index]["result"], expected);
             assert!(case.record["steps"][index]["usage"]["input_tokens"].is_number());
         }
+        let mut restarted = Engine::new(city.pool.clone());
+        restarted.ai = engine.ai.clone();
+        restarted
+            .start_judgment(&run, &case, "SYN", "revised", inputs(1), &clock)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM engine_judgments")
+                .fetch_one(&city.pool)
+                .await
+                .unwrap(),
+            2
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(!case.record.to_string().contains("synthetic-private-claim"));
         provider.abort();
