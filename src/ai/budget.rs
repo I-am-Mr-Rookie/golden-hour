@@ -1,0 +1,264 @@
+use sqlx::PgPool;
+
+use super::{AiError, BudgetScope};
+
+const DAY_SECONDS: i64 = 86_400;
+const PRE_MAX: i64 = 15_000_000;
+const JUDGING_MAX: i64 = 25_000_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct Caps {
+    pre: i64,
+    judge: i64,
+    judge_at: Option<i64>,
+    caller: i64,
+    run: i64,
+}
+
+impl Caps {
+    pub(super) fn from_env() -> Result<Self, AiError> {
+        let judge_at = super::env_text("AI_JUDGING_START_UNIX")?
+            .map(|value| positive(&value))
+            .transpose()?;
+        let caps = Self {
+            pre: setting("AI_DAILY_MICROUSD", 5_000_000)?,
+            judge: setting("AI_JUDGING_MICROUSD", JUDGING_MAX)?,
+            judge_at,
+            caller: setting("AI_CALLER_DAILY_MICROUSD", 750_000)?,
+            run: setting("AI_RUN_MICROUSD", 4_000_000)?,
+        };
+        if caps.pre > PRE_MAX || caps.judge > JUDGING_MAX {
+            return Err(AiError::new("Invalid AI spend limits"));
+        }
+        Ok(caps)
+    }
+}
+
+pub(super) fn positive(value: &str) -> Result<i64, AiError> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| AiError::new("Invalid numeric AI setting"))
+}
+
+fn setting(name: &str, default: i64) -> Result<i64, AiError> {
+    super::env_text(name)?.map_or(Ok(default), |value| positive(&value))
+}
+
+struct Bucket<'a> {
+    kind: &'static str,
+    window: i64,
+    subject: &'a str,
+    limit: i64,
+}
+
+fn buckets(caps: Caps, scope: BudgetScope<'_>, at: i64) -> [Bucket<'_>; 4] {
+    let judging = caps.judge_at.is_some_and(|start| at >= start);
+    let phase = i64::from(judging);
+    let day = at.div_euclid(DAY_SECONDS) * 2 + phase;
+    let global = if judging { caps.judge } else { caps.pre };
+    [
+        Bucket {
+            kind: "phase",
+            window: phase,
+            subject: "",
+            limit: global,
+        },
+        Bucket {
+            kind: "day",
+            window: day,
+            subject: "",
+            limit: global,
+        },
+        Bucket {
+            kind: "caller",
+            window: day,
+            subject: scope.caller,
+            limit: caps.caller,
+        },
+        Bucket {
+            kind: "run",
+            window: 0,
+            subject: scope.run,
+            limit: caps.run,
+        },
+    ]
+}
+
+pub(super) struct Hold<'a> {
+    buckets: [Bucket<'a>; 4],
+    pub(super) micros: i64,
+}
+
+pub(super) async fn reserve<'a>(
+    pool: &PgPool,
+    caps: Caps,
+    scope: BudgetScope<'a>,
+    micros: i64,
+    headroom: i64,
+) -> Result<Option<Hold<'a>>, AiError> {
+    let now =
+        sqlx::query_scalar::<_, i64>("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| AiError::new("AI budget unavailable"))?;
+    reserve_at(pool, caps, scope, micros, headroom, now).await
+}
+
+async fn reserve_at<'a>(
+    pool: &PgPool,
+    caps: Caps,
+    scope: BudgetScope<'a>,
+    micros: i64,
+    headroom: i64,
+    now: i64,
+) -> Result<Option<Hold<'a>>, AiError> {
+    let buckets = buckets(caps, scope, now);
+    let Some(required) = micros.checked_add(headroom) else {
+        return Ok(None);
+    };
+    if micros <= 0 || buckets.iter().any(|bucket| bucket.limit < required) {
+        return Ok(None);
+    }
+    let budget_error = |_| AiError::new("AI budget unavailable");
+    let mut tx = pool.begin().await.map_err(budget_error)?;
+    for bucket in &buckets {
+        let row = sqlx::query(
+            "INSERT INTO ai_spend (kind, bucket, subject, micros) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (kind, bucket, subject) DO UPDATE
+             SET micros = ai_spend.micros + EXCLUDED.micros
+             WHERE ai_spend.micros <= $5",
+        )
+        .bind(bucket.kind)
+        .bind(bucket.window)
+        .bind(bucket.subject)
+        .bind(micros)
+        .bind(bucket.limit - required)
+        .execute(&mut *tx)
+        .await
+        .map_err(budget_error)?;
+        if row.rows_affected() == 0 {
+            tx.rollback().await.map_err(budget_error)?;
+            return Ok(None);
+        }
+    }
+    tx.commit().await.map_err(budget_error)?;
+    Ok(Some(Hold { buckets, micros }))
+}
+
+impl Hold<'_> {
+    pub(super) async fn settle(self, pool: &PgPool, actual: i64) -> Result<(), AiError> {
+        let delta = actual - self.micros;
+        if delta == 0 {
+            return Ok(());
+        }
+        let settle_error = |_| AiError::new("AI usage could not be settled");
+        let mut tx = pool.begin().await.map_err(settle_error)?;
+        for bucket in self.buckets {
+            let row = sqlx::query(
+                "UPDATE ai_spend SET micros = micros + $4
+                 WHERE kind = $1 AND bucket = $2 AND subject = $3",
+            )
+            .bind(bucket.kind)
+            .bind(bucket.window)
+            .bind(bucket.subject)
+            .bind(delta)
+            .execute(&mut *tx)
+            .await
+            .map_err(settle_error)?;
+            if row.rows_affected() != 1 {
+                return Err(AiError::new("AI reservation missing"));
+            }
+        }
+        tx.commit().await.map_err(settle_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAPS: Caps = Caps {
+        pre: 100,
+        judge: 100,
+        judge_at: Some(DAY_SECONDS + 30),
+        caller: 70,
+        run: 100,
+    };
+    const SCOPE: BudgetScope<'_> = BudgetScope {
+        caller: "opaque-a",
+        run: "synthetic-a",
+    };
+
+    #[test]
+    fn phase_switch_gives_judging_its_own_ledger() {
+        let before = buckets(CAPS, SCOPE, DAY_SECONDS + 29);
+        let after = buckets(CAPS, SCOPE, DAY_SECONDS + 30);
+        assert_ne!(before[0].window, after[0].window);
+        assert_ne!(before[2].window, after[2].window);
+        assert_eq!(before[3].window, after[3].window);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Postgres test database"]
+    async fn postgres_caps_survive_restart_and_deny_concurrent_overspend() {
+        let url = std::env::var("R4_TEST_DATABASE_URL").expect("disposable database required");
+        let pool = PgPool::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0004_ai.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (left, right) = tokio::join!(
+            reserve_at(&pool, CAPS, SCOPE, 60, 0, DAY_SECONDS),
+            reserve_at(&pool, CAPS, SCOPE, 60, 0, DAY_SECONDS)
+        );
+        assert_ne!(left.unwrap().is_some(), right.unwrap().is_some());
+        pool.close().await;
+
+        let pool = PgPool::connect(&url).await.unwrap();
+        assert!(
+            reserve_at(&pool, CAPS, SCOPE, 11, 0, DAY_SECONDS)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let hold = reserve_at(&pool, CAPS, SCOPE, 10, 0, DAY_SECONDS)
+            .await
+            .unwrap()
+            .unwrap();
+        hold.settle(&pool, 0).await.unwrap();
+        let other = BudgetScope {
+            caller: "opaque-b",
+            run: SCOPE.run,
+        };
+        assert!(
+            reserve_at(&pool, CAPS, other, 41, 0, DAY_SECONDS)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reserve_at(&pool, CAPS, SCOPE, 40, 0, DAY_SECONDS + 30)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let next = BudgetScope {
+            caller: SCOPE.caller,
+            run: "synthetic-next",
+        };
+        assert!(
+            reserve_at(&pool, CAPS, next, 70, 0, 2 * DAY_SECONDS)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reserve_at(&pool, CAPS, next, 60, 0, 2 * DAY_SECONDS)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
