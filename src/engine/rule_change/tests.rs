@@ -36,6 +36,7 @@ fn two_readings_agree_on_rules_not_quote_or_evidence_order() {
 
 #[tokio::test]
 async fn failed_check_then_two_valid_reads_and_no_fourth_attempt() {
+    let source = "Trace and statement required for a freeze.";
     let good = reading(clause(), "Trace and statement required.");
     let reads = std::cell::RefCell::new(
         vec![
@@ -45,10 +46,10 @@ async fn failed_check_then_two_valid_reads_and_no_fourth_attempt() {
         ]
         .into_iter(),
     );
-    let (card, audit) = agreed_read(|tier, feedback| {
+    let (card, audit) = agreed_read(source, |tier, feedback| {
         let i = reads.borrow().len();
         assert_eq!(matches!(tier, ModelTier::Strong), i == 1);
-        assert_eq!(feedback.is_some(), i == 1);
+        assert_eq!(feedback.is_some(), i == 2);
         std::future::ready(reads.borrow_mut().next().unwrap().map(|card| (card, None)))
     })
     .await;
@@ -56,7 +57,7 @@ async fn failed_check_then_two_valid_reads_and_no_fourth_attempt() {
     assert_eq!(audit.len(), 3);
 
     let calls = std::cell::Cell::new(0);
-    let (card, audit) = agreed_read(|_, _| {
+    let (card, audit) = agreed_read(source, |_, _| {
         calls.set(calls.get() + 1);
         std::future::ready(if calls.get() == 2 {
             Ok((good.clone(), None))
@@ -66,8 +67,84 @@ async fn failed_check_then_two_valid_reads_and_no_fourth_attempt() {
     })
     .await;
     assert!(card.is_err());
-    assert_eq!(audit.len(), 3);
-    assert_eq!(calls.get(), 3);
+    assert_eq!(audit.len(), 4);
+    assert_eq!(calls.get(), 4);
+}
+
+#[tokio::test]
+async fn empty_small_reads_retry_with_feedback_and_two_strong_reads_agree() {
+    let missing = "document mentions bank actions but extracted no actionable clause";
+    for source in [
+        "পর্যালোচনায় থাকা ফ্রিজ নিশ্চিত করতে ট্রেস ও অভিযোগকারীর বক্তব্য লাগবে।",
+        "Confirm earlier freezes with a trace and a statement.",
+    ] {
+        let doc: Document = serde_json::from_value(json!({
+            "id":"fixture-replacement", "issuer":"NEON", "title":"Fixture circular",
+            "issued":"2040-01-12", "effective":"2040-01-13", "body":source,
+        }))
+        .unwrap();
+        let empty = empty_read(&doc);
+        let actionable = validate(
+            &doc,
+            "",
+            serde_json::from_value(json!({
+                "kind":"CIRCULAR", "confirm":{"quote":source,"rule":{
+                    "evidence":["TRACE","STATEMENT"],"additional":[],"before_expiry":false
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut calls = 0;
+        let (result, audit) = agreed_read(source, |tier, feedback| {
+            calls += 1;
+            assert_eq!(matches!(tier, ModelTier::Strong), calls >= 3);
+            assert_eq!(
+                feedback.as_ref().map(ReadError::reason),
+                [None, Some(missing), Some(missing), None][calls - 1],
+            );
+            let card = if calls <= 2 { &empty } else { &actionable };
+            std::future::ready(Ok((card.clone(), None)))
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), actionable);
+        assert_eq!(calls, 4);
+        assert_eq!(audit.len(), 4);
+        assert_eq!(audit[0]["reason"], missing);
+        assert_eq!(audit[1]["reason"], missing);
+    }
+}
+
+#[tokio::test]
+async fn matching_notice_reads_fail_without_escalating() {
+    let source = "The previous circular is withdrawn as of the date of this notice.";
+    let doc: Document = serde_json::from_value(json!({
+        "id":"fixture-notice", "issuer":"NEON", "title":"Fixture notice",
+        "issued":"2040-01-12", "effective":"2040-01-13", "body":source,
+    }))
+    .unwrap();
+    let empty = empty_read(&doc);
+    let (result, audit) = agreed_read(source, |tier, feedback| {
+        assert!(matches!(tier, ModelTier::Small));
+        assert!(feedback.is_none());
+        std::future::ready(Ok((empty.clone(), None)))
+    })
+    .await;
+    assert_eq!(
+        result.unwrap_err(),
+        "The new document does not authorize any bank action."
+    );
+    assert_eq!(audit.len(), 2);
+}
+
+fn empty_read(doc: &Document) -> RuleCard {
+    validate(
+        doc,
+        "",
+        serde_json::from_value(json!({"kind":"CIRCULAR"})).unwrap(),
+    )
+    .unwrap()
 }
 
 #[ignore = "requires disposable PostgreSQL"]

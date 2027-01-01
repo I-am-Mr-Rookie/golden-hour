@@ -146,7 +146,7 @@ impl Engine {
             }
         };
         let (doc_ref, pdf_ref, text_ref) = (&doc, pdf.as_deref(), &text);
-        let (result, mut attempts) = agreed_read(|tier, feedback| async move {
+        let (result, mut attempts) = agreed_read(text.as_str(), |tier, feedback| async move {
             rules::extract_prepared(
                 ai,
                 budget,
@@ -167,18 +167,6 @@ impl Engine {
             Ok(card) => card,
             Err(reason) => return failed(reason, attempts),
         };
-        let extraction = card.extraction();
-        if extraction.permanent.is_none()
-            && extraction.temporary.is_none()
-            && extraction.confirm.is_none()
-            && extraction.release.is_none()
-            && extraction.channel.is_none()
-        {
-            return failed(
-                "The new document does not authorize any bank action.",
-                attempts,
-            );
-        }
         if book
             .apply_change(&scope, at, bank, old, &doc, Some(card.clone()))
             .is_err()
@@ -284,21 +272,58 @@ fn attempt(stage: &str, reason: &str, usage: Option<&Usage>) -> Value {
     json!({"stage":stage,"reason":reason,"usage":usage})
 }
 
+fn has_actionable_clause(card: &RuleCard) -> bool {
+    let x = card.extraction();
+    x.permanent.is_some()
+        || x.temporary.is_some()
+        || x.confirm.is_some()
+        || x.release.is_some()
+        || x.channel.is_some()
+}
+
 async fn agreed_read<F>(
+    text: &str,
     mut read: impl FnMut(ModelTier, Option<ReadError>) -> F,
 ) -> (Result<RuleCard, &'static str>, Vec<Value>)
 where
     F: Future<Output = Result<(RuleCard, Option<Usage>), ReadError>>,
 {
+    let text = text.to_ascii_lowercase();
+    // shortcut: keywords only trigger retries, extend the list if new terms are missed.
+    let mentions_action = [
+        "freeze",
+        "freezing",
+        "frozen",
+        "confirm",
+        "release",
+        "channel",
+        "ফ্রিজ",
+        "স্থায়ী",
+        "স্থায়ী",
+        "তুলে নে",
+        "পর্যালোচনা",
+        "নিশ্চিত",
+        "চ্যানেল",
+    ]
+    .iter()
+    .any(|term| text.contains(term));
     let mut prior = Vec::new();
     let mut audit = Vec::new();
     let mut feedback = None;
-    for (index, tier) in [ModelTier::Small, ModelTier::Small, ModelTier::Strong]
-        .into_iter()
-        .enumerate()
-    {
-        let stage = ["FIRST", "INDEPENDENT", "ARBITRATION"][index];
-        match read(tier, if index == 2 { feedback.take() } else { None }).await {
+    for (tier, stage) in [
+        (ModelTier::Small, "FIRST"),
+        (ModelTier::Small, "INDEPENDENT"),
+        (ModelTier::Strong, "ARBITRATION"),
+        (ModelTier::Strong, "VERIFICATION"),
+    ] {
+        let result = read(tier, feedback.take()).await.and_then(|(card, usage)| {
+            if mentions_action && !has_actionable_clause(&card) {
+                Err(ReadError::missing_action_clause(usage))
+            } else {
+                Ok((card, usage))
+            }
+        });
+        match result {
             Ok((card, usage)) => {
                 audit.push(attempt(
                     stage,
@@ -306,7 +331,12 @@ where
                     usage.as_ref(),
                 ));
                 if prior.iter().any(|earlier| agreement(earlier, &card)) {
-                    return (Ok(card), audit);
+                    let result = if has_actionable_clause(&card) {
+                        Ok(card)
+                    } else {
+                        Err("The new document does not authorize any bank action.")
+                    };
+                    return (result, audit);
                 }
                 if !prior.is_empty() {
                     let mismatch = ReadError::disagreement();
