@@ -19,14 +19,16 @@ pub struct BudgetScope<'a> {
 
 impl BudgetScope<'_> {
     fn is_valid(self) -> bool {
-        [self.caller, self.run].into_iter().all(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || b"-_.:".contains(&ch))
-        })
+        valid_scope_id(self.caller) && valid_scope_id(self.run)
     }
+}
+
+fn valid_scope_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"-_.:".contains(&ch))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

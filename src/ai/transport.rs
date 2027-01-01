@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::{Client, Response, Url, header::HeaderValue};
 use serde_json::Value;
 
-use super::{AiError, env_text};
+use super::{AiError, env_text, valid_scope_id};
 
 const OPENAI: &str = "https://api.openai.com/v1/responses";
 const META: &str = "https://api.meta.ai/v1/responses";
@@ -42,12 +42,7 @@ impl Provider {
                     return Err(AiError::new("Benchmark mode cannot use paid providers"));
                 }
                 let url = benchmark_url(&base)?;
-                if !(super::BudgetScope {
-                    caller: &marker,
-                    run: &marker,
-                })
-                .is_valid()
-                {
+                if !valid_scope_id(&marker) {
                     return Err(AiError::new("Invalid benchmark run setting"));
                 }
                 let mut header = HeaderValue::from_str(&marker)
@@ -144,6 +139,7 @@ impl Provider {
                     unbilled: code.is_some() || status == 402,
                 })
             }
+            401 | 403 => Err(Failure::terminal("AI key rejected")),
             408 => Err(Failure::retry("AI timed out", RetryCause::Timeout)),
             500 | 502 | 503 | 504 => Err(Failure::retry(
                 "AI provider unavailable",

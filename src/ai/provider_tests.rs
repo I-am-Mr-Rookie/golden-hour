@@ -15,6 +15,7 @@ enum Reply {
     Slow,
     Down,
     Unauthorized,
+    Forbidden,
     Refusal,
     Invalid,
 }
@@ -34,6 +35,7 @@ async fn stub(
         Reply::Slow => tokio::time::sleep(Duration::from_secs(2)).await,
         Reply::Down => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
         Reply::Unauthorized => return (StatusCode::UNAUTHORIZED, Json(json!({}))),
+        Reply::Forbidden => return (StatusCode::FORBIDDEN, Json(json!({}))),
         _ => {}
     }
     let content = match reply {
@@ -149,6 +151,7 @@ async fn synthetic_provider_routes(pool: PgPool) {
             false,
         ),
         (Reply::Unauthorized, Reply::Healthy, None, false, true),
+        (Reply::Forbidden, Reply::Healthy, None, false, true),
         (Reply::Refusal, Reply::Healthy, None, false, false),
         (Reply::Invalid, Reply::Healthy, None, false, false),
     ]
@@ -172,7 +175,12 @@ async fn synthetic_provider_routes(pool: PgPool) {
                 assert_eq!(result.value.text, "ready");
                 result.usage
             }
-            Err(err) => err.usage.expect("metered attempt"),
+            Err(err) => {
+                if matches!(primary_reply, Reply::Unauthorized | Reply::Forbidden) {
+                    assert_eq!(err.reason, "AI key rejected");
+                }
+                err.usage.expect("metered attempt")
+            }
         };
         assert_eq!(usage.fallback_cause, reason);
         assert_eq!(
@@ -206,7 +214,7 @@ async fn synthetic_provider_routes(pool: PgPool) {
         .small
         .cost(client.small.context, OUTPUT_TOKENS, 0)
         .unwrap();
-    let seed = client.caps.caller_limit() - primary_hold - remaining;
+    let seed = client.caps.caller - primary_hold - remaining;
     budget::reserve(
         &pool,
         client.caps,

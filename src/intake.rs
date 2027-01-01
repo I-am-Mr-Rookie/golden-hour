@@ -13,8 +13,10 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json, value::RawValue};
-use sqlx::{PgPool, types::Json as PgJson};
+use sqlx::{PgConnection, PgPool, types::Json as PgJson};
 use subtle::ConstantTimeEq;
+
+pub(crate) const BANKS: [&str; 5] = ["BCB", "DOEL", "NEON", "OHB", "SKY"];
 
 #[derive(Clone)]
 pub(crate) struct Source {
@@ -146,7 +148,7 @@ async fn persist(
         return Ok(Ingested::ConnectionCheck);
     }
     let readable = shape::readable(&payload, kind) && shape::jsonb_safe(&payload, true);
-    let raw = (!readable).then(|| match raw {
+    let quarantine_raw = (!readable).then(|| match raw {
         Some(bytes) => Cow::Borrowed(bytes),
         None => Cow::Owned(payload.to_string()),
     });
@@ -164,14 +166,13 @@ async fn persist(
     .bind(external_id)
     .fetch_one(&mut *tx)
     .await?;
-    let stub;
-    let stored = if readable {
+    let stub = if readable {
         shape::normalize(&mut payload, true);
-        &payload
+        None
     } else {
-        stub = json!({"n": n, "kind": kind});
-        &stub
+        Some(json!({"n": n, "kind": kind}))
     };
+    let stored = stub.as_ref().unwrap_or(&payload);
     let inserted = sqlx::query(
         "INSERT INTO city_events (run_id,n,kind,payload,processed_at)
          VALUES ($1,$2,$3,$4,CASE WHEN $5 THEN NULL ELSE clock_timestamp() END)
@@ -188,33 +189,16 @@ async fn persist(
         == 1;
 
     if !inserted {
-        let (same, previous): (bool, Option<Vec<u8>>) = sqlx::query_as(
-            "SELECT e.payload=$3, q.raw_payload FROM city_events e
-             LEFT JOIN city_event_quarantine q USING (run_id,n) WHERE e.run_id=$1 AND e.n=$2",
+        verify_duplicate(
+            &mut tx,
+            run_id,
+            n,
+            stub.as_ref(),
+            &mut payload,
+            quarantine_raw.as_deref(),
         )
-        .bind(run_id)
-        .bind(n)
-        .bind(PgJson(stored))
-        .fetch_one(&mut *tx)
         .await?;
-        let unchanged = match (raw.as_deref(), previous) {
-            (None, None) => same,
-            (Some(raw), Some(previous)) if same => {
-                raw.as_bytes() == previous || {
-                    let mut original: Value =
-                        serde_json::from_slice(&previous).map_err(|_| IngestError::Storage)?;
-                    // Replay may reserialize the same envelope rather than send the original bytes.
-                    original["n"] = n.into();
-                    payload["n"] = n.into();
-                    original == payload
-                }
-            }
-            _ => false,
-        };
-        if !unchanged {
-            return Err(IngestError::Conflict);
-        }
-    } else if let Some(raw) = raw {
+    } else if let Some(raw) = quarantine_raw {
         sqlx::query(
             "INSERT INTO city_event_quarantine (run_id,n,bank,raw_payload) VALUES ($1,$2,$3,$4)",
         )
@@ -248,4 +232,42 @@ async fn persist(
     }
     tx.commit().await?;
     Ok(Ingested::Event { run_id, inserted })
+}
+
+async fn verify_duplicate(
+    conn: &mut PgConnection,
+    run_id: i64,
+    n: i64,
+    stub: Option<&Value>,
+    payload: &mut Value,
+    quarantine_raw: Option<&str>,
+) -> Result<(), IngestError> {
+    let (same, previous): (bool, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT e.payload=$3, q.raw_payload FROM city_events e
+         LEFT JOIN city_event_quarantine q USING (run_id,n) WHERE e.run_id=$1 AND e.n=$2",
+    )
+    .bind(run_id)
+    .bind(n)
+    .bind(PgJson(stub.unwrap_or(&*payload)))
+    .fetch_one(conn)
+    .await?;
+    let unchanged = match (quarantine_raw, previous) {
+        (None, None) => same,
+        (Some(raw), Some(previous)) if same => {
+            raw.as_bytes() == previous || {
+                let mut original: Value =
+                    serde_json::from_slice(&previous).map_err(|_| IngestError::Storage)?;
+                // Replay may reserialize the same envelope rather than send the original bytes.
+                original["n"] = n.into();
+                payload["n"] = n.into();
+                original == *payload
+            }
+        }
+        _ => false,
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err(IngestError::Conflict)
+    }
 }

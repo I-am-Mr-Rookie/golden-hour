@@ -21,6 +21,10 @@ async fn decision_environment_requires_its_key_only_when_enabled() {
         let pool = PgPool::connect_lazy("postgres://synthetic@127.0.0.1:1/unavailable").unwrap();
         match case.as_str() {
             "unset" | "empty" => assert!(!AiClient::from_env(pool).unwrap().decision_enabled()),
+            "caller-cap" => assert_eq!(
+                AiClient::from_env(pool).err().unwrap().reason,
+                "Invalid AI spend limits",
+            ),
             "enabled" => assert!(AiClient::from_env(pool).unwrap().decision_enabled()),
             "missing-key" => assert_eq!(
                 AiClient::from_env(pool).err().unwrap().reason,
@@ -37,6 +41,7 @@ async fn decision_environment_requires_its_key_only_when_enabled() {
     let (_, module) = module_path!().split_once("::").unwrap();
     for (case, model, key) in [
         ("unset", None, None),
+        ("caller-cap", None, None),
         ("empty", Some(""), None),
         ("missing-key", Some("google/gemini-decision-2"), None),
         (
@@ -56,6 +61,9 @@ async fn decision_environment_requires_its_key_only_when_enabled() {
             .env_clear()
             .env("TEST_DECISION_CONFIG", case)
             .env("OPENAI_API_KEY", "synthetic");
+        if case == "caller-cap" {
+            command.env("AI_CALLER_DAILY_MICROUSD", "750001");
+        }
         if let Some(model) = model {
             command.env("AI_DECISION_MODEL", model);
         }

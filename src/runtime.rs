@@ -4,10 +4,7 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 use tokio::{
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval},
@@ -83,7 +80,7 @@ pub(crate) async fn worker(city: CityClient, engine: Engine) {
 }
 
 async fn poll_runs(city: CityClient, engine: Engine) {
-    let mut active = HashSet::new();
+    let mut active = HashMap::new();
     let mut clocks = HashMap::<i64, ClockSync>::new();
     let mut jobs = JoinSet::new();
     let mut tick = interval(Duration::from_millis(300));
@@ -98,7 +95,7 @@ async fn poll_runs(city: CityClient, engine: Engine) {
                     }
                     Err(error) => error.id(),
                 };
-                active.retain(|(_, id)| *id != task);
+                active.remove(&task);
             }
             _ = tick.tick(), if active.len() < 2 => {
                 if !matches!(crate::hydrate::ready(&city, &city.pool).await, Ok(true)) { continue; }
@@ -114,7 +111,7 @@ async fn poll_runs(city: CityClient, engine: Engine) {
                 clocks.retain(|id, _| rows.iter().any(|(run, _)| id == run));
                 for (id, external) in rows {
                     if active.len() == 2 { break; }
-                    if active.iter().any(|(run, _)| *run == id) { continue; }
+                    if active.values().any(|&run| run == id) { continue; }
                     let run = city.bind_run(id, external);
                     let engine = engine.clone();
                     let mut sync = clocks.remove(&id).unwrap_or_default();
@@ -124,7 +121,7 @@ async fn poll_runs(city: CityClient, engine: Engine) {
                         }
                         (id, sync)
                     });
-                    active.insert((id, task.id()));
+                    active.insert(task.id(), id);
                 }
             }
         }
@@ -222,29 +219,14 @@ async fn load_clock(run: &CityRun, sync: &mut ClockSync) -> Result<ClockLoad, Er
         }
         _ => None,
     };
-    let now = Instant::now();
+    let before_sync = Instant::now();
     if let (true, Some((end, speed))) = (ended, schedule) {
-        return make_clock(last.unwrap_or(end), end, speed, now, true).map(ClockLoad::Ready);
+        return make_clock(last.unwrap_or(end), end, speed, before_sync, true).map(ClockLoad::Ready);
     }
     if !sync.sample.as_ref().is_some_and(|sample| sample.ended)
-        && sync.refresh_at.is_none_or(|refresh| refresh <= now)
+        && sync.refresh_at.is_none_or(|refresh| refresh <= before_sync)
     {
-        // A replayed start describes the schedule, not when this worker first saw City time.
-        let response = run.run_state().await;
-        sync.refresh_at = Some(Instant::now() + CITY_SYNC_INTERVAL);
-        sync.sample = None;
-        let state = response?;
-        if state.run_id != run.external_id() {
-            return Err(Error::InvalidResponse);
-        }
-        if state.status != RunStatus::Joining {
-            sync.sample = Some(CitySample {
-                at: parse_time(&state.at)?,
-                end: state.ends_at.as_deref().map(parse_time).transpose()?,
-                observed_by: now,
-                ended: state.status == RunStatus::Ended,
-            });
-        }
+        refresh_city_sample(run, sync, before_sync).await?;
     }
     let Some(sample) = &sync.sample else {
         return Ok(ClockLoad::WaitForCity);
@@ -284,6 +266,31 @@ async fn load_clock(run: &CityRun, sync: &mut ClockSync) -> Result<ClockLoad, Er
         sample.ended,
     )
     .map(ClockLoad::Ready)
+}
+
+async fn refresh_city_sample(
+    run: &CityRun,
+    sync: &mut ClockSync,
+    before_sync: Instant,
+) -> Result<(), Error> {
+    // City time comes from the live response, not the replayed schedule.
+    let response = run.run_state().await;
+    sync.refresh_at = Some(Instant::now() + CITY_SYNC_INTERVAL);
+    // Do not act on a stale sample when a refresh fails or the run is still joining.
+    sync.sample = None;
+    let state = response?;
+    if state.run_id != run.external_id() {
+        return Err(Error::InvalidResponse);
+    }
+    if state.status != RunStatus::Joining {
+        sync.sample = Some(CitySample {
+            at: parse_time(&state.at)?,
+            end: state.ends_at.as_deref().map(parse_time).transpose()?,
+            observed_by: before_sync,
+            ended: state.status == RunStatus::Ended,
+        });
+    }
+    Ok(())
 }
 
 fn make_clock(

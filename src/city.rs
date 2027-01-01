@@ -315,6 +315,40 @@ impl<T> Receipt<T> {
     }
 }
 
+enum WriteOutcome<T> {
+    Finished(Receipt<T>),
+    Retry(Error),
+    Uncertain,
+}
+
+fn classify_write<T>(response: Result<T, Error>) -> WriteOutcome<T> {
+    match response {
+        Ok(result) => WriteOutcome::Finished(Receipt::Accepted(result)),
+        Err(
+            error @ (Error::RateLimited
+            | Error::Storage
+            | Error::Rejected {
+                status: 503,
+                code: ErrorCode::BankUnavailable,
+            }
+            | Error::Rejected {
+                status: 409,
+                code: ErrorCode::RunNotStarted,
+            }
+            | Error::Rejected {
+                status: 403,
+                code: ErrorCode::BankNotConnected,
+            }
+            | Error::Rejected { status: 401, .. }),
+        ) => WriteOutcome::Retry(error),
+        Err(Error::Rejected { status, code }) if (400..500).contains(&status) => {
+            WriteOutcome::Finished(Receipt::Rejected { status, code })
+        }
+        // The bank may have received this; only a reconcilable operation can resume.
+        Err(_) => WriteOutcome::Uncertain,
+    }
+}
+
 impl CityRun {
     pub fn internal_id(&self) -> i64 {
         self.id
@@ -572,34 +606,15 @@ impl CityRun {
                 }
                 serde_json::from_slice::<T>(&bytes).map_err(|_| Error::InvalidResponse)
             });
-        let (state, delay, receipt, error) = match response {
-            Ok(result) => ("finished", 0, Some(Receipt::Accepted(result)), None),
-            Err(
-                error @ (Error::RateLimited
-                | Error::Storage
-                | Error::Rejected {
-                    status: 503,
-                    code: ErrorCode::BankUnavailable,
-                }
-                | Error::Rejected {
-                    status: 409,
-                    code: ErrorCode::RunNotStarted,
-                }
-                | Error::Rejected {
-                    status: 403,
-                    code: ErrorCode::BankNotConnected,
-                }
-                | Error::Rejected { status: 401, .. }),
-            ) => ("ready", backoff(attempt), None, Some(error)),
-            Err(Error::Rejected { status, code }) if (400..500).contains(&status) => (
+        let outcome = classify_write(response);
+        let (state, delay, stored) = match &outcome {
+            WriteOutcome::Finished(receipt) => (
                 "finished",
                 0,
-                Some(Receipt::Rejected { status, code }),
-                None,
+                Some(serde_json::to_value(receipt).map_err(|_| Error::Storage)?),
             ),
-            // The bank may have received this. Only an action with the same key or an
-            // identical bank join can be resumed without a caller reconciling it first.
-            Err(_) => (
+            WriteOutcome::Retry(_) => ("ready", backoff(attempt), None),
+            WriteOutcome::Uncertain => (
                 "uncertain",
                 if matches!(recovery, Recovery::Join(_)) {
                     backoff(attempt)
@@ -607,14 +622,8 @@ impl CityRun {
                     0
                 },
                 None,
-                Some(Error::Ambiguous),
             ),
         };
-        let stored = receipt
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| Error::Storage)?;
         let saved = sqlx::query(
             "UPDATE city_writes SET state=$4, retry_at=clock_timestamp()+$5*interval '1 second', receipt=$6
              WHERE run_id=$1 AND intent=$2 AND attempts=$3",
@@ -623,10 +632,10 @@ impl CityRun {
         if saved.rows_affected() != 1 {
             return Err(Error::Ambiguous);
         }
-        match (receipt, error) {
-            (Some(receipt), _) => receipt.into_result(),
-            (_, Some(error)) => Err(error),
-            _ => unreachable!(),
+        match outcome {
+            WriteOutcome::Finished(receipt) => receipt.into_result(),
+            WriteOutcome::Retry(error) => Err(error),
+            WriteOutcome::Uncertain => Err(Error::Ambiguous),
         }
     }
 }

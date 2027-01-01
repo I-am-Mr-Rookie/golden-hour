@@ -3,7 +3,8 @@ mod input;
 
 use crate::{
     ai::{AiClient, BudgetScope},
-    city::CityClient,
+    city::{CityClient, Document as CityDocument},
+    intake::BANKS,
     portal,
     rules::{self, Cache, Document, Extraction, RuleBook, RuleCard},
 };
@@ -19,7 +20,6 @@ use std::{
 };
 
 type HResult<T> = Result<T, &'static str>;
-const BANKS: [&str; 5] = ["BCB", "DOEL", "NEON", "OHB", "SKY"];
 const DATABASE: &str = "hydration database unavailable";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -128,136 +128,21 @@ async fn process(
         return Err("catalog approval or rule shortlist invalid");
     }
     let at = DateTime::parse_from_rfc3339(&review.city_time).map_err(|_| "invalid City time")?;
-    let mut sources = Vec::with_capacity(review.rules.len());
-    let mut selected = HashSet::new();
-    for choice in &review.rules {
-        let index = catalog
-            .iter()
-            .position(|doc| doc.id == choice.id)
-            .ok_or("unknown rule source")?;
-        let city_doc = &catalog[index];
-        if !selected.insert(choice.id.as_str())
-            || !BANKS.contains(&city_doc.issuer.as_str())
-            || city_doc.withdrawn_at.is_some()
-        {
-            return Err("ineligible or duplicate rule source");
-        }
-        let doc: Document = serde_json::from_value(
-            serde_json::to_value(city_doc).map_err(|_| "invalid rule source")?,
-        )
-        .map_err(|_| "invalid rule source")?;
-        let meta = doc.metadata().map_err(|_| "invalid rule metadata")?;
-        let (pdf, verified, raw_hash) = match (&doc.body, &choice.verified_pdf_text) {
-            (Some(body), None) if body.len() <= input::TEXT_MAX => {
-                (None, String::new(), hash(body.as_bytes()))
-            }
-            (None, Some(file)) => {
-                let raw = input::pdf(root, index)?;
-                let sum = hash(&raw);
-                if pdf_hashes[index].as_deref() != Some(&sum) {
-                    return Err("PDF changed during hydration");
-                }
-                let text = String::from_utf8(input::bytes(root, file, input::TEXT_MAX)?)
-                    .map_err(|_| "verified PDF text must be UTF-8")?;
-                if text.trim().is_empty() {
-                    return Err("verified PDF text is empty");
-                }
-                (Some(raw), text, sum)
-            }
-            _ => return Err("missing or inconsistent verified text"),
-        };
-        let source_hash = digest(&(&meta, &raw_hash, pdf.is_some()))?;
-        let verified_hash = hash(verified.as_bytes());
-        let supplied = choice
-            .extraction
-            .as_ref()
-            .map(|file| input::json(root, file))
-            .transpose()?;
-        sources.push(Source {
-            doc,
-            pdf,
-            verified,
-            source_hash,
-            verified_hash,
-            supplied,
-        });
-    }
-    for source in &sources {
-        if source
-            .doc
-            .replaces
-            .as_deref()
-            .is_some_and(|id| !selected.contains(id))
-        {
-            return Err("missing named replacement ancestor");
-        }
-    }
-    if catalog.iter().any(|doc| {
-        doc.withdrawn_at.is_none()
-            && doc
-                .replaces
-                .as_deref()
-                .is_some_and(|id| selected.contains(id))
-            && !selected.contains(doc.id.as_str())
-    }) {
-        return Err("shortlist omits a declared successor");
-    }
-    if BANKS
-        .iter()
-        .any(|bank| !sources.iter().any(|s| s.doc.issuer == *bank))
-    {
-        return Err("shortlist must cover all banks");
-    }
-    let allow_paid = mode == Mode::Stage && allow_paid;
+    let sources = load_sources(root, &catalog, &pdf_hashes, &review.rules)?;
     let cache = Cache::new(pool.clone());
-    let mut staged = Vec::with_capacity(sources.len());
-    for source in &sources {
-        staged.push(draft(pool, &cache, source).await?);
-    }
-    if allow_paid && staged.iter().any(Option::is_none) {
-        let started: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hydration_activation)")
-            .fetch_one(pool)
-            .await
-            .map_err(|_| DATABASE)?;
-        if started && replacement.is_none() {
-            return Err("activation already started; paid extraction disabled");
-        }
-    }
-    let mut cards = Vec::with_capacity(sources.len());
-    let mut next_ai = None;
-    let mut cost = 0_i64;
-    let mut paid = 0;
-    for (source, draft) in sources.iter().zip(staged) {
-        let (card, charged) = match draft {
-            Some(card) => (card, None),
-            None if allow_paid => {
-                if next_ai.is_none() {
-                    next_ai = Some(
-                        AiClient::from_env(pool.clone())
-                            .map_err(|_| "paid stage not configured")?,
-                    );
-                }
-                paid_draft(
-                    pool,
-                    source,
-                    next_ai.as_ref().ok_or("paid stage not configured")?,
-                )
-                .await?
-            }
-            None if mode == Mode::DryRun => continue,
-            None => {
-                return Err(
-                    "missing draft; supply reviewed extraction or explicitly enable paid stage",
-                );
-            }
-        };
-        if let Some(charged) = charged {
-            cost = cost.saturating_add(charged);
-            paid += 1;
-            println!("hydrate draft_saved paid_calls={paid} cost_microusd={cost}");
-        }
-        cards.push((source, card));
-    }
+    let ResolvedDrafts {
+        mut cards,
+        paid,
+        cost,
+    } = resolve_drafts(
+        pool,
+        &cache,
+        &sources,
+        mode,
+        allow_paid,
+        replacement.is_some(),
+    )
+    .await?;
     if cards.len() != sources.len() {
         println!(
             "hydrate dry_run validated={} missing_drafts={} cost_microusd=0",
@@ -344,6 +229,161 @@ async fn process(
         mode == Mode::Approve,
     );
     Ok(())
+}
+
+fn load_sources(
+    root: &Path,
+    catalog: &[CityDocument],
+    pdf_hashes: &[Option<String>],
+    choices: &[input::Selection],
+) -> HResult<Vec<Source>> {
+    let mut sources = Vec::with_capacity(choices.len());
+    let mut selected = HashSet::new();
+    for choice in choices {
+        let index = catalog
+            .iter()
+            .position(|doc| doc.id == choice.id)
+            .ok_or("unknown rule source")?;
+        let city_doc = &catalog[index];
+        if !selected.insert(choice.id.as_str())
+            || !BANKS.contains(&city_doc.issuer.as_str())
+            || city_doc.withdrawn_at.is_some()
+        {
+            return Err("ineligible or duplicate rule source");
+        }
+        let doc: Document = serde_json::from_value(
+            serde_json::to_value(city_doc).map_err(|_| "invalid rule source")?,
+        )
+        .map_err(|_| "invalid rule source")?;
+        let meta = doc.metadata().map_err(|_| "invalid rule metadata")?;
+        let (pdf, verified, raw_hash) = match (&doc.body, &choice.verified_pdf_text) {
+            (Some(body), None) if body.len() <= input::TEXT_MAX => {
+                (None, String::new(), hash(body.as_bytes()))
+            }
+            (None, Some(file)) => {
+                let raw = input::pdf(root, index)?;
+                let sum = hash(&raw);
+                if pdf_hashes[index].as_deref() != Some(&sum) {
+                    return Err("PDF changed during hydration");
+                }
+                let text = String::from_utf8(input::bytes(root, file, input::TEXT_MAX)?)
+                    .map_err(|_| "verified PDF text must be UTF-8")?;
+                if text.trim().is_empty() {
+                    return Err("verified PDF text is empty");
+                }
+                (Some(raw), text, sum)
+            }
+            _ => return Err("missing or inconsistent verified text"),
+        };
+        let source_hash = digest(&(&meta, &raw_hash, pdf.is_some()))?;
+        let verified_hash = hash(verified.as_bytes());
+        let supplied = choice
+            .extraction
+            .as_ref()
+            .map(|file| input::json(root, file))
+            .transpose()?;
+        sources.push(Source {
+            doc,
+            pdf,
+            verified,
+            source_hash,
+            verified_hash,
+            supplied,
+        });
+    }
+    for source in &sources {
+        if source
+            .doc
+            .replaces
+            .as_deref()
+            .is_some_and(|id| !selected.contains(id))
+        {
+            return Err("missing named replacement ancestor");
+        }
+    }
+    if catalog.iter().any(|doc| {
+        doc.withdrawn_at.is_none()
+            && doc
+                .replaces
+                .as_deref()
+                .is_some_and(|id| selected.contains(id))
+            && !selected.contains(doc.id.as_str())
+    }) {
+        return Err("shortlist omits a declared successor");
+    }
+    if BANKS
+        .iter()
+        .any(|bank| !sources.iter().any(|s| s.doc.issuer == *bank))
+    {
+        return Err("shortlist must cover all banks");
+    }
+    Ok(sources)
+}
+
+struct ResolvedDrafts<'a> {
+    cards: Vec<(&'a Source, RuleCard)>,
+    paid: usize,
+    cost: i64,
+}
+
+async fn resolve_drafts<'a>(
+    pool: &PgPool,
+    cache: &Cache,
+    sources: &'a [Source],
+    mode: Mode,
+    allow_paid: bool,
+    replacing: bool,
+) -> HResult<ResolvedDrafts<'a>> {
+    let allow_paid = mode == Mode::Stage && allow_paid;
+    let mut staged = Vec::with_capacity(sources.len());
+    for source in sources {
+        staged.push(draft(pool, cache, source).await?);
+    }
+    if allow_paid && staged.iter().any(Option::is_none) {
+        let started: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hydration_activation)")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| DATABASE)?;
+        if started && !replacing {
+            return Err("activation already started; paid extraction disabled");
+        }
+    }
+    let mut cards = Vec::with_capacity(sources.len());
+    let mut next_ai = None;
+    let mut cost = 0_i64;
+    let mut paid = 0;
+    for (source, draft) in sources.iter().zip(staged) {
+        let (card, charged) = match draft {
+            Some(card) => (card, None),
+            None if allow_paid => {
+                if next_ai.is_none() {
+                    next_ai = Some(
+                        AiClient::from_env(pool.clone())
+                            .map_err(|_| "paid stage not configured")?,
+                    );
+                }
+                paid_draft(
+                    pool,
+                    source,
+                    next_ai.as_ref().ok_or("paid stage not configured")?,
+                )
+                .await?
+            }
+            None if mode == Mode::DryRun => continue,
+            None => {
+                return Err(
+                    "missing draft; supply reviewed extraction or explicitly enable paid stage",
+                );
+            }
+        };
+        if let Some(charged) = charged {
+            cost = cost.saturating_add(charged);
+            paid += 1;
+            println!("hydrate draft_saved paid_calls={paid} cost_microusd={cost}");
+        }
+        cards.push((source, card));
+    }
+    Ok(ResolvedDrafts { cards, paid, cost })
 }
 
 struct Source {

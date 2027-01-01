@@ -136,7 +136,7 @@ fn file(value: &Value) -> bool {
 
 fn bank(value: &Value) -> Option<&str> {
     let bank = value.as_str()?;
-    matches!(bank, "BCB" | "DOEL" | "NEON" | "OHB" | "SKY").then_some(bank)
+    super::BANKS.contains(&bank).then_some(bank)
 }
 
 fn nonempty(value: &Value) -> bool {
@@ -155,17 +155,24 @@ fn integer(value: &Value) -> bool {
     value.as_number().and_then(whole).is_some()
 }
 
+fn is_clock_speed_field(clock_root: bool, key: &str) -> bool {
+    clock_root && key == "seconds_per_minute"
+}
+
 // Validate before mutating so quarantine can retain the untouched value from replay.
 pub(super) fn jsonb_safe(value: &Value, root: bool) -> bool {
     match value {
-        Value::Object(fields) => fields.iter().all(|(key, field)| {
-            !key.contains('\0')
-                && if root && key == "seconds_per_minute" && value["kind"] == "RUN_STARTED" {
-                    field.as_f64().is_some_and(|n| n > 0.0 && n <= 600.0)
-                } else {
-                    jsonb_safe(field, false)
-                }
-        }),
+        Value::Object(fields) => {
+            let clock_root = root && value["kind"] == "RUN_STARTED";
+            fields.iter().all(|(key, field)| {
+                !key.contains('\0')
+                    && if is_clock_speed_field(clock_root, key) {
+                        field.as_f64().is_some_and(|n| n > 0.0 && n <= 600.0)
+                    } else {
+                        jsonb_safe(field, false)
+                    }
+            })
+        }
         Value::Array(items) => items.iter().all(|v| jsonb_safe(v, false)),
         Value::Number(n) => whole(n).is_some(),
         Value::String(s) => !s.contains('\0'),
@@ -178,7 +185,7 @@ pub(super) fn normalize(value: &mut Value, root: bool) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields {
-                if clock && key == "seconds_per_minute" {
+                if is_clock_speed_field(clock, key) {
                     *field = field.as_f64().expect("validated clock speed").into();
                 } else {
                     normalize(field, false);

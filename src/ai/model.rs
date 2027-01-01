@@ -116,7 +116,7 @@ impl Model {
                 i128::from(cached) * i128::from(self.cached_rate.unwrap_or(self.input_rate)),
             )?
             .checked_add(i128::from(output) * i128::from(self.output_rate))?;
-        i64::try_from((nano + 999) / 1000).ok()
+        i64::try_from(nano.checked_add(999)? / 1000).ok()
     }
 }
 
@@ -465,18 +465,19 @@ impl AiClient {
         if tier == ModelTier::Strong
             && let Some(model) = &self.strong
         {
+            let input = request.input_bound(model);
             chosen = self
                 .hold(
                     scope,
                     Wallet::OpenAi,
                     model,
-                    request.input_bound(model),
+                    input,
                     request.output,
                     STRONG_HEADROOM,
                 )
                 .await?
                 .ok()
-                .map(|hold| (model, hold, request.input_bound(model)));
+                .map(|hold| (model, hold, input));
         }
         let routing_down = tier == ModelTier::Strong && chosen.is_none();
         let (model, hold, input) = match chosen {
@@ -725,9 +726,7 @@ fn measured(model: &Model, envelope: &Value, estimate: &Usage) -> Option<Usage> 
         Value::Null => 0,
         value => value.as_i64()?,
     };
-    if !(0..=input_tokens).contains(&cached_tokens) {
-        return None;
-    }
+    let cost_microusd = model.cost(input_tokens, output_tokens, cached_tokens)?;
     Some(Usage {
         provider: estimate.provider,
         fallback_cause: estimate.fallback_cause,
@@ -735,7 +734,7 @@ fn measured(model: &Model, envelope: &Value, estimate: &Usage) -> Option<Usage> 
         input_tokens,
         output_tokens,
         cached_tokens,
-        cost_microusd: model.cost(input_tokens, output_tokens, cached_tokens)?,
+        cost_microusd,
         inference_ms: estimate.inference_ms,
         estimated: cached_tokens != 0 && model.cached_rate.is_none(),
         routed_down: estimate.routed_down,
@@ -785,6 +784,7 @@ mod tests {
                 .env("OPENAI_API_KEY", "synthetic")
                 .env("META_API_KEY", "synthetic")
                 .env("META_MODEL", "muse-ember-1.1")
+                .env("AI_CALLER_DAILY_MICROUSD", "750000")
                 .env("AI_OVERRIDE_CONTEXT_TOKENS", "8192")
                 .env("AI_OVERRIDE_INPUT_NANOUSD", "200")
                 .env("AI_OVERRIDE_CACHED_NANOUSD", "25")
@@ -815,6 +815,7 @@ mod tests {
         let status = AiClient::from_env(pool).unwrap().status();
         assert_eq!(status["primary"]["small_model"], "gpt-6-luna");
         assert_eq!(status["backup"]["model"], "muse-ember-1.1");
+        assert_eq!(status["limits_microusd"]["caller_daily"], 750_000);
 
         for (base, input, cached, output) in [
             ("gpt-6-luna", 100, 10, 500),
