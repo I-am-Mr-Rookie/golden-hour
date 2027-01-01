@@ -1,0 +1,17 @@
+{
+  "name": "golden-hour",
+  "private": true,
+  "scripts": {
+    "check": "tsc-rs -p tsconfig.json --noEmit",
+    "bundle": "esbuild desk.ts --bundle --target=es2022 --loader:.woff2=dataurl --outdir=dist",
+    "build": "npm run check && npm run bundle && node -e \"require('fs').copyFileSync('index.html','dist/index.html')\"",
+    "watch": "npm run bundle -- --watch"
+  },
+  "devDependencies": {
+    "@fontsource-variable/anek-bangla": "6.0.0",
+    "@fontsource-variable/anek-latin": "6.0.2",
+    "@fontsource-variable/sometype-mono": "6.0.1",
+    "esbuild": "0.28.2",
+    "tsc-rs": "0.9.1"
+  }
+}
