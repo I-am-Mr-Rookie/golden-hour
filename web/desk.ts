@@ -598,7 +598,7 @@ async function inbox(id=''){
 }
 
 function summarySentence(c:RecordView){
-  const destBanks=[...new Set((c.money||[]).map(m=>m.to_bank).filter(Boolean) as string[])]
+  const destBanks=[...new Set((c.money||[]).map(m=>m.to_bank).filter(b=>b && b!=='CASH') as string[])]
   const srcBank=c.money?.[0]?.from_bank || c.banks?.[0]
   const otherDests=destBanks.filter(b=>b!==srcBank)
   let happened=''
@@ -722,13 +722,16 @@ type VisualNode = {
   why:string[], evidence:string[], frozen:number, freezeLabel?:string, freezeTone?:'green'|'amber', redacted:boolean
 }
 
-function matchAccount(accounts:AccountNode[], bank?:string, rawLabel?:string){
+function matchAccount(accounts:AccountNode[], bank?:string, rawLabel?:string, isOrigin=false){
   if(!bank)return undefined
   if(rawLabel){
     const exact=accounts.find(a=>a.bank===bank && a.account && rawLabel.startsWith(a.account))
     if(exact)return exact
   }
-  return accounts.find(a=>a.bank===bank && (!a.account || !rawLabel)) || accounts.find(a=>a.bank===bank)
+  const bankAccts=accounts.filter(a=>a.bank===bank)
+  if(bankAccts.length===1)return bankAccts[0]
+  if(!rawLabel && isOrigin)return bankAccts.find(a=>a.role==='CALLER')
+  return undefined
 }
 
 function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|undefined, isOrigin:boolean, cashRef?:string): VisualNode {
@@ -739,23 +742,23 @@ function buildVisualNode(c:RecordView, bank:string|undefined, rawLabel:string|un
     }
   }
   const accounts=c.accounts||[]
-  const acct=matchAccount(accounts, bank, rawLabel)
+  const acct=matchAccount(accounts, bank, rawLabel, isOrigin)
   const effectiveBank=acct?.bank || bank || 'Bank'
   const effectiveAccount=acct?.account || (rawLabel && rawLabel!=='CASH' ? rawLabel : undefined)
   const redacted=Boolean(user?.bank && effectiveBank!==user.bank && !effectiveAccount)
+  const ambiguousRemote=redacted && accounts.filter(a=>a.bank===effectiveBank).length>1
 
-  const matchingFreezes=(c.freezes||[]).filter(f=>{
+  const matchingFreezes=ambiguousRemote ? [] : (c.freezes||[]).filter(f=>{
     if(f.bank!==effectiveBank)return false
     if(effectiveAccount && f.account)return effectiveAccount.startsWith(f.account) || f.account.startsWith(effectiveAccount)
     return true
   })
-  const activeFreeze=matchingFreezes.find(f=>f.status==='ACTIVE'||f.status==='RELEASED_TO_VICTIM')
-  const reviewFreeze=matchingFreezes.find(f=>f.status==='UNDER_REVIEW')
-  const chosen=activeFreeze||reviewFreeze
-  const frozenAmt=chosen ? chosen.amount : (acct?.frozen || 0)
-  const freezeTone=reviewFreeze && !activeFreeze ? 'amber' : 'green'
+  const activeSum=matchingFreezes.filter(f=>f.status==='ACTIVE'||f.status==='RELEASED_TO_VICTIM').reduce((s,f)=>s+f.amount,0)
+  const reviewSum=matchingFreezes.filter(f=>f.status==='UNDER_REVIEW').reduce((s,f)=>s+f.amount,0)
+  const frozenAmt=(activeSum+reviewSum) || (acct?.frozen || 0)
+  const freezeTone=reviewSum>0 && activeSum===0 ? 'amber' : 'green'
   const freezeLabel=frozenAmt>0
-    ? `${reviewFreeze && !activeFreeze ? 'Under review' : 'Frozen'} · ${amount(frozenAmt)}`
+    ? `${reviewSum>0 && activeSum===0 ? 'Under review' : 'Frozen'} · ${amount(frozenAmt)}`
     : undefined
 
   const role=acct?.role || (isOrigin && (c.callers||[]).some(x=>!x.bank||x.bank===effectiveBank) ? 'CALLER' : 'UNSURE')

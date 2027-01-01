@@ -24,9 +24,16 @@ try {
     steps:[{n:1,title:'Check transfer',kind:'TRACE',bank:'DOEL',result:'WAITING',reason:'Waiting for confirmation.',documents:['Policy'],evidence:['Receipt'],unsure:'Recipient not verified.'}],
     money:[{from_bank:'DOEL',to_bank:'SKY',amount:731,from:'Local source',at:'08:41'},
       {from_bank:'SKY',to_bank:'DOEL',amount:514,to:'Local receiver',at:'08:44'},
-      {from_bank:'DOEL',to_bank:'DOEL',amount:231,from:'Local receiver',to:'Local branch',ref:'Receipt',at:'08:46'}],
-    freezes:[{bank:'SKY',status:'ACTIVE',amount:217}],
-    callers:[{language:'bn',message:'নথি পরীক্ষা করুন।'},{message:''}],stolen:731,frozen:217,cash_out:0,
+      {from_bank:'DOEL',to_bank:'DOEL',amount:231,from:'Local receiver',to:'Local branch',ref:'Receipt',at:'08:46'},
+      {from_bank:'DOEL',to_bank:'CASH',amount:31,from:'Local branch',to:'CASH',at:'08:48'}],
+    accounts:[{bank:'DOEL',account:'Local source',role:'CALLER'},
+      {bank:'DOEL',account:'Local receiver',role:'SUSPECTED',frozen:150},
+      {bank:'DOEL',account:'Local branch',role:'PASSED'},
+      {bank:'SKY',role:'CALLER'},{bank:'SKY',role:'SUSPECTED',frozen:217}],
+    freezes:[{bank:'SKY',status:'ACTIVE',amount:217},
+      {bank:'DOEL',account:'Local receiver',status:'ACTIVE',amount:90},
+      {bank:'DOEL',account:'Local receiver',status:'ACTIVE',amount:60}],
+    callers:[{language:'bn',message:'নথি পরীক্ষা করুন।'},{message:''}],stolen:731,frozen:367,cash_out:31,
     linked:['Related'],llm_cost_usd:0.0007,corrections:[]}
   await page.route('**/*',async route=>{
     const req=route.request()
@@ -72,12 +79,20 @@ try {
   assert.equal(await page.locator('.case').count(),0)
   user.status='approved'
   await click('Check status')
-  for(const width of [1280,360,320]){
+  for(const width of [1280,390,360,320]){
     await page.setViewportSize({width,height:820})
     await page.locator('#filter').selectOption('Unsure')
     await page.locator('.case').first().click()
     await page.locator('#timeline').waitFor()
     await see('BDT 731')
+    const remote=page.locator('.ledger-acct').filter({has:page.getByText('SKY',{exact:true})})
+    const receiver=page.locator('.ledger-acct').filter({has:page.getByText('Local receiver',{exact:true})})
+    assert.deepEqual({
+      summaryMentionsCash:/\bCASH\b/.test(await page.locator('.summary-strip').innerText()),
+      remoteRoles:await remote.locator('.dot-pill').allTextContents(),
+      remoteFreezeBadges:await remote.locator('.freeze-pill').count(),
+      receiverFreeze:await receiver.locator('.freeze-pill').innerText(),
+    },{summaryMentionsCash:false,remoteRoles:['Unsure'],remoteFreezeBadges:0,receiverFreeze:'Frozen · BDT 150'})
     await shot('bank'+width)
     assert.equal(await page.locator('img').count(),0)
     if(width<901)await click('Back to cases')
