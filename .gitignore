@@ -1,0 +1,9 @@
+/target/
+node_modules/
+/web/dist/
+.env
+.env.*
+*.pem
+*.key
+*.log
+.railway/
