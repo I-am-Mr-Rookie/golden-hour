@@ -393,6 +393,9 @@ enum FraudCase {
     ZeroRetained,
     HeldPassThrough,
     OfficerCorrection,
+    SharedCollector,
+    SharedOrdinary,
+    SharedUnsure,
     VagueBanglish,
     OrdinaryShop,
     PriorFriend,
@@ -547,6 +550,9 @@ invented_cases! {
     zero_retained_pass_through_skips_judgment: ZeroRetained, "SUSPECTED", None, 0;
     zero_retained_account_with_temporary_hold_is_judged_and_confirmed: HeldPassThrough, "SUSPECTED", Some(30), 0;
     officer_correction_reaches_sol_and_blocks_code_only_permanence: OfficerCorrection, "INVOLVED", None, 0;
+    shared_downstream_collector_links_cases_both_ways: SharedCollector, "SUSPECTED", None, 0;
+    shared_ordinary_downstream_shop_does_not_link_cases: SharedOrdinary, "HONEST", None, 0;
+    shared_unsure_downstream_shop_does_not_link_cases: SharedUnsure, "UNCERTAIN", None, 0;
     second_hop_can_be_frozen_after_unclear_sol: UpstreamUnclear, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_unavailable: UpstreamUnavailable, "SUSPECTED", None, 0;
     second_hop_is_not_frozen_when_sol_is_interrupted: UpstreamInterrupted, "SUSPECTED", None, 0;
@@ -576,7 +582,14 @@ async fn varied_fraud_fixture(
     const OUT_AT: &str = "2041-05-01T10:02:00Z";
     const CITY_NOW: &str = "2041-05-01T10:04:00Z";
     const HOP: &str = "TX-sandbox-hop";
-    let upstream = matches!(
+    const SECOND_ROOT: &str = "TX-sandbox-origin-2";
+    const SECOND_HOP: &str = "TX-sandbox-hop-2";
+    const SECOND_OUT_AT: &str = "2041-05-01T10:03:00Z";
+    let shared = matches!(
+        scenario,
+        FraudCase::SharedCollector | FraudCase::SharedOrdinary | FraudCase::SharedUnsure
+    );
+    let upstream = shared || matches!(
         scenario,
         FraudCase::UpstreamUnclear
             | FraudCase::UpstreamUnavailable
@@ -588,7 +601,7 @@ async fn varied_fraud_fixture(
             | FraudCase::UpstreamHonest
             | FraudCase::UpstreamHonestUncertain
     );
-    let permanent_review = upstream
+    let permanent_review = upstream && !shared
         || matches!(
             scenario,
             FraudCase::SingleSignalUnclear | FraudCase::RegularSellerWithdrawal
@@ -626,6 +639,12 @@ async fn varied_fraud_fixture(
             let cash = if matches!(scenario, FraudCase::ExpiredWatch | FraudCase::TransientWatch | FraudCase::ZeroRetained)
                 || scenario == FraudCase::HeldPassThrough && active.load(Ordering::SeqCst) { amount } else { 70 };
             let path = request.uri().path().to_owned();
+            let (root, hop, out_at, payer, mule, caller) =
+                if shared && (path.ends_with("-2") || path.ends_with("-2/transfers")) {
+                    (SECOND_ROOT, SECOND_HOP, SECOND_OUT_AT, "DW-source-2", "BC-intermediate-2", "sandbox-caller-2")
+                } else {
+                    (ROOT, HOP, OUT_AT, "DW-source", "BC-intermediate", "sandbox-caller")
+                };
             let (status, body) = if path.ends_with("/cases") {
                 let n = cases_opened.fetch_add(1, Ordering::SeqCst);
                 (200, json!({"case_id":format!("sandbox-case-{n}")}))
@@ -640,27 +659,28 @@ async fn varied_fraud_fixture(
                 (200, json!({"case_id":"sandbox-case-0","outcome":"LOST"}))
             } else if path.ends_with("/inbox") {
                 (200, json!({"events":[]}))
-            } else if path.ends_with(&format!("/transfers/{ROOT}")) {
+            } else if path.ends_with(&format!("/transfers/{root}")) {
                 if scenario == FraudCase::TransientWatch && lookup.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                     (503, json!({}))
                 } else {
-                    (200, json!({"ref":ROOT,"at":TRANSFER_AT,"amount":amount,"memo":"",
-                        "from_account":"DW-source","from_bank":"DOEL",
-                        "to_account":if upstream {"BC-intermediate"} else {"BC-target"},"to_bank":"BCB"}))
+                    (200, json!({"ref":root,"at":TRANSFER_AT,"amount":amount,"memo":"",
+                        "from_account":payer,"from_bank":"DOEL",
+                        "to_account":if upstream {mule} else {"BC-target"},"to_bank":"BCB"}))
                 }
-            } else if upstream && path.ends_with("/transfers/TX-sandbox-hop") {
-                (200, json!({"ref":HOP,"at":OUT_AT,"amount":amount,"memo":"",
-                    "from_account":"BC-intermediate","from_bank":"BCB","to_account":"BC-target","to_bank":"BCB"}))
-            } else if upstream && path.ends_with("/accounts/BC-intermediate/transfers") {
-                (200, json!({"account_id":"BC-intermediate","transfers":[
-                    {"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
-                        "other_bank":"DOEL","other":"DW-source","dealt_before":false},
-                    {"ref":HOP,"at":OUT_AT,"dir":"OUT","amount":amount,
+            } else if upstream && path.ends_with(&format!("/transfers/{hop}")) {
+                (200, json!({"ref":hop,"at":out_at,"amount":amount,"memo":"",
+                    "from_account":mule,"from_bank":"BCB","to_account":"BC-target","to_bank":"BCB"}))
+            } else if upstream && path.ends_with(&format!("/accounts/{mule}/transfers")) {
+                (200, json!({"account_id":mule,"transfers":[
+                    {"ref":root,"at":TRANSFER_AT,"dir":"IN","amount":amount,
+                        "other_bank":"DOEL","other":payer,"dealt_before":false},
+                    {"ref":hop,"at":out_at,"dir":"OUT","amount":amount,
                         "other_bank":"BCB","other":"BC-target"}
                 ]}))
-            } else if upstream && path.ends_with("/accounts/BC-intermediate") {
-                (200, json!({"account_id":"BC-intermediate","bank":"BCB","type":"PERSONAL",
-                    "opened":"2041-04-30","view":"FULL","customer_id":"sandbox-intermediate",
+            } else if upstream && path.ends_with(&format!("/accounts/{mule}")) {
+                (200, json!({"account_id":mule,"bank":"BCB","type":"PERSONAL",
+                    "opened":"2041-04-30","view":"FULL",
+                    "customer_id":if mule == "BC-intermediate-2" {"sandbox-intermediate-2"} else {"sandbox-intermediate"},
                     "owner":"Synthetic","phone":"","balance":0,"monthly":[],"freezes":[]}))
             } else if path.ends_with("/transfers/TX-sandbox-cash") {
                 (200,                     json!({"ref":"TX-sandbox-cash","at":OUT_AT,"amount":cash,"memo":"",
@@ -669,11 +689,15 @@ async fn varied_fraud_fixture(
                 let prior = matches!(scenario, FraudCase::PriorFriend | FraudCase::Repayment | FraudCase::NewSalary | FraudCase::PriorRapid | FraudCase::YearlyFee) || prior_discovered;
                 let mut history = if upstream {
                     vec![json!({"ref":HOP,"at":OUT_AT,"dir":"IN","amount":amount,"other_bank":"BCB",
-                        "other":"BC-intermediate","dealt_before":scenario == FraudCase::UpstreamPrior})]
+                        "other":"BC-intermediate","dealt_before":matches!(scenario, FraudCase::UpstreamPrior | FraudCase::SharedOrdinary)})]
                 } else {
                     vec![json!({"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":amount,
                         "other_bank":"DOEL","other":"DW-source","dealt_before":prior})]
                 };
+                if shared {
+                    history.push(json!({"ref":SECOND_HOP,"at":SECOND_OUT_AT,"dir":"IN","amount":amount,
+                        "other_bank":"BCB","other":"BC-intermediate-2","dealt_before":scenario == FraudCase::SharedOrdinary}));
+                }
                 if prior {
                     history.push(json!({"ref":"TX-sandbox-old",
                         "at":if scenario == FraudCase::YearlyFee { "2040-05-01T08:00:00Z" } else { "2041-04-27T08:00:00Z" },
@@ -704,11 +728,11 @@ async fn varied_fraud_fixture(
                         "other_bank":"CASH","other":"CASH"}));
                 }
                 (200, json!({"account_id":"BC-target","transfers":history}))
-            } else if path.ends_with("/accounts/DW-source/transfers") {
-                (200, json!({"account_id":"DW-source","transfers":[]}))
-            } else if path.ends_with("/accounts/DW-source") {
-                (200, json!({"account_id":"DW-source","bank":"DOEL","type":"PERSONAL","opened":"2038-01-01",
-                    "view":"FULL","customer_id":"sandbox-caller","owner":"Synthetic","phone":"","balance":100,"monthly":[],"freezes":[],
+            } else if path.ends_with(&format!("/accounts/{payer}/transfers")) {
+                (200, json!({"account_id":payer,"transfers":[]}))
+            } else if path.ends_with(&format!("/accounts/{payer}")) {
+                (200, json!({"account_id":payer,"bank":"DOEL","type":"PERSONAL","opened":"2038-01-01",
+                    "view":"FULL","customer_id":caller,"owner":"Synthetic","phone":"","balance":100,"monthly":[],"freezes":[],
                     "sim_changed":match scenario {
                         _ if dual_review => Some("2041-05-01T09:00:00Z"),
                         FraudCase::CallerSimSwap | FraudCase::SimShop | FraudCase::Renewable | FraudCase::NoRenewal => Some("2041-05-01T09:00:00Z"),
@@ -716,7 +740,7 @@ async fn varied_fraud_fixture(
                     }}))
             } else if path.ends_with("/accounts/BC-target") {
                 (200, json!({"account_id":"BC-target","bank":"BCB",
-                    "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop|FraudCase::UpstreamMerchant) {"MERCHANT"} else {"PERSONAL"},
+                    "type":if matches!(scenario,FraudCase::OrdinaryShop|FraudCase::PurchaseDispute|FraudCase::BusinessRapid|FraudCase::SimShop|FraudCase::UpstreamMerchant|FraudCase::SharedOrdinary|FraudCase::SharedUnsure) {"MERCHANT"} else {"PERSONAL"},
                     "opened":if matches!(scenario,FraudCase::VagueBanglish|FraudCase::Statement|FraudCase::MissingStory|FraudCase::TwoSignals|FraudCase::NoRelease|FraudCase::NewSalary|FraudCase::OfficerCorrection) {"2041-04-30"} else {"2038-01-01"},
                         "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":if scenario == FraudCase::DormantOutlier { 800 } else { 200 },
                         "monthly":if scenario == FraudCase::DormantOutlier { json!([
@@ -770,7 +794,7 @@ async fn varied_fraud_fixture(
     if scenario == FraudCase::RegularSellerWithdrawal {
         card["extraction"]["ranges"] = json!({"quote":"Usual personal monthly receipts: 1000; largest payment: 500.",
             "rule":[{"account_type":"PERSONAL","monthly_received":1000,"largest_payment":500}]});
-    } else if scenario == FraudCase::DormantOutlier || permanent_review {
+    } else if scenario == FraudCase::DormantOutlier || permanent_review || shared {
         card["extraction"]["ranges"] = json!({"quote":"Usual personal largest incoming payment: 98.",
             "rule":[{"account_type":"PERSONAL","largest_payment":98}]});
     }
@@ -914,6 +938,35 @@ async fn varied_fraud_fixture(
         .unwrap();
         tx.commit().await.unwrap();
         within(|| async { assessment().await.unwrap().flatten().as_deref() == Some(tier) }).await;
+    }
+    if shared {
+        assert!(send(json!({"run_id":"sandbox-run","n":3,"kind":"MESSAGE","at":CITY_NOW,"id":"sandbox-message-2",
+            "bank":"DOEL","customer":{"id":"sandbox-caller-2","name":"Second caller","accounts":["DW-source-2"]},
+            "text":"The transfer was not authorized.","attachments":[],"transfer_ref":SECOND_ROOT}))
+            .await.unwrap().status().is_success());
+        let attributed = || sqlx::query_as::<_, (String, String, String, Value)>(
+            "SELECT c.id, c.receiver, a->>'role', c.state->'record'->'linked'
+             FROM engine_cases c, jsonb_array_elements(c.state->'record'->'accounts') a
+             WHERE a->>'account'='BC-target' AND NOT c.dirty ORDER BY c.id",
+        ).fetch_all(&pool);
+        within(|| async { attributed().await.unwrap().len() == 2 }).await;
+        let rows = attributed().await.unwrap();
+        let role = match scenario {
+            FraudCase::SharedCollector => "SUSPECTED",
+            FraudCase::SharedOrdinary => "ORDINARY",
+            _ => "UNSURE",
+        };
+        assert_eq!((&rows[0].1[..], &rows[1].1[..]), ("BC-intermediate", "BC-intermediate-2"));
+        assert_eq!((&rows[0].2[..], &rows[1].2[..]), (role, role));
+        let expected_links = if scenario == FraudCase::SharedCollector {
+            [json!([rows[1].0]), json!([rows[0].0])]
+        } else {
+            [json!([]), json!([])]
+        };
+        assert_eq!([&rows[0].3, &rows[1].3], [&expected_links[0], &expected_links[1]]);
+        drop(process);
+        server.abort();
+        return;
     }
     let key = || {
         sqlx::query_scalar::<_, String>(

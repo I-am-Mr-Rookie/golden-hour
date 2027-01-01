@@ -946,6 +946,7 @@ impl Engine {
             })
         });
         case.record["accounts"] = Value::Array(nodes);
+        link_shared_accounts(run, case).await?;
         case.update_account_frozen();
         self.review_holds(run, case, clock).await?;
         self.confirm(run, case, clock).await?;
@@ -1904,6 +1905,53 @@ async fn link_receiver(run: &CityRun, case: &mut Case, receiver: &str) -> Result
         ids.push(other.id);
     }
     case.record["linked"] = json!(ids);
+    Ok(())
+}
+
+async fn link_shared_accounts(run: &CityRun, case: &mut Case) -> Result<(), Error> {
+    let shared: Vec<Value> = case.record["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| matches!(node["role"].as_str(), Some("SUSPECTED" | "PASSED")))
+        .filter_map(|node| {
+            Some(json!({
+                "bank": node["bank"].as_str()?,
+                "account": node["account"].as_str()?,
+            }))
+        })
+        .collect();
+    if shared.is_empty() {
+        return Ok(());
+    }
+    let linked: Vec<(Value, bool)> = sqlx::query_as(
+        "SELECT state, dirty FROM engine_cases
+         WHERE run_id=$1 AND id<>$2 AND EXISTS (
+             SELECT 1 FROM jsonb_array_elements(COALESCE(state->'record'->'accounts', '[]'::jsonb)) a
+             JOIN jsonb_array_elements($3::jsonb) s
+               ON a->>'bank' = s->>'bank' AND a->>'account' = s->>'account'
+             WHERE a->>'role' IN ('SUSPECTED', 'PASSED')
+         ) ORDER BY id",
+    )
+    .bind(run.id)
+    .bind(&case.id)
+    .bind(Value::Array(shared))
+    .fetch_all(&run.city.pool)
+    .await?;
+    for (value, dirty) in linked {
+        let mut other = Case::decode(value)?;
+        if let Some(links) = other.record["linked"].as_array_mut()
+            && !links.iter().any(|id| id == &case.id)
+        {
+            links.push(json!(case.id));
+            other.save(run, dirty).await?;
+        }
+        if let Some(links) = case.record["linked"].as_array_mut()
+            && !links.iter().any(|id| id == &other.id)
+        {
+            links.push(json!(other.id));
+        }
+    }
     Ok(())
 }
 
