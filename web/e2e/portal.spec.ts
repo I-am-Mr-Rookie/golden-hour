@@ -210,7 +210,7 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
     await page.goto(local + "/login");
     await login("admin@portal.test", pass);
     await expect(page.getByText("Super admin")).toBeVisible();
-    await page.getByText("Account security").click();
+    await page.getByRole("button", { name: "Account security" }).click();
     await page.getByRole("button", { name: "Enable passkey" }).click();
     await expect(page.getByText("Password and passkey required.")).toBeVisible();
 
@@ -239,7 +239,7 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
       "-c",
       "UPDATE portal_sessions SET created_at = now() - interval '6 minutes'",
     );
-    await page.getByText("Account security").click();
+    await page.getByRole("button", { name: "Account security" }).click();
     await page
       .getByRole("button", { name: "Generate code and invalidate previous code" })
       .click();
@@ -272,6 +272,70 @@ test("sign in, reload, session expiry and sign out", async ({ browser }) => {
     await expect(page.getByText("Password changed. Sign in again.")).toBeVisible();
     await login("admin@portal.test", nextPass);
     await expect(page.getByText("Super admin")).toBeVisible();
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(entry).toBeVisible();
+
+    // Bank officer sign-up via /signup, pending approval screen, duplicate rejection, and post-approval sign-in.
+    const signupPass = randomUUID();
+    await page.goto(base + "/signup");
+    await expect(
+      page.getByRole("heading", { name: "Request bank access" }),
+    ).toBeVisible();
+    await page.getByLabel("Bank").selectOption("DOEL");
+    await page.getByLabel("Work email").fill("doel-officer@portal.test");
+    await page.getByLabel("Password", { exact: true }).fill("password1234");
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page.getByRole("alert")).toContainText("uncommon password");
+    await page.getByLabel("Password", { exact: true }).fill(signupPass);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Approval pending" }),
+    ).toBeVisible();
+    await expect(page.getByText("Fraud officer · Doel Wallet")).toBeVisible();
+    await expect(
+      page.getByText("Your bank access is awaiting approval."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.goto(base + "/login");
+    await page.getByRole("button", { name: "Request bank access" }).click();
+    await page.getByLabel("Bank").selectOption("DOEL");
+    await page.getByLabel("Work email").fill("doel-officer@portal.test");
+    await page.getByLabel("Password", { exact: true }).fill(signupPass);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page.getByRole("alert")).toContainText(
+      "already uses this email",
+    );
+    await page.getByRole("button", { name: "Back to sign in" }).click();
+    // Admin approves the newly signed-up bank officer via Bank Access dashboard tab.
+    await page.goto(local + "/login");
+    await login("admin@portal.test", nextPass);
+    await expect(page.getByText("Super admin")).toBeVisible();
+    await page.getByRole("button", { name: /Bank Access/ }).click();
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Bank Portal Access" }),
+    ).toBeVisible();
+    await expect(page.getByText("doel-officer@portal.test")).toBeVisible();
+    await page.getByRole("button", { name: "Approve" }).click();
+    await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Sign out" }).click();
+
+    // Approved DOEL officer signs in, sees dashboard, and publishes a notice.
+    await page.goto(base + "/login");
+    await login("doel-officer@portal.test", signupPass);
+    await expect(
+      page.getByRole("heading", { name: "Welcome back, Doel Wallet!" }),
+    ).toBeVisible();
+    await expect(page.getByText("Fraud officer · Doel Wallet")).toBeVisible();
+    await page.getByRole("button", { name: /Notices/ }).click();
+    await page.getByLabel("Title").fill("Thursday hours");
+    await page.getByLabel("Details").fill("Branches close at 2 PM on Thursdays.");
+    await page.getByRole("button", { name: "Publish notice" }).click();
+    await expect(page.getByText("Thursday hours")).toBeVisible();
+    await page.getByRole("button", { name: /Cases/ }).click();
+    await expect(page.getByLabel("Search cases")).toBeVisible();
+    await page.getByRole("button", { name: /Documents/ }).click();
+    await expect(page.getByLabel("Search documents")).toBeVisible();
 
     expect(errors).toEqual([]);
     await context.close();

@@ -87,6 +87,7 @@ pub(crate) fn router(state: State) -> Router {
     Router::new()
         .route("/", get(login_page))
         .route("/login", get(login_page))
+        .route("/signup", get(login_page))
         .route("/assets/{name}", get(asset))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/events", events)

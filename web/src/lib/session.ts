@@ -15,6 +15,7 @@ export async function request(
   path:
     | "me"
     | "login"
+    | "signup"
     | "logout"
     | "security"
     | "recover"
@@ -47,6 +48,14 @@ export async function request(
     )
       throw new Error(
         "For security, sign out and sign in again before continuing.",
+      );
+    if (path === "signup" && response.status === 409)
+      throw new Error(
+        "An account already uses this email. Try signing in instead.",
+      );
+    if (path === "signup" && response.status === 400)
+      throw new Error(
+        "Check your bank and email, and choose an uncommon password of 12–128 bytes.",
       );
     if (path === "recover" && [400, 401].includes(response.status))
       throw new Error(
@@ -85,6 +94,15 @@ export async function currentAccount(
   return user;
 }
 
+export async function signUp(bank: string, email: string, password: string) {
+  await request("signup", { bank, email: email.trim(), password });
+  const account = await currentAccount();
+  if (!account)
+    throw new Error(
+      "Could not start a session. Open the HTTPS site and allow its cookies.",
+    );
+  return account;
+}
 export async function signIn(email: string, password: string) {
   const result = await (await request("login", {
     email: email.trim(),

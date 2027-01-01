@@ -4,21 +4,21 @@ import {
   ArrowRight,
   Eye,
   EyeOff,
-  ShieldCheck,
   Clock3,
   LockKeyhole,
   LogOut,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "./style.css";
-import { Security } from "./features/Security";
 import { City } from "./features/City";
+import { Dashboard } from "./features/Dashboard";
 import {
   banks,
   request,
   currentAccount,
   signIn,
   signOut,
+  signUp,
   type Account,
 } from "./lib/session";
 
@@ -33,11 +33,23 @@ function message(error: unknown) {
 }
 
 function Login({ enter }: { enter: (account: Account) => void }) {
-  const [recover, reset] = useState(false);
+  const [mode, setMode] = useState<"login" | "signup" | "recover">(() =>
+    location.pathname === "/signup" ? "signup" : "login",
+  );
   const [done, setDone] = useState(false);
   const [show, toggle] = useState(false);
   const [error, report] = useState("");
   const [busy, setBusy] = useState(false);
+  function switchMode(
+    next: "login" | "signup" | "recover",
+    form: HTMLFormElement | null,
+  ) {
+    form?.reset();
+    toggle(false);
+    report("");
+    setDone(false);
+    setMode(next);
+  }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -47,16 +59,19 @@ function Login({ enter }: { enter: (account: Account) => void }) {
     setBusy(true);
     report("");
     try {
-      if (recover) {
+      if (mode === "recover") {
         await request("recover", {
           email: email.value,
           code: new FormData(form).get("code"),
           password: password.value,
         });
-        reset(false);
+        setMode("login");
         setDone(true);
         toggle(false);
         password.value = "";
+      } else if (mode === "signup") {
+        const bank = String(new FormData(form).get("bank") ?? "");
+        enter(await signUp(bank, email.value, password.value));
       } else enter(await signIn(email.value, password.value));
     } catch (e) {
       report(message(e));
@@ -69,14 +84,37 @@ function Login({ enter }: { enter: (account: Account) => void }) {
   return (
     <form className="entry" method="post" onSubmit={submit} aria-busy={busy}>
       <small>SECURE PORTAL</small>
-      <h1>{recover ? "Reset password" : "Welcome back"}</h1>
+      <h1>
+        {mode === "recover"
+          ? "Reset password"
+          : mode === "signup"
+            ? "Request bank access"
+            : "Welcome back"}
+      </h1>
       <p>
-        {recover
+        {mode === "recover"
           ? "Use your single-use code. An enrolled passkey will still be required."
-          : done
-            ? "Password changed. Sign in again."
-            : "Sign in with your Golden Hour account."}
+          : mode === "signup"
+            ? "Create a fraud officer account. An administrator must approve access before you can view cases."
+            : done
+              ? "Password changed. Sign in again."
+              : "Sign in with your Golden Hour account."}
       </p>
+      {mode === "signup" && (
+        <>
+          <label htmlFor="bank">Bank</label>
+          <select id="bank" name="bank" required disabled={busy} defaultValue="">
+            <option value="" disabled>
+              Select your bank
+            </option>
+            {Object.entries(banks).map(([code, name]) => (
+              <option key={code} value={code}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </>
+      )}
       <label htmlFor="email">Work email</label>
       <input
         id="email"
@@ -90,7 +128,7 @@ function Login({ enter }: { enter: (account: Account) => void }) {
         maxLength={254}
         readOnly={busy}
       />
-      {recover && (
+      {mode === "recover" && (
         <>
           <label htmlFor="code">Recovery code</label>
           <input
@@ -104,15 +142,18 @@ function Login({ enter }: { enter: (account: Account) => void }) {
           />
         </>
       )}
-      <label htmlFor="password">{recover ? "New password" : "Password"}</label>
+      <label htmlFor="password">
+        {mode === "recover" ? "New password" : "Password"}
+      </label>
       <div className="pass">
         <input
           id="password"
           name="password"
           type={show ? "text" : "password"}
           placeholder="Enter password"
-          autoComplete={recover ? "new-password" : "current-password"}
+          autoComplete={mode === "login" ? "current-password" : "new-password"}
           required
+          minLength={mode === "login" ? undefined : 12}
           maxLength={128}
           readOnly={busy}
         />
@@ -125,28 +166,54 @@ function Login({ enter }: { enter: (account: Account) => void }) {
           {show ? <EyeOff /> : <Eye />}
         </button>
       </div>
+      {mode === "signup" && (
+        <p className="hint">
+          Use 12–128 characters and avoid common passwords.
+        </p>
+      )}
       {error && (
         <div className="problem" role="alert">
           {error}
         </div>
       )}
       <button disabled={busy} className="primary" type="submit">
-        {busy ? "Please wait…" : recover ? "Reset password" : "Sign in"}{" "}
+        {busy
+          ? "Please wait…"
+          : mode === "recover"
+            ? "Reset password"
+            : mode === "signup"
+              ? "Create account"
+              : "Sign in"}{" "}
         <ArrowRight size={18} />
       </button>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={(e) => {
-          e.currentTarget.form?.reset();
-          toggle(false);
-          report("");
-          reset(!recover);
-          setDone(false);
-        }}
-      >
-        {recover ? "Back to sign in" : "Use recovery code"}
-      </button>
+      <div className="links">
+        {mode === "login" ? (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={(e) => switchMode("signup", e.currentTarget.form)}
+            >
+              Request bank access
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={(e) => switchMode("recover", e.currentTarget.form)}
+            >
+              Use recovery code
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={(e) => switchMode("login", e.currentTarget.form)}
+          >
+            Back to sign in
+          </button>
+        )}
+      </div>
       <footer>
         <LockKeyhole size={14} /> Authorized personnel only
       </footer>
@@ -154,13 +221,47 @@ function Login({ enter }: { enter: (account: Account) => void }) {
   );
 }
 
+const HINT_KEY = "gh_session_hint";
+
+function readHint(): Account | undefined {
+  try {
+    const raw = sessionStorage.getItem(HINT_KEY);
+    if (!raw) return undefined;
+    const u = JSON.parse(raw);
+    if (
+      typeof u?.email === "string" &&
+      ((u.role === "admin" && u.bank === null && u.status === "approved") ||
+        (u.role === "bank" &&
+          typeof u.bank === "string" &&
+          Object.hasOwn(banks, u.bank) &&
+          ["approved", "pending"].includes(u.status)))
+    )
+      return u;
+  } catch {
+    // ignore malformed hint
+  }
+  return undefined;
+}
+
+function saveHint(user: Account | null | undefined) {
+  try {
+    if (user) sessionStorage.setItem(HINT_KEY, JSON.stringify(user));
+    else sessionStorage.removeItem(HINT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function Session() {
-  const [account, setAccount] = useState<Account | null>();
+  const [account, setAccount] = useState<Account | null | undefined>(readHint);
   const [error, report] = useState("");
   const [leaving, setLeaving] = useState(false);
   const activeCheck = useRef<AbortController | null>(null);
   function changeSession(user: Account | null) {
     activeCheck.current?.abort();
+    saveHint(user);
+    if (!user && location.hash)
+      history.replaceState(null, "", location.pathname + location.search);
     setAccount(user);
     report("");
     changes?.postMessage("refresh");
@@ -173,11 +274,13 @@ function Session() {
     try {
       const user = await currentAccount(check.signal);
       if (!check.signal.aborted) {
+        saveHint(user);
         setAccount(user);
         report("");
       }
     } catch (e) {
       if (!check.signal.aborted) {
+        saveHint(null);
         setAccount(undefined);
         report(message(e));
       }
@@ -240,51 +343,61 @@ function Session() {
   }
 
   if (account === undefined)
-    return (
-      <div className="entry">
-        {error ? (
-          <>
+    return error ? (
+      <main className="access">
+        <City />
+        <section className="formwrap">
+          <div className="entry">
             <p role="alert">{error}</p>
             <button className="secondary" onClick={() => void refresh()}>
               Retry
             </button>
-          </>
-        ) : (
-          <p role="status">Checking your session…</p>
-        )}
-      </div>
+          </div>
+        </section>
+      </main>
+    ) : (
+      <div className="boot-blank" role="status" aria-label="Checking your session" />
     );
-  if (account === null) return <Login enter={changeSession} />;
-  const pending = account.status === "pending";
+  if (account === null)
+    return (
+      <main className="access">
+        <City />
+        <section className="formwrap">
+          <Login enter={changeSession} />
+        </section>
+      </main>
+    );
+  if (account.status === "pending")
+    return (
+      <main className="access">
+        <City />
+        <section className="formwrap">
+          <div className="entry">
+            <Clock3 size={36} />
+            <h1>Approval pending</h1>
+            <p>{account.email}</p>
+            <strong>{"Fraud officer · " + banks[account.bank]}</strong>
+            <p>Your bank access is awaiting approval.</p>
+            {error && (
+              <div className="problem" role="alert">
+                {error}
+              </div>
+            )}
+            <button className="primary" disabled={leaving} onClick={logout}>
+              <LogOut size={17} />
+              {leaving ? "Signing out…" : "Sign out"}
+            </button>
+          </div>
+        </section>
+      </main>
+    );
   return (
-    <div className="entry">
-      {pending ? <Clock3 size={36} /> : <ShieldCheck size={40} />}
-      <h1>{pending ? "Approval pending" : "Signed in"}</h1>
-      <p>{account.email}</p>
-      <strong>
-        {account.role === "admin"
-          ? "Super admin"
-          : "Fraud officer · " + banks[account.bank]}
-      </strong>
-      {!pending && <Security key={account.email} />}
-      {pending && <p>Your bank access is awaiting approval.</p>}
-      {error && (
-        <div className="problem" role="alert">
-          {error}
-        </div>
-      )}
-      <button className="primary" disabled={leaving} onClick={logout}>
-        <LogOut size={17} />
-        {leaving ? "Signing out…" : "Sign out"}
-      </button>
-    </div>
+    <Dashboard
+      account={account}
+      onLogout={logout}
+      leaving={leaving}
+      logoutError={error}
+    />
   );
 }
-createRoot(document.getElementById("root")!).render(
-  <main className="access">
-    <City />
-    <section className="formwrap">
-      <Session />
-    </section>
-  </main>,
-);
+createRoot(document.getElementById("root")!).render(<Session />);
