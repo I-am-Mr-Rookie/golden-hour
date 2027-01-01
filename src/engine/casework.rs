@@ -1461,6 +1461,7 @@ impl Engine {
             outcome,
             Outcome::Rejected | Outcome::Released | Outcome::ReleaseRefused | Outcome::Duplicate
         ) && !case.intent_conflict
+            && case.next_judge_review.is_none()
         {
             case.record["unsure"] = json!(false);
         }

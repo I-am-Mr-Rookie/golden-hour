@@ -2450,3 +2450,130 @@ where
     .await
     .expect("engine did not reach expected state");
 }
+
+#[ignore = "requires disposable PostgreSQL"]
+#[sqlx::test(migrations = "./migrations")]
+async fn panel_unresolved_at_close(pool: PgPool) {
+    const ROOT: &str = "TX-sandbox-origin";
+    const TRANSFER_AT: &str = "2041-05-01T10:00:00Z";
+    const OUT_AT: &str = "2041-05-01T10:02:00Z";
+    const CITY_NOW: &str = "2041-05-01T10:04:00Z";
+    let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lookup = Arc::new(AtomicUsize::new(0));
+    let captures = (recovered.clone(), lookup.clone());
+    let fixture = Router::new().fallback(move |request: Request| {
+        let (recovered, lookup) = captures.clone();
+        async move {
+            let path = request.uri().path();
+            let (status, body) = if path.ends_with("/cases") {
+                (200, json!({"case_id":"sandbox-case-0"}))
+            } else if path.ends_with("/actions") {
+                (200, json!({"action_id":"sandbox-action","ready_at":"2041-05-01T10:55:00Z"}))
+            } else if path.ends_with("/inbox") {
+                (200, json!({"events":[]}))
+            } else if path.ends_with(&format!("/transfers/{ROOT}")) {
+                lookup.fetch_add(1, Ordering::SeqCst);
+                (503, json!({"error":"BANK_UNAVAILABLE"}))
+            } else if path.ends_with("/close") {
+                (200, json!({"case_id":"sandbox-case-0","outcome":"REJECTED"}))
+            } else if path.ends_with("/accounts/BC-target/transfers") {
+                (200, json!({"account_id":"BC-target","transfers":[
+                    {"ref":ROOT,"at":TRANSFER_AT,"dir":"IN","amount":100,"other_bank":"DOEL","other":"DW-source","dealt_before":false},
+                    {"ref":"TX-sandbox-cash","at":OUT_AT,"dir":"OUT","amount":70,"other_bank":"CASH","other":"CASH"}
+                ]}))
+            } else if path.ends_with("/accounts/DW-source/transfers") {
+                (200, json!({"account_id":"DW-source","transfers":[]}))
+            } else if path.ends_with("/accounts/DW-source") {
+                (200, json!({"account_id":"DW-source","bank":"DOEL","type":"PERSONAL","opened":"2038-01-01",
+                    "view":"FULL","customer_id":"sandbox-caller","owner":"Synthetic","phone":"","balance":100,"monthly":[],"freezes":[]}))
+            } else if path.ends_with("/accounts/BC-target") {
+                lookup.fetch_add(1, Ordering::SeqCst);
+                if recovered.load(Ordering::SeqCst) {
+                    (200, json!({"account_id":"BC-target","bank":"BCB","type":"PERSONAL","opened":"2038-01-01",
+                        "view":"FULL","customer_id":"sandbox-recipient","owner":"Synthetic","phone":"","balance":200,"monthly":[],"freezes":[]}))
+                } else {
+                    (503, json!({"error":"BANK_UNAVAILABLE"}))
+                }
+            } else if path.ends_with("/sandbox-run") {
+                (200, json!({"run_id":"sandbox-run","status":"RUNNING","at":if recovered.load(Ordering::SeqCst) {
+                    "2041-05-01T10:59:44Z"
+                } else { CITY_NOW }, "ends_at":"2041-05-01T11:00:00Z","messages":[],"cases":[]}))
+            } else {
+                (404, json!({"error":"NOT_FOUND"}))
+            };
+            (axum::http::StatusCode::from_u16(status).unwrap(), Json(body))
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, fixture).await.unwrap() });
+    sqlx::query(
+        "INSERT INTO hydration_activation(singleton,city_url,city_instance,digest,ready)
+         VALUES(true,$1,'fraud-sandbox',repeat('0',64),true)",
+    )
+    .bind(&url)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let _process = Process(
+        Command::new(env!("CARGO_BIN_EXE_golden-hour"))
+            .env("DATABASE_URL", pool.connect_options().to_url_lossy().as_str())
+            .env("CITY_URL", &url)
+            .env("CITY_KEY", "synthetic-local-only")
+            .env("CITY_INSTANCE", "fraud-sandbox")
+            .env("PORT", port.to_string())
+            .env_remove("OPENAI_API_KEY")
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::Client::new();
+    let send = |body: Value| {
+        client
+            .post(format!("http://127.0.0.1:{port}/events"))
+            .bearer_auth("synthetic-local-only")
+            .json(&body)
+            .send()
+    };
+    within(|| async {
+        send(json!({"run_id":"sandbox-run","n":1,"kind":"RUN_STARTED","at":TRANSFER_AT,
+            "starts_at":TRANSFER_AT,"ends_at":"2041-05-01T11:00:00Z","seconds_per_minute":9}))
+            .await
+            .is_ok_and(|result| result.status().is_success())
+    })
+    .await;
+    assert!(send(json!({"run_id":"sandbox-run","n":2,"kind":"MESSAGE","at":CITY_NOW,"id":"sandbox-message",
+        "bank":"DOEL","customer":{"id":"sandbox-caller","name":"Synthetic","accounts":["DW-source"]},
+        "text":"The transfer was not authorized.","attachments":[],"transfer_ref":ROOT}))
+        .await.unwrap().status().is_success());
+    within(|| async {
+        lookup.load(Ordering::SeqCst) > 0
+            && sqlx::query_scalar::<_, bool>("SELECT NOT dirty FROM engine_cases")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(false)
+    })
+    .await;
+    let state: Value = sqlx::query_scalar("SELECT state FROM engine_cases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state["record"]["unsure"], true);
+    recovered.store(true, Ordering::SeqCst);
+    within(|| async {
+        sqlx::query_scalar::<_, bool>("SELECT closed FROM engine_cases")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(false)
+    })
+    .await;
+    let record: Value = sqlx::query_scalar("SELECT record FROM case_records")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(record["outcome"], "REJECTED");
+    assert_eq!(record["unsure"], true);
+    server.abort();
+}
