@@ -64,6 +64,20 @@ async fn serve() -> Result<(), &'static str> {
     if env::args().nth(1).as_deref() == Some("hydrate") {
         return hydrate::run(&city, &pool).await;
     }
+    run_server(
+        city,
+        State {
+            pool,
+            source,
+            key: Arc::from(key.into_bytes()),
+        },
+        port,
+    )
+    .await
+}
+
+async fn run_server(city: city::CityClient, state: State, port: u16) -> Result<(), &'static str> {
+    let pool = state.pool.clone();
     portal::bootstrap(&pool).await?;
     let (ai, ai_status) = match ai::AiClient::from_env(pool.clone()) {
         Ok(ai) => {
@@ -77,11 +91,6 @@ async fn serve() -> Result<(), &'static str> {
                 serde_json::json!({"enabled":false,"reason":error.reason}),
             )
         }
-    };
-    let state = State {
-        pool: pool.clone(),
-        source,
-        key: Arc::from(key.into_bytes()),
     };
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
