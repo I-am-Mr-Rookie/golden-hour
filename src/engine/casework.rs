@@ -1413,19 +1413,33 @@ impl Engine {
         match run.close_case(&intent, &case.city_case, &body).await {
             Ok(ack) if ack.case_id == case.city_case => (),
             Err(
-                Error::Ambiguous
+                error @ (Error::Ambiguous
                 | Error::Rejected {
                     code: ErrorCode::CaseClosed,
                     ..
-                },
+                }),
             ) => {
-                if !run.run_state().await?.cases.iter().any(|row| {
-                    row.case_id == case.city_case
-                        && row.closed_at.is_some()
-                        && row
-                            .outcome
-                            .is_some_and(|actual| json!(actual) == request["outcome"])
-                }) {
+                let ambiguous = matches!(error, Error::Ambiguous);
+                let state = run.run_state().await?;
+                if state.run_id != run.external_id()
+                    || ambiguous && state.status != crate::city::RunStatus::Running
+                {
+                    return Ok(());
+                }
+                let Some(row) = state.cases.iter().find(|row| row.case_id == case.city_case) else {
+                    return Ok(());
+                };
+                if row.closed_at.is_none()
+                    || !row
+                        .outcome
+                        .is_some_and(|actual| json!(actual) == request["outcome"])
+                {
+                    if ambiguous && row.closed_at.is_none() && row.outcome.is_none() {
+                        sqlx::query(
+                            "UPDATE city_writes SET state='ready', retry_at=clock_timestamp()+interval '1 second'
+                             WHERE run_id=$1 AND intent=$2 AND (state='uncertain' OR (state='sending' AND retry_at<=clock_timestamp()))",
+                        ).bind(run.id).bind(&intent).execute(&run.city.pool).await?;
+                    }
                     return Ok(());
                 }
             }
@@ -1779,22 +1793,44 @@ async fn reconcile_case(
     match result {
         Ok(result) => Ok(result.case_id),
         Err(
-            Error::Ambiguous
+            error @ (Error::Ambiguous
             | Error::Rejected {
                 code: ErrorCode::MessageInCase,
                 ..
-            },
-        ) => run
-            .run_state()
-            .await?
-            .cases
-            .into_iter()
-            .find(|row| {
+            }),
+        ) => {
+            let ambiguous = matches!(error, Error::Ambiguous);
+            let state = run.run_state().await?;
+            if state.run_id != run.external_id()
+                || ambiguous && state.status != crate::city::RunStatus::Running
+            {
+                return Err(Error::Ambiguous);
+            }
+            if let Some(row) = state.cases.iter().find(|row| {
                 row.message_ids.iter().any(|id| id == message)
                     && target.is_none_or(|want| want == row.case_id)
-            })
-            .map(|row| row.case_id)
-            .ok_or(Error::Ambiguous),
+            }) {
+                return Ok(row.case_id.clone());
+            }
+            if ambiguous
+                && state.messages.iter().any(|id| id == message)
+                && !state
+                    .cases
+                    .iter()
+                    .any(|row| row.message_ids.iter().any(|id| id == message))
+                && target.is_none_or(|want| {
+                    state.cases.iter().any(|row| {
+                        row.case_id == want && row.closed_at.is_none() && row.outcome.is_none()
+                    })
+                })
+            {
+                sqlx::query(
+                    "UPDATE city_writes SET state='ready', retry_at=clock_timestamp()+interval '1 second'
+                     WHERE run_id=$1 AND intent=$2 AND (state='uncertain' OR (state='sending' AND retry_at<=clock_timestamp()))",
+                ).bind(run.id).bind(&intent).execute(&run.city.pool).await?;
+            }
+            Err(Error::Ambiguous)
+        }
         Err(error) => Err(error),
     }
 }
